@@ -28,9 +28,9 @@
  *
  * Current sections:
  *   - "SysML v2 Tree View" — toggles hidden elements in the namespace tree.
- *   - "Imported Requirement Linking" — how the Imported Requirement picker
- *     handles a match whose namespace isn't connected yet.
+ *   - "Imported Requirement Linking" — workspace category link policy.
  *   - "Report Export" — what the generated safety report contains.
+ *   - "Importers" — enable or disable each installed importer version (plan WP13).
  *   - "LLM" — multi-provider LLM configuration (provider, model, credentials).
  */
 
@@ -57,16 +57,17 @@ import { ModelFieldLabel } from './ModelFieldLabel';
 import { ConnectionTestResult } from './ConnectionTestResult';
 import { ReloadOutlined } from '@ant-design/icons';
 import type { ReactNode } from 'react';
-import type { LlmProvider, LlmSaveSettingsInput, LlmSettings, CrossNsLinkUnconnectedMode } from '@riacore/app-contracts';
+import type { LlmProvider, LlmSaveSettingsInput, LlmSettings, CategoryLinkPolicyMode } from '@riacore/app-contracts';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 import { useAppSettingsDialogStore } from '../../store/appSettingsDialogStore';
 import { useLlmSettings } from '../../hooks/useLlmSettings';
 import { useSaveLlmSettings } from '../../hooks/useSaveLlmSettings';
-import { useCrossNsLinkSettings } from '../../hooks/useCrossNsLinkSettings';
-import { useSaveCrossNsLinkSettings } from '../../hooks/useSaveCrossNsLinkSettings';
+import { useCategoryLinkPolicyMode, useSetCategoryLinkPolicyMode } from '../../hooks/useCategoryLinkPolicy';
+import { useWorkspaceQueryEnabled } from '../../hooks/useWorkspaceQueryEnabled';
 import { useExportSettings } from '../../hooks/useExportSettings';
 import { useSaveExportSettings } from '../../hooks/useSaveExportSettings';
 import { api } from '../../api/riacore';
+import { ImportersSettingsSection } from './ImportersSettingsSection';
 import './settings.css';
 
 const { Text, Title } = Typography;
@@ -110,57 +111,60 @@ function SysmlTreeViewSection() {
   );
 }
 
-// ── Imported Requirement Linking section ─────────────────────────────────────
+// ── Category link policy (workspace setting, plan WP23) ─────────────────────
 
-function CrossNsLinkingSection() {
+function CategoryLinkPolicySection() {
   const { token } = theme.useToken();
   const { message } = AntdApp.useApp();
-  const settingsQuery = useCrossNsLinkSettings();
-  const saveMutation = useSaveCrossNsLinkSettings();
-  const mode: CrossNsLinkUnconnectedMode = settingsQuery.data?.unconnectedNamespaceMode ?? 'prompt';
+  const workspaceOpen = useWorkspaceQueryEnabled();
+  const modeQuery = useCategoryLinkPolicyMode(workspaceOpen);
+  const setMode = useSetCategoryLinkPolicyMode();
 
-  const handleChange = (next: CrossNsLinkUnconnectedMode) => {
-    saveMutation.mutate({ unconnectedNamespaceMode: next }, {
-      onError: (err) => message.error(String(err?.message ?? 'Failed to save setting')),
+  const handleChange = (next: CategoryLinkPolicyMode) => {
+    setMode.mutate(next, {
+      onError: (err) => message.error(String(err?.message ?? 'Failed to save the category link policy')),
     });
   };
 
   return (
-    <div>
+    <div style={{ marginTop: 24 }}>
       <Title level={5} style={{ marginTop: 0 }}>
-        Imported Requirement Linking
+        Category Link Policy (this workspace)
       </Title>
       <Text type="secondary" style={{ fontSize: 12 }}>
-        Choose what happens when linking a malfunction to an imported requirement
-        whose namespace isn't connected to the current analysis yet.
+        Analysis relationships admit imported elements by their categories, for
+        example only requirement or specification elements as direct requirements.
+        Stored in ria-config/category-link-policy.yaml.
       </Text>
-      <Radio.Group
-        value={mode}
-        onChange={(e) => handleChange(e.target.value)}
-        disabled={settingsQuery.isLoading || saveMutation.isPending}
-        style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}
-      >
-        <Radio value="prompt" style={{ whiteSpace: 'normal' }}>
-          <Text strong>Ask to connect (recommended)</Text>
-          <div>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              The search shows every matching requirement. Selecting one from an
-              unconnected namespace asks whether to connect the namespaces and
-              create the link together — declining creates neither.
-            </Text>
-          </div>
-        </Radio>
-        <Radio value="restrict" style={{ whiteSpace: 'normal' }}>
-          <Text strong>Only show already-linkable requirements</Text>
-          <div>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              The search only shows requirements from namespaces already
-              connected to the current analysis, so every visible result links
-              immediately without prompting.
-            </Text>
-          </div>
-        </Radio>
-      </Radio.Group>
+      {!workspaceOpen ? (
+        <div style={{ marginTop: 12 }}><Text type="secondary" style={{ fontSize: 12 }}>Open a workspace to change this setting.</Text></div>
+      ) : modeQuery.isError ? (
+        <div style={{ marginTop: 12 }}>
+          <Text type="danger" style={{ fontSize: 12 }}>
+            {String((modeQuery.error as Error | null)?.message ?? 'The policy setting could not be read')}
+          </Text>
+        </div>
+      ) : (
+        <Radio.Group
+          value={modeQuery.data ?? 'warn'}
+          onChange={(e) => handleChange(e.target.value)}
+          disabled={modeQuery.isLoading || setMode.isPending}
+          style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}
+        >
+          <Radio value="warn" style={{ whiteSpace: 'normal' }}>
+            <Text strong>Warn (default)</Text>
+            <div><Text type="secondary" style={{ fontSize: 12 }}>Links are created and a violation is reported. The model check lists existing violations.</Text></div>
+          </Radio>
+          <Radio value="enforce" style={{ whiteSpace: 'normal' }}>
+            <Text strong>Enforce</Text>
+            <div><Text type="secondary" style={{ fontSize: 12 }}>Links to elements of other categories are refused; on re-import, links whose element changed category are not reconnected.</Text></div>
+          </Radio>
+          <Radio value="off" style={{ whiteSpace: 'normal' }}>
+            <Text strong>Off</Text>
+            <div><Text type="secondary" style={{ fontSize: 12 }}>Links are not checked when they are created.</Text></div>
+          </Radio>
+        </Radio.Group>
+      )}
       <div style={{ marginTop: 12, color: token.colorTextTertiary, fontSize: 12 }}>
         Changes apply immediately.
       </div>
@@ -582,12 +586,17 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
   {
     key: 'cross-ns-linking',
     label: 'Imported Requirement Linking',
-    content: () => <CrossNsLinkingSection />,
+    content: () => <CategoryLinkPolicySection />,
   },
   {
     key: 'report-export',
     label: 'Report Export',
     content: () => <ReportExportSection />,
+  },
+  {
+    key: 'importers',
+    label: 'Importers',
+    content: () => <ImportersSettingsSection />,
   },
   {
     key: 'llm',

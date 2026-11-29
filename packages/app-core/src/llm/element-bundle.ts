@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { requirementsForRole } from '../safety/requirement-links.js';
 /**
  * Element_Safety_Bundle assembly for the LLM Review_Run feature.
  *
@@ -209,13 +210,14 @@ async function getMalfunctionsForElement(
   const rows = await deps.dbModule.runQuery(
     `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
      WHERE tgt.node_id = $targetNodeId AND r.relationship = 'occurs_at' AND fm.concept = 'malfunction'
-     RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+     OPTIONAL MATCH (nsr:RIA_UNIV_Namespace) WHERE nsr.engine_namespace = namespace(fm)
+     RETURN fm.node_id AS node_id, nsr.name AS namespace, fm.concept AS concept,
             fm.metamodel AS metamodel, fm.attributes AS attributes`,
     { targetNodeId },
   );
   return rows.map((row) => ({
     node_id: Number(row.node_id),
-    namespace: String(row.namespace),
+    namespace: String(row.namespace ?? ''),
     concept: String(row.concept),
     metamodel: String(row.metamodel),
     attributes: JSON.parse(String(row.attributes ?? '{}')),
@@ -226,12 +228,15 @@ async function getMalfunctionsForElement(
 async function getRequirementsForFm(
   failureModeNodeId: number,
   deps: BundleAssemblyDeps,
+  role: 'violation' | 'riskReduction' = 'violation',
 ): Promise<ConceptInstanceData[]> {
   // Intra-namespace requirements (same namespace as the malfunction).
   // Resolve ids via RelationshipInstance, then fetch nodes by id.
+  const relationships = Object.values(requirementsForRole(role));
+  const relationshipFilter = relationships.map(name => `'${name}'`).join(', ');
   const intraIdRows = await deps.dbModule.runQuery(
     `MATCH (ri:RIA_UNIV_RelationshipInstance)
-     WHERE ri.source_node_id = $nodeId AND ri.relationship IN ['has_safety_requirements', 'has_direct_requirements']
+     WHERE ri.source_node_id = $nodeId AND ri.relationship IN [${relationshipFilter}]
      RETURN ri.target_node_id AS node_id`,
     { nodeId: failureModeNodeId },
   );
@@ -240,7 +245,8 @@ async function getRequirementsForFm(
     ? await deps.dbModule.runQuery(
         `MATCH (req:RIA_UNIV_ConceptInstance)
          WHERE req.node_id IN $ids
-         RETURN req.node_id AS node_id, req.namespace AS namespace, req.concept AS concept,
+         OPTIONAL MATCH (nsr:RIA_UNIV_Namespace) WHERE nsr.engine_namespace = namespace(req)
+         RETURN req.node_id AS node_id, nsr.name AS namespace, req.concept AS concept,
                 req.metamodel AS metamodel, req.attributes AS attributes`,
         { ids: intraReqIds },
       )
@@ -248,14 +254,15 @@ async function getRequirementsForFm(
   // Cross-namespace requirements (imported from Jama/sphinx-needs etc.)
   const crossRows = await deps.dbModule.runQuery(
     `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(req:RIA_UNIV_ConceptInstance)
-     WHERE fm.node_id = $nodeId AND r.relationship IN ['has_safety_requirements', 'has_direct_requirements']
-     RETURN req.node_id AS node_id, req.namespace AS namespace, req.concept AS concept,
+     WHERE fm.node_id = $nodeId AND r.relationship IN [${relationshipFilter}]
+     OPTIONAL MATCH (nsr:RIA_UNIV_Namespace) WHERE nsr.engine_namespace = namespace(req)
+     RETURN req.node_id AS node_id, nsr.name AS namespace, req.concept AS concept,
             req.metamodel AS metamodel, req.attributes AS attributes`,
     { nodeId: failureModeNodeId },
   );
   return [...intraRows, ...crossRows].map((row) => ({
     node_id: Number(row.node_id),
-    namespace: String(row.namespace),
+    namespace: String(row.namespace ?? ''),
     concept: String(row.concept),
     metamodel: String(row.metamodel),
     attributes: JSON.parse(String(row.attributes ?? '{}')),
@@ -279,7 +286,8 @@ async function getNotesForFm(
       ? await deps.dbModule.runQuery(
           `MATCH (n:RIA_UNIV_ConceptInstance)
            WHERE n.node_id IN $ids AND n.concept = 'safety_note'
-           RETURN n.node_id AS node_id, n.namespace AS namespace, n.concept AS concept,
+           OPTIONAL MATCH (nsr:RIA_UNIV_Namespace) WHERE nsr.engine_namespace = namespace(n)
+           RETURN n.node_id AS node_id, nsr.name AS namespace, n.concept AS concept,
                   n.metamodel AS metamodel, n.attributes AS attributes`,
           { ids: noteIds },
         )
@@ -287,7 +295,7 @@ async function getNotesForFm(
   })();
   return rows.map((row) => ({
     node_id: Number(row.node_id),
-    namespace: String(row.namespace),
+    namespace: String(row.namespace ?? ''),
     concept: String(row.concept),
     metamodel: String(row.metamodel),
     attributes: JSON.parse(String(row.attributes ?? '{}')),
@@ -310,7 +318,8 @@ async function getNotesForElement(
     ? await deps.dbModule.runQuery(
         `MATCH (n:RIA_UNIV_ConceptInstance)
          WHERE n.node_id IN $ids AND n.concept = 'safety_note'
-         RETURN n.node_id AS node_id, n.namespace AS namespace, n.concept AS concept,
+         OPTIONAL MATCH (nsr:RIA_UNIV_Namespace) WHERE nsr.engine_namespace = namespace(n)
+         RETURN n.node_id AS node_id, nsr.name AS namespace, n.concept AS concept,
                 n.metamodel AS metamodel, n.attributes AS attributes`,
         { ids: intraNoteIds },
       )
@@ -318,13 +327,14 @@ async function getNotesForElement(
   const crossRows = await deps.dbModule.runQuery(
     `MATCH (elem:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(n:RIA_UNIV_ConceptInstance)
      WHERE elem.node_id = $nodeId AND r.relationship = 'has_notes' AND n.concept = 'safety_note'
-     RETURN n.node_id AS node_id, n.namespace AS namespace, n.concept AS concept,
+     OPTIONAL MATCH (nsr:RIA_UNIV_Namespace) WHERE nsr.engine_namespace = namespace(n)
+     RETURN n.node_id AS node_id, nsr.name AS namespace, n.concept AS concept,
             n.metamodel AS metamodel, n.attributes AS attributes`,
     { nodeId: elementNodeId },
   );
   return [...intraRows, ...crossRows].map((row) => ({
     node_id: Number(row.node_id),
-    namespace: String(row.namespace),
+    namespace: String(row.namespace ?? ''),
     concept: String(row.concept),
     metamodel: String(row.metamodel),
     attributes: JSON.parse(String(row.attributes ?? '{}')),
@@ -351,12 +361,14 @@ async function buildBundleMalfunction(
     propagationsResult,
     notes,
     requirements,
+    riskReductionRequirements,
     safetyTasksResult,
     riskRatingResult,
   ] = await Promise.all([
     deps.safetyCommands.getPropagations(fmNodeId),
     getNotesForFm(fmNodeId, deps),
     getRequirementsForFm(fmNodeId, deps),
+    getRequirementsForFm(fmNodeId, deps, 'riskReduction'),
     deps.safetyCommands.getSafetyTasks(fmNodeId),
     deps.safetyCommands.getRiskRating(fmNodeId),
   ]);
@@ -404,6 +416,7 @@ async function buildBundleMalfunction(
     },
     linked_safety_notes: notes.map(toSafetyRef),
     linked_safety_requirements: requirements.map(toSafetyRef),
+    linked_risk_reduction_requirements: riskReductionRequirements.map(toSafetyRef),
     linked_safety_tasks: safetyTasks,
     risk_rating: riskRating,
   };
@@ -459,7 +472,8 @@ async function getOwnedElementChildren(
      WHERE ri.source_node_id = $nodeId AND ri.relationship = 'owns_element'
      MATCH (child:RIA_UNIV_ConceptInstance)
      WHERE child.node_id = ri.target_node_id
-     RETURN DISTINCT child.node_id AS node_id, child.namespace AS namespace,
+     OPTIONAL MATCH (nsr:RIA_UNIV_Namespace) WHERE nsr.engine_namespace = namespace(child)
+     RETURN DISTINCT child.node_id AS node_id, nsr.name AS namespace,
                      child.concept AS concept, child.metamodel AS metamodel,
                      child.attributes AS attributes
      ORDER BY node_id`,
@@ -467,7 +481,7 @@ async function getOwnedElementChildren(
   );
   return rows.map((row) => ({
     node_id: Number(row.node_id),
-    namespace: String(row.namespace),
+    namespace: String(row.namespace ?? ''),
     concept: String(row.concept),
     metamodel: String(row.metamodel),
     attributes: parseAttributes(row.attributes),

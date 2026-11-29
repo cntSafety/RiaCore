@@ -25,7 +25,6 @@
  * provenance recording. All writes flow through IDbModule.
  */
 
-import type { IImportWriteService } from '@riacore/importer-sdk';
 import type {
   ActionPriorityMetadata,
   ImportSession,
@@ -34,14 +33,35 @@ import type {
   RelationshipBatch,
   NodeIdMap,
   ImportStats,
-  ImportConfigData,
+  ImporterConfigEnvelope,
+  ImportedEndpointPolicy,
   MetamodelProfileMetadata,
   ProfileReviewMetadata,
 } from '@riacore/app-contracts';
 import type { IDbModule } from '../db/db-module.js';
 import type { GraphConnection as Connection } from '../db/graph-engine.js';
 import { createInstanceRelEdges } from '../persistor/persistor-helpers.js';
+import { deleteNamespaceCategorization } from '../persistor/category-links.js';
+import {
+  createNamespaceRecord,
+  dropEngineNamespaceIfExists,
+  findEngineNamespace,
+  inNamespace,
+  requireEngineNamespace,
+} from '../namespaces/engine-namespaces.js';
 import { buildMetamodelProfileMetadata } from './profile-metadata.js';
+import type { BatchValidator } from './batch-validation.js';
+import {
+  DESCRIPTOR_ENCODING,
+  SCHEMA_ID_ENCODING,
+  canonicalJson,
+  canonicalMetamodelDescriptor,
+  computeSchemaId,
+  descriptorDigest,
+  registeredRowsDigest,
+  type RegisteredMetamodelRows,
+} from './schema-identity.js';
+import { isReservedNamespaceName, isReservedNamespaceRole, reservedNamespaceMessage } from '@riacore/app-contracts';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -78,6 +98,10 @@ interface SourceConfigMeta {
   metamodelDigest?: string;
   configDirty?: boolean;
   lastAppliedAt?: string;
+  /** Property-schema snapshot the configuration was saved against (plan WP3). */
+  propertySchema?: unknown;
+  /** The last published run's provenance (plan WP17). */
+  lastPublished?: unknown;
 }
 
 function parseSourceConfigMeta(raw: unknown): SourceConfigMeta {
@@ -124,7 +148,7 @@ function mergeSourceConfigMeta(
   return JSON.stringify(merged);
 }
 
-async function updateSourceConfigMeta(
+export async function updateSourceConfigMeta(
   db: IDbModule,
   sourceId: string,
   patch: { [K in keyof SourceConfigMeta]?: SourceConfigMeta[K] | null },
@@ -219,6 +243,8 @@ export interface LinkMLSlot {
   identifier?: boolean;
   is_containment?: boolean;
   default_value?: string;
+  /** Category link policy from the `ria_imported_endpoint` annotation (profiles). */
+  imported_endpoint?: ImportedEndpointPolicy;
 }
 
 export interface LinkMLPermissibleValue {
@@ -270,30 +296,25 @@ async function batchWrite(
   }
 }
 
-async function registerMetamodel(
-  db: IDbModule,
-  schema: LinkMLSchema,
-  metamodelName: string,
-): Promise<void> {
-  const version = schema.version ?? '1.0.0';
-  const description = schema.description ?? '';
-  const profileMetadata = JSON.stringify(
-    schema.profile_metadata ?? buildMetamodelProfileMetadata(schema),
-  );
+/** The meta rows one registration writes, assembled in memory. */
+export interface MetamodelRowSet {
+  conceptRows: Record<string, unknown>[];
+  definesConceptRows: Record<string, unknown>[];
+  subtypeOfRows: Record<string, unknown>[];
+  attrRows: Record<string, unknown>[];
+  conceptAttrRows: Record<string, unknown>[];
+  relationshipRows: Record<string, unknown>[];
+  definesRelationshipRows: Record<string, unknown>[];
+  relSourceRows: Record<string, unknown>[];
+  relTargetRows: Record<string, unknown>[];
+}
 
-  // Create metamodel node, including the normalized profile snapshot used by
-  // renderer and CLI consumers. Keeping one JSON value preserves source order.
-  await db.runQuery(
-    `CREATE (m:RIA_META_Metamodel {
-      name: '${e(metamodelName)}',
-      version: '${e(version)}',
-      description: '${e(description)}',
-      long_name: '${e(metamodelName)}',
-      profile_metadata: $profileMetadata
-    })`,
-    { profileMetadata },
-  );
-
+/**
+ * Assemble the meta rows of `schema` registered as `metamodelName`, without
+ * writing them. Shared by registration and by the recognition of stored
+ * registrations (plan WP9), so both see exactly the same rows.
+ */
+export function buildMetamodelRows(schema: LinkMLSchema, metamodelName: string): MetamodelRowSet {
   // Sort classes: abstract first, then concrete (preserves is_a ordering)
   const allClasses = Object.values(schema.classes);
   const abstractClasses = allClasses.filter((c) => c.is_abstract);
@@ -398,6 +419,86 @@ async function registerMetamodel(
     if (sourceConcept) relSourceRows.push({ rel_id: id, concept_id: conceptId(metamodelName, sourceConcept) });
     if (targetConcept) relTargetRows.push({ rel_id: id, concept_id: conceptId(metamodelName, targetConcept) });
   }
+
+  return {
+    conceptRows, definesConceptRows, subtypeOfRows, attrRows, conceptAttrRows,
+    relationshipRows, definesRelationshipRows, relSourceRows, relTargetRows,
+  };
+}
+
+/** The semantic columns of {@link buildMetamodelRows}, for `registeredRowsDigest`. */
+export function registeredRowsOf(schema: LinkMLSchema, metamodelName = '_'): RegisteredMetamodelRows {
+  const rows = buildMetamodelRows(schema, metamodelName);
+  const nameOf = new Map(rows.conceptRows.map((r) => [String(r.id), String(r.name)]));
+  const prefix = `${metamodelName}__`;
+  const strip = (id: string): string => nameOf.get(id) ?? (id.startsWith(prefix) ? id.slice(prefix.length) : id);
+  return {
+    concepts: rows.conceptRows.map((r) => ({ name: String(r.name), is_abstract: r.is_abstract === true })),
+    // Registration links SUBTYPEOF only between rows that exist, so a parent
+    // outside the schema leaves no edge; the stored rows show the same.
+    subtypes: rows.subtypeOfRows
+      .filter((r) => nameOf.has(String(r.child)) && nameOf.has(String(r.parent)))
+      .map((r) => ({ child: strip(String(r.child)), parent: strip(String(r.parent)) })),
+    attributes: rows.attrRows.map((r) => ({
+      concept: String(r.concept), name: String(r.name), required: r.required === true,
+      attribute_type: String(r.attribute_type), multiplicity: String(r.multiplicity), is_identity: r.is_identity === true,
+    })),
+    relationships: rows.relationshipRows.map((r) => ({
+      name: String(r.name), source_concept: String(r.source_concept), target_concept: String(r.target_concept),
+      is_containment: r.is_containment === true,
+    })),
+  };
+}
+
+/** The identity columns a registration writes on its metamodel row (WP9). */
+interface MetamodelRowIdentity {
+  schemaId: string;
+  family: string;
+  familyVersion: number;
+  ownerImporterId: string;
+}
+
+async function registerMetamodel(
+  db: IDbModule,
+  schema: LinkMLSchema,
+  metamodelName: string,
+  identity?: MetamodelRowIdentity,
+): Promise<void> {
+  const version = schema.version ?? '1.0.0';
+  const description = schema.description ?? '';
+  const profileMetadata = JSON.stringify(
+    schema.profile_metadata ?? buildMetamodelProfileMetadata(schema),
+  );
+
+  // Create metamodel node, including the normalized profile snapshot used by
+  // renderer and CLI consumers. Keeping one JSON value preserves source order.
+  // Importer-owned registrations also carry their schema identity (WP9).
+  const identityColumns = identity
+    ? `, schema_id: $schemaId, family: $family, family_version: $familyVersion, owner_importer: $owner`
+    : '';
+  await db.runQuery(
+    `CREATE (m:RIA_META_Metamodel {
+      name: '${e(metamodelName)}',
+      version: '${e(version)}',
+      description: '${e(description)}',
+      long_name: '${e(metamodelName)}',
+      profile_metadata: $profileMetadata${identityColumns}
+    })`,
+    {
+      profileMetadata,
+      ...(identity ? {
+        schemaId: identity.schemaId,
+        family: identity.family,
+        familyVersion: identity.familyVersion,
+        owner: identity.ownerImporterId,
+      } : {}),
+    },
+  );
+
+  const {
+    conceptRows, definesConceptRows, subtypeOfRows, attrRows, conceptAttrRows,
+    relationshipRows, definesRelationshipRows, relSourceRows, relTargetRows,
+  } = buildMetamodelRows(schema, metamodelName);
 
   // Node tables first, then the edges between them: an UNWIND ... MATCH ...
   // CREATE only links rows that already exist. Within the concept batch the
@@ -514,6 +615,231 @@ async function unregisterMetamodel(
   return bindings;
 }
 
+// ---------------------------------------------------------------------------
+// Schema identities (plan WP9)
+// ---------------------------------------------------------------------------
+
+/** Identity inputs of an importer-owned registration (proposal §5). */
+export interface MetamodelIdentityInput {
+  ownerImporterId: string;
+  family: string;
+  /** Linear metamodel version, one of the manifest's `metamodel.writes`. */
+  familyVersion: number;
+  kind: 'static' | 'generated';
+  /** Generated schemas: the stable source ID. */
+  sourceId?: string;
+  /** Generated schemas: descriptor digest of the package's base descriptor for this version. */
+  baseDigest?: string;
+  /**
+   * Static schemas: descriptor digests this version had before the owner
+   * amended it in place while unreleased (manifest `metamodel.supersedes`).
+   * A workspace registered with one of them is rebound, not refused.
+   */
+  supersededDigests?: readonly string[];
+}
+
+/** One `RIA_META_Schema` record, as written. */
+export interface SchemaRecord {
+  schema_id: string;
+  encoding: string;
+  kind: 'static' | 'generated' | 'legacy';
+  owner_importer: string;
+  family: string;
+  family_version: number;
+  source_id: string | null;
+  base_digest: string | null;
+  extension_digest: string | null;
+  descriptor_digest: string | null;
+  rows_digest: string;
+  /** Canonical descriptor JSON; `null` for a legacy record. */
+  descriptor: string | null;
+}
+
+/** What {@link IImportWriteServiceExt.registerMetamodelFromSchema} did. */
+export interface MetamodelRegistration {
+  name: string;
+  /** The bound schema identity; `null` for a registration without identity (built-in, profile). */
+  schemaId: string | null;
+  /**
+   * `registered`: a new row. `unchanged`: already bound. `refreshed`: same
+   * identity, presentation rewritten. `rebound`: the row now binds a
+   * different identity (a legacy binding adopted, or a changed generated
+   * extension).
+   */
+  action: 'registered' | 'unchanged' | 'refreshed' | 'rebound';
+  /**
+   * True when `deferRewrite` held back a `refreshed` or `rebound` rewrite of
+   * the live definition: the caller applies it later by registering again
+   * (publication, plan WP12).
+   */
+  deferred?: boolean;
+}
+
+export interface MetamodelRegistrationOptions {
+  /**
+   * Do not rewrite a live definition (`refreshed`, `rebound`); report it as
+   * deferred instead. A staging run registers this way, so a run that fails
+   * leaves the published namespace's definition as it was (plan WP12).
+   */
+  deferRewrite?: boolean;
+}
+
+/**
+ * A registration that would silently change the content behind a known
+ * metamodel version (proposal §5: `conflicted` for this workspace).
+ */
+export class MetamodelConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MetamodelConflictError';
+  }
+}
+
+/** The stable source ID the write service gives a source (`upsertSource`). */
+export function sourceIdFor(sourceType: string, namespace: string): string {
+  return `${sourceType}::${namespace}`;
+}
+
+/** The `RIA_META_Schema` record of an importer-owned registration of `schema` as `metamodelName`. */
+export function schemaRecordFor(schema: LinkMLSchema, metamodelName: string, identity: MetamodelIdentityInput): SchemaRecord {
+  const descriptor = canonicalMetamodelDescriptor(schema);
+  const digest = descriptorDigest(descriptor);
+  const generated = identity.kind === 'generated';
+  if (generated && !identity.sourceId) throw new Error('a generated schema identity needs the source ID');
+  return {
+    schema_id: computeSchemaId({
+      ownerImporterId: identity.ownerImporterId,
+      family: identity.family,
+      familyVersion: identity.familyVersion,
+      descriptorDigest: digest,
+      // The generated schema arrives complete, so its extension digest is the
+      // digest of the accepted effective descriptor.
+      ...(generated ? { sourceId: identity.sourceId, extensionDigest: digest } : {}),
+    }),
+    encoding: `${SCHEMA_ID_ENCODING}+${DESCRIPTOR_ENCODING}`,
+    kind: identity.kind,
+    owner_importer: identity.ownerImporterId,
+    family: identity.family,
+    family_version: identity.familyVersion,
+    source_id: generated ? identity.sourceId! : null,
+    base_digest: generated ? identity.baseDigest ?? null : null,
+    extension_digest: generated ? digest : null,
+    descriptor_digest: digest,
+    rows_digest: registeredRowsDigest(registeredRowsOf(schema, metamodelName)),
+    descriptor: canonicalJson(descriptor),
+  };
+}
+
+/** Write `record` unless a record with its schema ID exists; identities are immutable. */
+export async function ensureSchemaRecord(db: Pick<IDbModule, 'runQuery'>, record: SchemaRecord): Promise<void> {
+  const rows = await db.runQuery(
+    `MATCH (s:RIA_META_Schema) WHERE s.schema_id = $id RETURN s.schema_id AS id`,
+    { id: record.schema_id },
+  );
+  if (rows.length > 0) return;
+  await db.runQuery(
+    `CREATE (:RIA_META_Schema {
+      schema_id: $schema_id, encoding: $encoding, kind: $kind, owner_importer: $owner_importer,
+      family: $family, family_version: $family_version, source_id: $source_id,
+      base_digest: $base_digest, extension_digest: $extension_digest,
+      descriptor_digest: $descriptor_digest, rows_digest: $rows_digest, descriptor: $descriptor
+    })`,
+    { ...record },
+  );
+}
+
+/**
+ * Queries returning every schema ID something still needs (proposal §5,
+ * retention follows references): a metamodel row binding it and a retained
+ * import run that wrote it. Staged and recovery generations (WP10/WP12) and
+ * saved artifacts that pin a schema (WP30) add their queries here.
+ */
+export const SCHEMA_REFERENCE_QUERIES: readonly string[] = [
+  `MATCH (m:RIA_META_Metamodel) WHERE m.schema_id IS NOT NULL RETURN DISTINCT m.schema_id AS id`,
+  `MATCH (r:RIA_SRC_ImportRun) WHERE r.schema_id IS NOT NULL RETURN DISTINCT r.schema_id AS id`,
+];
+
+/**
+ * Delete the schema records nothing refers to any more. An absent namespace
+ * binding alone does not release a record: the import runs that wrote it keep
+ * it. Returns the deleted IDs.
+ */
+export async function collectUnreferencedSchemas(db: Pick<IDbModule, 'runQuery'>): Promise<string[]> {
+  const all = await db.runQuery(`MATCH (s:RIA_META_Schema) RETURN s.schema_id AS id`);
+  if (all.length === 0) return [];
+  const referenced = new Set<string>();
+  for (const query of SCHEMA_REFERENCE_QUERIES) {
+    for (const row of await db.runQuery(query)) {
+      if (row.id !== null && row.id !== undefined && row.id !== '') referenced.add(String(row.id));
+    }
+  }
+  const unreferenced = all.map((row) => String(row.id ?? '')).filter((id) => id && !referenced.has(id));
+  if (unreferenced.length > 0) {
+    await db.runQuery(`MATCH (s:RIA_META_Schema) WHERE s.schema_id IN $ids DELETE s`, { ids: unreferenced });
+  }
+  return unreferenced;
+}
+
+function rowString(value: unknown): string {
+  return value === null || value === undefined ? '' : String(value);
+}
+
+/**
+ * Why rebinding the stored row to `record` would be wrong, or `null` when
+ * it may be rebound. A row without an identity or with a legacy one is
+ * adopted (the metamodels shipped before WP9 are version 1 of their
+ * families); a generated schema may change its extension within a version;
+ * anything else under a known family version is a conflict.
+ */
+async function identityConflict(
+  db: IDbModule,
+  name: string,
+  stored: Record<string, unknown>,
+  identity: MetamodelIdentityInput,
+  record: SchemaRecord,
+): Promise<string | null> {
+  const storedOwner = rowString(stored.owner);
+  const storedFamily = rowString(stored.family);
+  const storedVersion = stored.familyVersion === null || stored.familyVersion === undefined ? null : Number(stored.familyVersion);
+  if (storedOwner && storedOwner !== identity.ownerImporterId) {
+    return `registered metamodel '${name}' belongs to importer ${storedOwner}, not ${identity.ownerImporterId}`;
+  }
+  if (storedFamily && storedFamily !== identity.family) {
+    return `registered metamodel '${name}' is family ${storedFamily}, not ${identity.family}`;
+  }
+  if (storedVersion !== null && storedVersion !== identity.familyVersion) {
+    return `registered metamodel '${name}' is version ${storedVersion} of ${identity.family}, not version ${identity.familyVersion}`;
+  }
+  const storedId = rowString(stored.schemaId);
+  if (!storedId) return null;
+  const records = await db.runQuery(
+    `MATCH (s:RIA_META_Schema) WHERE s.schema_id = $id
+     RETURN s.kind AS kind, s.base_digest AS base, s.descriptor_digest AS digest`,
+    { id: storedId },
+  );
+  const storedRecord = records[0];
+  const kind = rowString(storedRecord?.kind);
+  if (!storedRecord || kind === 'legacy') return null;
+  if (identity.kind === 'generated') {
+    const storedBase = rowString(storedRecord.base);
+    if (storedBase && identity.baseDigest && storedBase !== identity.baseDigest) {
+      return `metamodel ${identity.family} version ${identity.familyVersion} in this workspace has a different base descriptor ` +
+        `(${storedBase.slice(0, 12)}) than importer ${identity.ownerImporterId} ships (${identity.baseDigest.slice(0, 12)}); ` +
+        'a changed descriptor needs a new metamodel version';
+    }
+    return null;
+  }
+  // A pre-release descriptor of this version that its owner amended in place
+  // (manifest `metamodel.supersedes`) is rebound, not refused. Owner, family
+  // and version already matched above, so only the owning importer can
+  // declare it, and only for its own family.
+  if (identity.supersededDigests?.includes(rowString(storedRecord.digest))) return null;
+  return `metamodel ${identity.family} version ${identity.familyVersion} in this workspace has a different descriptor ` +
+    `(${rowString(storedRecord.digest).slice(0, 12)}) than importer ${identity.ownerImporterId} writes ` +
+    `(${rowString(record.descriptor_digest).slice(0, 12)}); the importer is conflicted for this workspace. ` +
+    'A changed descriptor needs a new metamodel version';
+}
+
 /** A namespace→metamodel binding that outlives the definition it points at. */
 interface MetamodelBinding {
   namespace: string;
@@ -549,50 +875,67 @@ export interface CreateNamespaceParams {
    *  - 'supervised_update_temp': temporary namespace used during a supervised
    *    update review; excluded from normal user-facing views and cleaned up
    *    automatically.
+   *  - the other reserved roles (`RESERVED_NAMESPACE_ROLES`, plan WP10):
+   *    staging and retired generations of an import publication.
+   * A reserved role requires a reserved name and vice versa.
    */
-  namespaceRole: 'imported' | 'authored' | 'supervised_update_temp';
+  namespaceRole: 'imported' | 'authored' | 'supervised_update_temp' | 'import_staging' | 'import_retired';
   namespaceOwningApplication: string;
   replaceExisting?: boolean;
 }
 
 export async function replaceNamespace(db: IDbModule, namespace: string): Promise<void> {
-  // Check if namespace exists; if not, skip deletion
+  await deleteNamespaceCategorization(db, namespace);
+  // A namespace that does not exist has nothing to delete.
+  const engineNamespace = await findEngineNamespace(db, namespace);
   const nsRows = await db.runQuery(
     `MATCH (ns:RIA_UNIV_Namespace) WHERE ns.name = $ns RETURN count(ns) AS cnt`,
     { ns: namespace },
   );
   if (Number(nsRows[0]?.cnt ?? 0) === 0) {
-    return; // Namespace doesn't exist — nothing to delete
+    return;
   }
 
   const t0 = Date.now();
   writeProgress(`  [delete] Replacing namespace '${namespace}'...\n`);
 
-  // Dependency-ordered deletion:
-  const steps: [string, string][] = [
-    ['INSTANCE_REL edges', `MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance) WHERE a.namespace = '${e(namespace)}' OR b.namespace = '${e(namespace)}' DELETE r`],
-    ['RelationshipInstances', `MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE ri.namespace = '${e(namespace)}' DELETE ri`],
-    ['CROSSNS edges', `MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance) WHERE a.namespace = '${e(namespace)}' OR b.namespace = '${e(namespace)}' DELETE r`],
-    ['CrossNSRelInstances', `MATCH (x:RIA_UNIV_CrossNSRelationshipInstance) WHERE x.source_namespace = '${e(namespace)}' OR x.target_namespace = '${e(namespace)}' DELETE x`],
-    ['ConceptInstances', `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = '${e(namespace)}' DETACH DELETE ci`],
-    ['NSR_SOURCE edges', `MATCH (nr:RIA_UNIV_NamespaceRelation)-[r:RIA_UNIV_NSR_SOURCE]->() WHERE nr.source_namespace = '${e(namespace)}' OR nr.target_namespace = '${e(namespace)}' DELETE r`],
-    ['NSR_TARGET edges', `MATCH (nr:RIA_UNIV_NamespaceRelation)-[r:RIA_UNIV_NSR_TARGET]->() WHERE nr.source_namespace = '${e(namespace)}' OR nr.target_namespace = '${e(namespace)}' DELETE r`],
-    ['NamespaceRelation nodes', `MATCH (nr:RIA_UNIV_NamespaceRelation) WHERE nr.source_namespace = '${e(namespace)}' OR nr.target_namespace = '${e(namespace)}' DELETE nr`],
-    ['Namespace node', `MATCH (ns:RIA_UNIV_Namespace) WHERE ns.name = '${e(namespace)}' DETACH DELETE ns`],
+  // Dependency-ordered deletion. Content is selected by engine namespace
+  // (docs/knowledge/persistence/native-namespaces.md); cross-namespace records
+  // and namespace relations carry names and stay name-selected.
+  const sel = engineNamespace === null ? null : inNamespace(engineNamespace);
+  const steps: [string, string, Record<string, unknown>?][] = [
+    ...(sel === null ? [] : [
+      ['INSTANCE_REL edges', `MATCH (:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL ${sel}]->(:RIA_UNIV_ConceptInstance) DELETE r`],
+      ['RelationshipInstances', `MATCH (ri:RIA_UNIV_RelationshipInstance ${sel}) DELETE ri`],
+      ['CROSSNS edges', `MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance)
+        WHERE namespace(a) = $engine OR namespace(b) = $engine DELETE r`, { engine: engineNamespace }],
+    ] as [string, string, Record<string, unknown>?][]),
+    ['CrossNSRelInstances', `MATCH (x:RIA_UNIV_CrossNSRelationshipInstance) WHERE x.source_namespace = $ns OR x.target_namespace = $ns DELETE x`, { ns: namespace }],
+    ...(sel === null ? [] : [
+      ['ConceptInstances', `MATCH (ci:RIA_UNIV_ConceptInstance ${sel}) DETACH DELETE ci`],
+    ] as [string, string, Record<string, unknown>?][]),
+    ['NSR_SOURCE edges', `MATCH (nr:RIA_UNIV_NamespaceRelation)-[r:RIA_UNIV_NSR_SOURCE]->() WHERE nr.source_namespace = $ns OR nr.target_namespace = $ns DELETE r`, { ns: namespace }],
+    ['NSR_TARGET edges', `MATCH (nr:RIA_UNIV_NamespaceRelation)-[r:RIA_UNIV_NSR_TARGET]->() WHERE nr.source_namespace = $ns OR nr.target_namespace = $ns DELETE r`, { ns: namespace }],
+    ['NamespaceRelation nodes', `MATCH (nr:RIA_UNIV_NamespaceRelation) WHERE nr.source_namespace = $ns OR nr.target_namespace = $ns DELETE nr`, { ns: namespace }],
+    ['Namespace node', `MATCH (ns:RIA_UNIV_Namespace) WHERE ns.name = $ns DETACH DELETE ns`, { ns: namespace }],
   ];
 
-  const checkpointAfter = new Set([1, 4]); // after RelInstances and ConceptInstances
-
   for (let i = 0; i < steps.length; i++) {
-    const [label, cypher] = steps[i];
+    const [label, cypher, params] = steps[i];
     const t1 = Date.now();
-    await db.runQuery(cypher);
+    await db.runQuery(cypher, params);
     writeProgress(`  [delete] ${label} (${Date.now() - t1}ms)\n`);
-    if (checkpointAfter.has(i)) {
+    if (label === 'RelationshipInstances' || label === 'ConceptInstances') {
       const tc = Date.now();
       await db.checkpoint();
       writeProgress(`  [delete] checkpoint (${Date.now() - tc}ms)\n`);
     }
+  }
+  // Every member row is gone (category links were deleted first), so the
+  // restrictive drop succeeds; a leftover would make it fail rather than
+  // silently delete content.
+  if (engineNamespace !== null) {
+    await dropEngineNamespaceIfExists(db, engineNamespace);
   }
 
   await db.checkpoint();
@@ -608,6 +951,16 @@ export async function createOrReplaceNamespace(
   }
   if (!params.metamodel || params.metamodel.trim().length === 0) {
     throw new Error('createOrReplaceNamespace: metamodel must be non-empty');
+  }
+  // Reserved names and roles go together (plan WP10): a reserved namespace is
+  // never imported or authored, and no user namespace carries a reserved role,
+  // so readers that select by role and readers that test the name agree.
+  if (isReservedNamespaceName(params.namespace) !== isReservedNamespaceRole(params.namespaceRole)) {
+    throw new Error(
+      isReservedNamespaceName(params.namespace)
+        ? reservedNamespaceMessage(params.namespace)
+        : `Namespace role '${params.namespaceRole}' is reserved for RiaCore's internal namespaces`,
+    );
   }
 
   const mmRows = await db.runQuery(
@@ -668,15 +1021,12 @@ export async function createOrReplaceNamespace(
     await replaceNamespace(db, params.namespace);
   }
 
-  await db.runQuery(
-    `CREATE (n:RIA_UNIV_Namespace {
-      name: '${e(params.namespace)}',
-      metamodel: '${e(params.metamodel)}',
-      namespace_role: '${e(params.namespaceRole)}',
-      namespace_owning_application: '${e(params.namespaceOwningApplication)}',
-      content_hash: ''
-    })`,
-  );
+  await createNamespaceRecord(db, {
+    name: params.namespace,
+    metamodel: params.metamodel,
+    role: params.namespaceRole,
+    owningApplication: params.namespaceOwningApplication,
+  });
 
   await db.runQuery(
     `MATCH (n:RIA_UNIV_Namespace), (m:RIA_META_Metamodel)
@@ -752,12 +1102,12 @@ export async function createOrReplaceNamespace(
 // SourceMaster Upsert
 // ---------------------------------------------------------------------------
 
-async function upsertSource(
+export async function upsertSource(
   db: IDbModule,
   params: BeginSessionParams,
-  configData?: ImportConfigData,
+  configData?: ImporterConfigEnvelope,
 ): Promise<string> {
-  const sourceId = `${params.sourceType}::${params.namespace}`;
+  const sourceId = sourceIdFor(params.sourceType, params.namespace);
   const now = new Date().toISOString();
   const existing = await db.runQuery(
     `MATCH (s:RIA_SRC_Source) WHERE s.source_id = $sourceId RETURN s.config AS config`,
@@ -768,6 +1118,11 @@ async function upsertSource(
     configDigest: params.configDigest,
     metamodelDigest: params.metamodelDigest,
     configDirty: true,
+    // The schema snapshot belongs to the stored configuration, so it is only
+    // replaced together with `config_data`.
+    propertySchema: configData !== undefined && !(params.preserveStoredConfigData && existing.length > 0)
+      ? params.propertySchema
+      : undefined,
   });
   // When preserveStoredConfigData is set and the source already exists,
   // do NOT overwrite config_data — the canonical project_dir (pointing to
@@ -782,6 +1137,7 @@ async function upsertSource(
     await db.runQuery(
       `MATCH (s:RIA_SRC_Source) WHERE s.source_id = '${e(sourceId)}'
        SET s.importer_version = '${e(params.importerVersion)}',
+           s.target_metamodel = '${e(params.metamodel)}',
            s.config = '${e(configJson)}',
            s.updated_at = '${e(now)}'${configDataSet}`,
     );
@@ -835,11 +1191,49 @@ async function upsertSource(
 // ---------------------------------------------------------------------------
 
 /**
- * Extended write service interface that adds metamodel registration.
- * The base IImportWriteService is the SDK contract; this adds the
- * registration method used by the orchestration layer.
+ * The core's import write contract. Importers no longer receive it: since
+ * plan WP6 they send batches over `ria-importer/1`, and the host session
+ * feeds them to an `ImportBatchWriter`.
+ */
+export interface IImportWriteService {
+  beginSession(params: BeginSessionParams): Promise<ImportSession>;
+  bulkCreateConcepts(session: ImportSession, items: ConceptBatch[]): Promise<NodeIdMap>;
+  bulkCreateRelationships(session: ImportSession, items: RelationshipBatch[]): Promise<number>;
+  completeSession(session: ImportSession, stats: ImportStats): Promise<void>;
+  abortSession(session: ImportSession, error: string): Promise<void>;
+}
+
+/** What one consumed batch wrote. */
+export interface BatchWriteReceipt { written: number; dropped: number }
+
+/**
+ * Writes the batches of one session as they stream in, one protocol frame
+ * at a time. With a validator (plan WP8), each frame is checked at the
+ * boundary first and only accepted items are written; a validator that
+ * throws (threshold exceeded) fails the frame and with it the run. The
+ * stable-path lookup of relationship endpoints is the stable path → node ID
+ * map the concept writes returned, so no frame re-reads the namespace. The
+ * semantics match `bulkCreateConcepts` and `bulkCreateRelationships` called
+ * once each.
+ */
+export interface ImportBatchWriter {
+  writeConcepts(batch: ConceptBatch): Promise<BatchWriteReceipt>;
+  writeRelationships(batch: RelationshipBatch): Promise<BatchWriteReceipt>;
+  /** Distinct stable paths written, as `bulkCreateConcepts`'s map size reports. */
+  readonly conceptsCreated: number;
+  readonly relationshipsCreated: number;
+}
+
+/**
+ * Extended write service interface that adds metamodel registration and the
+ * streaming batch writer used by the orchestration layer.
  */
 export interface IImportWriteServiceExt extends IImportWriteService {
+  /**
+   * A writer for the batches of `session`, fed by the importer host session.
+   * Items are checked by `validator` before they are written.
+   */
+  openBatchWriter(session: ImportSession, validator?: BatchValidator): ImportBatchWriter;
   /**
    * Register a metamodel from a parsed LinkML schema.
    *
@@ -849,10 +1243,193 @@ export interface IImportWriteServiceExt extends IImportWriteService {
   registerMetamodelFromSchema(
     schema: LinkMLSchema,
     metamodelName: string,
-  ): Promise<void>;
+    /**
+     * Importer-owned registrations (plan WP9) bind an immutable schema
+     * identity; a changed descriptor under a known static version throws
+     * {@link MetamodelConflictError}. Without it (built-in and profile
+     * metamodels) registration is keyed by the LinkML version string, as
+     * before.
+     */
+    identity?: MetamodelIdentityInput,
+    options?: MetamodelRegistrationOptions,
+  ): Promise<MetamodelRegistration>;
 }
 
-export function createImportWriteService(dbModule: IDbModule): IImportWriteServiceExt {
+export interface ImportWriteServiceOptions {
+  /** Awaited before each concept or relationship chunk, including streamed batches. */
+  beforeChunk?: (session: ImportSession) => Promise<void>;
+}
+
+export function createImportWriteService(dbModule: IDbModule, options: ImportWriteServiceOptions = {}): IImportWriteServiceExt {
+  // The session namespace's engine namespace, which every row and intra edge
+  // of the session is a member of (docs/knowledge/persistence/native-namespaces.md).
+  // Resolved once per write call or batch writer, never per row: the session
+  // namespace was (re)created when the session began and keeps its engine
+  // namespace until it is replaced or deleted.
+  function sessionEngineNamespace(session: ImportSession): Promise<string> {
+    return requireEngineNamespace(dbModule, session.namespace);
+  }
+
+  // Concept rows, created in chunks in the session namespace. Returns the
+  // stable-path map and the row count.
+  async function insertConcepts(
+    session: ImportSession,
+    engineNamespace: string,
+    batches: ConceptBatch[],
+    finalNewline = true,
+  ): Promise<{ nodeIdMap: Map<string, number>; rows: number }> {
+    const sel = inNamespace(engineNamespace);
+    const nodeIdMap: Map<string, number> = new Map();
+    let rowCount = 0;
+    let totalInserted = 0;
+    const totalItems = batches.reduce((s, b) => s + b.items.length, 0);
+    for (const batch of batches) {
+      const items = batch.items;
+      for (let offset = 0; offset < items.length; offset += CHUNK_SIZE) {
+        await options.beforeChunk?.(session);
+        const chunk = items.slice(offset, offset + CHUNK_SIZE);
+        const t0 = Date.now();
+
+        const listItems = chunk.map(item => {
+          // The core copies the stable path into `attributes.stable_path`
+          // itself (plan WP8): endpoint resolution keys on it, so a mapper that
+          // left it out used to lose every edge of the node silently.
+          const attrsJson = e(JSON.stringify({ ...item.attributes, stable_path: item.stablePath }));
+          return `{concept: '${e(batch.concept)}', attributes: '${attrsJson}', stable_path: '${e(item.stablePath)}'}`;
+        });
+
+        const rows = await dbModule.runQuery(
+          `UNWIND [${listItems.join(', ')}] AS item
+           CREATE (ci:RIA_UNIV_ConceptInstance {
+             concept: item.concept,
+             metamodel: '${e(session.metamodel)}',
+             attributes: item.attributes
+           } ${sel})
+           RETURN item.stable_path AS stable_path, ci.node_id AS node_id`,
+        );
+
+        rowCount += rows.length;
+        for (const row of rows) {
+          if (row.node_id != null && row.stable_path != null) {
+            nodeIdMap.set(String(row.stable_path), Number(row.node_id));
+          }
+        }
+        totalInserted += chunk.length;
+        const elapsed = Date.now() - t0;
+        writeProgress(`\r  [concepts] ${totalInserted}/${totalItems} (${batch.concept} +${chunk.length} in ${elapsed}ms)   `);
+      }
+    }
+    if (finalNewline) writeProgress('\n');
+    return { nodeIdMap, rows: rowCount };
+  }
+
+  // stablePath → node_id of every concept instance of the session namespace.
+  async function loadStablePathMap(engineNamespace: string): Promise<Map<string, number>> {
+    // Build stablePath → node_id map from all ConceptInstances in this namespace.
+    const ciRows = await dbModule.runQuery(
+      `MATCH (ci:RIA_UNIV_ConceptInstance ${inNamespace(engineNamespace)})
+       RETURN ci.node_id AS node_id, ci.attributes AS attributes`,
+    );
+
+    const stablePathMap = new Map<string, number>();
+    for (const row of ciRows) {
+      try {
+        const attrs = JSON.parse(String(row.attributes ?? '{}'));
+        if (attrs.stable_path) stablePathMap.set(String(attrs.stable_path), Number(row.node_id));
+      } catch { /* skip */ }
+    }
+
+    return stablePathMap;
+  }
+
+  // Relationship rows whose endpoints resolve through stablePathMap.
+  async function insertRelationships(
+    session: ImportSession,
+    engineNamespace: string,
+    batches: RelationshipBatch[],
+    stablePathMap: Map<string, number>,
+    finalNewline = true,
+  ): Promise<{ created: number }> {
+    const sel = inNamespace(engineNamespace);
+    let totalCreated = 0;
+    for (const batch of batches) {
+      const resolved = batch.items.flatMap(item => {
+        const src = stablePathMap.get(item.sourceStablePath);
+        const tgt = stablePathMap.get(item.targetStablePath);
+        if (src === undefined || tgt === undefined) return [];
+        return [{ src, tgt, attributes: item.attributes ?? {} }];
+      });
+
+      if (resolved.length === 0) continue;
+
+      let totalRelInserted = 0;
+      for (let offset = 0; offset < resolved.length; offset += CHUNK_SIZE) {
+        await options.beforeChunk?.(session);
+        const chunk = resolved.slice(offset, offset + CHUNK_SIZE);
+        const t0 = Date.now();
+
+        // Step 1: bulk-create RelationshipInstance nodes.
+        //
+        // The rows travel as a `$rows` parameter rather than inlined into the
+        // statement text. Inlining made every chunk a fresh multi-KB statement
+        // to parse and plan, which dominated the write: measured at about
+        // 4.6ms per relationship on a real CGraph import, against roughly
+        // 95us per relationship for the parameterized path.
+        //
+        // Edge attributes travel through the same rows as concept attributes
+        // do. They were previously hard-coded to '{}', which silently dropped
+        // every value an importer put on a relationship — the SDK declares
+        // RelationshipBatch.items[].attributes, so callers reasonably assumed
+        // it was persisted.
+        const createRows = await dbModule.runQuery(
+          `UNWIND $rows AS item
+           CREATE (ri:RIA_UNIV_RelationshipInstance {
+             relationship: $relationship,
+             metamodel: $metamodel,
+             source_node_id: item.src,
+             target_node_id: item.tgt,
+             attributes: item.attributes
+           } ${sel})
+           RETURN ri.edge_id AS edge_id,
+                  ri.source_node_id AS src,
+                  ri.target_node_id AS tgt`,
+          {
+            rows: chunk.map(r => ({
+              src: r.src,
+              tgt: r.tgt,
+              attributes: JSON.stringify(r.attributes),
+            })),
+            relationship: batch.relationship,
+            metamodel: session.metamodel,
+          },
+        );
+
+        // Step 2: create INSTANCE_REL graph edges through the shared helper,
+        // which owns the statement shape and its batching; the edges are
+        // members of the session namespace like their endpoints. See
+        // createInstanceRelEdges for why each endpoint is resolved in its own
+        // keyed MATCH and why that shape is RiaGraph-only.
+        await createInstanceRelEdges(
+          createRows.map(r => ({
+            source_node_id: Number(r.src),
+            target_node_id: Number(r.tgt),
+            edge_id: Number(r.edge_id),
+            relationship: batch.relationship,
+            metamodel: session.metamodel,
+          })),
+          dbModule,
+          engineNamespace,
+        );
+
+        totalCreated += createRows.length;
+        totalRelInserted += createRows.length;
+        writeProgress(`\r  [relationships] ${batch.relationship} +${totalRelInserted} (${Date.now() - t0}ms)   `);
+      }
+    }
+    if (finalNewline) writeProgress('\n');
+    return { created: totalCreated };
+  }
+
   return {
     // -----------------------------------------------------------------
     // registerMetamodelFromSchema (extended, not part of SDK interface)
@@ -860,19 +1437,63 @@ export function createImportWriteService(dbModule: IDbModule): IImportWriteServi
     async registerMetamodelFromSchema(
       schema: LinkMLSchema,
       metamodelName: string,
-    ): Promise<void> {
+      identity?: MetamodelIdentityInput,
+      options?: MetamodelRegistrationOptions,
+    ): Promise<MetamodelRegistration> {
       // Returns the rows rather than a count, so the stored version comes back
       // in the same round trip that answers whether it is registered at all.
       const mmRows = await dbModule.runQuery(
-        `MATCH (m:RIA_META_Metamodel) WHERE m.name = $name RETURN m.version AS version`,
+        `MATCH (m:RIA_META_Metamodel) WHERE m.name = $name
+         RETURN m.version AS version, m.schema_id AS schemaId, m.family AS family,
+                m.family_version AS familyVersion, m.owner_importer AS owner`,
         { name: metamodelName },
       );
       const schemaVersion = schema.version ?? '1.0.0';
 
+      if (identity) {
+        const record = schemaRecordFor(schema, metamodelName, identity);
+        const rowIdentity: MetamodelRowIdentity = {
+          schemaId: record.schema_id,
+          family: identity.family,
+          familyVersion: identity.familyVersion,
+          ownerImporterId: identity.ownerImporterId,
+        };
+        let action: MetamodelRegistration['action'];
+        if (mmRows.length === 0) {
+          await registerMetamodel(dbModule, schema, metamodelName, rowIdentity);
+          action = 'registered';
+        } else if (rowString(mmRows[0].schemaId) === record.schema_id) {
+          // Same identity. Presentation and prose (descriptions, rendering)
+          // are not part of it; a changed LinkML version string still
+          // rewrites them, as before WP9.
+          action = rowString(mmRows[0].version) === schemaVersion ? 'unchanged' : 'refreshed';
+        } else {
+          const conflict = await identityConflict(dbModule, metamodelName, mmRows[0], identity, record);
+          if (conflict) throw new MetamodelConflictError(conflict);
+          action = 'rebound';
+        }
+        if ((action === 'refreshed' || action === 'rebound') && options?.deferRewrite) {
+          return { name: metamodelName, schemaId: record.schema_id, action, deferred: true };
+        }
+        if (action === 'refreshed' || action === 'rebound') {
+          writeProgress(
+            `  [metamodel] ${action === 'rebound' ? 'Rebinding' : 'Refreshing'} '${metamodelName}' ` +
+            `(${identity.family} version ${identity.familyVersion})\n`,
+          );
+          const bindings = await unregisterMetamodel(dbModule, metamodelName);
+          await registerMetamodel(dbModule, schema, metamodelName, rowIdentity);
+          await restoreMetamodelBindings(dbModule, metamodelName, bindings);
+        }
+        await ensureSchemaRecord(dbModule, record);
+        if (action === 'rebound') await collectUnreferencedSchemas(dbModule);
+        return { name: metamodelName, schemaId: record.schema_id, action };
+      }
+
       if (mmRows.length > 0) {
         const storedVersion = String(mmRows[0]?.version ?? '');
         if (storedVersion === schemaVersion) {
-          return; // Already registered at this version — idempotent (Req 1.2, 4.5)
+          // Already registered at this version — idempotent (Req 1.2, 4.5)
+          return { name: metamodelName, schemaId: rowString(mmRows[0]?.schemaId) || null, action: 'unchanged' };
         }
         // Registration is CREATE-only, so an existing definition is not
         // updated in place — it is removed and written again. Without this a
@@ -889,10 +1510,11 @@ export function createImportWriteService(dbModule: IDbModule): IImportWriteServi
         const bindings = await unregisterMetamodel(dbModule, metamodelName);
         await registerMetamodel(dbModule, schema, metamodelName);
         await restoreMetamodelBindings(dbModule, metamodelName, bindings);
-        return;
+        return { name: metamodelName, schemaId: null, action: 'refreshed' };
       }
 
       await registerMetamodel(dbModule, schema, metamodelName);
+      return { name: metamodelName, schemaId: null, action: 'registered' };
     },
 
     // -----------------------------------------------------------------
@@ -944,7 +1566,8 @@ export function createImportWriteService(dbModule: IDbModule): IImportWriteServi
           started_at: '${e(startedAt)}',
           completed_at: '',
           stats: '',
-          triggered_by: '${e(params.triggeredBy)}'
+          triggered_by: '${e(params.triggeredBy)}'${params.schemaId ? `,
+          schema_id: '${e(params.schemaId)}'` : ''}
         })`,
       );
 
@@ -985,43 +1608,7 @@ export function createImportWriteService(dbModule: IDbModule): IImportWriteServi
       session: ImportSession,
       batches: ConceptBatch[],
     ): Promise<NodeIdMap> {
-      const nodeIdMap: Map<string, number> = new Map();
-      let totalInserted = 0;
-      const totalItems = batches.reduce((s, b) => s + b.items.length, 0);
-      for (const batch of batches) {
-        const items = batch.items;
-        for (let offset = 0; offset < items.length; offset += CHUNK_SIZE) {
-          const chunk = items.slice(offset, offset + CHUNK_SIZE);
-          const t0 = Date.now();
-
-          const listItems = chunk.map(item => {
-            const attrsJson = e(JSON.stringify(item.attributes));
-            return `{concept: '${e(batch.concept)}', attributes: '${attrsJson}', stable_path: '${e(item.stablePath)}'}`;
-          });
-
-          const rows = await dbModule.runQuery(
-            `UNWIND [${listItems.join(', ')}] AS item
-             CREATE (ci:RIA_UNIV_ConceptInstance {
-               namespace: '${e(session.namespace)}',
-               concept: item.concept,
-               metamodel: '${e(session.metamodel)}',
-               attributes: item.attributes
-             })
-             RETURN item.stable_path AS stable_path, ci.node_id AS node_id`,
-          );
-
-          for (const row of rows) {
-            if (row.node_id != null && row.stable_path != null) {
-              nodeIdMap.set(String(row.stable_path), Number(row.node_id));
-            }
-          }
-          totalInserted += chunk.length;
-          const elapsed = Date.now() - t0;
-          writeProgress(`\r  [concepts] ${totalInserted}/${totalItems} (${batch.concept} +${chunk.length} in ${elapsed}ms)   `);
-        }
-      }
-      writeProgress('\n');
-      return nodeIdMap;
+      return (await insertConcepts(session, await sessionEngineNamespace(session), batches)).nodeIdMap;
     },
 
     // -----------------------------------------------------------------
@@ -1031,99 +1618,40 @@ export function createImportWriteService(dbModule: IDbModule): IImportWriteServi
       session: ImportSession,
       batches: RelationshipBatch[],
     ): Promise<number> {
-      let totalCreated = 0;
+      const engineNamespace = await sessionEngineNamespace(session);
+      const stablePathMap = await loadStablePathMap(engineNamespace);
+      return (await insertRelationships(session, engineNamespace, batches, stablePathMap)).created;
+    },
 
-      // Build stablePath → node_id map from all ConceptInstances in this namespace.
-      const ciRows = await dbModule.runQuery(
-        `MATCH (ci:RIA_UNIV_ConceptInstance)
-         WHERE ci.namespace = '${e(session.namespace)}'
-         RETURN ci.node_id AS node_id, ci.attributes AS attributes`,
-      );
-
+    openBatchWriter(session: ImportSession, validator?: BatchValidator): ImportBatchWriter {
+      let relationshipsCreated = 0;
+      // stable path → node ID of every concept this session wrote. The
+      // namespace was replaced when the session began, so this is the whole
+      // namespace; a later duplicate wins, as a re-read of the namespace did.
       const stablePathMap = new Map<string, number>();
-      for (const row of ciRows) {
-        try {
-          const attrs = JSON.parse(String(row.attributes ?? '{}'));
-          if (attrs.stable_path) stablePathMap.set(String(attrs.stable_path), Number(row.node_id));
-        } catch { /* skip */ }
-      }
-
-      for (const batch of batches) {
-        const resolved = batch.items.flatMap(item => {
-          const src = stablePathMap.get(item.sourceStablePath);
-          const tgt = stablePathMap.get(item.targetStablePath);
-          if (src === undefined || tgt === undefined) return [];
-          return [{ src, tgt, attributes: item.attributes ?? {} }];
-        });
-
-        if (resolved.length === 0) continue;
-
-        let totalRelInserted = 0;
-        for (let offset = 0; offset < resolved.length; offset += CHUNK_SIZE) {
-          const chunk = resolved.slice(offset, offset + CHUNK_SIZE);
-          const t0 = Date.now();
-
-          // Step 1: bulk-create RelationshipInstance nodes.
-          //
-          // The rows travel as a `$rows` parameter rather than inlined into the
-          // statement text. Inlining made every chunk a fresh multi-KB statement
-          // to parse and plan, which dominated the write: measured at about
-          // 4.6ms per relationship on a real CGraph import, against roughly
-          // 95us per relationship for the parameterized path.
-          //
-          // Edge attributes travel through the same rows as concept attributes
-          // do. They were previously hard-coded to '{}', which silently dropped
-          // every value an importer put on a relationship — the SDK declares
-          // RelationshipBatch.items[].attributes, so callers reasonably assumed
-          // it was persisted.
-          const createRows = await dbModule.runQuery(
-            `UNWIND $rows AS item
-             CREATE (ri:RIA_UNIV_RelationshipInstance {
-               namespace: $namespace,
-               relationship: $relationship,
-               metamodel: $metamodel,
-               source_node_id: item.src,
-               target_node_id: item.tgt,
-               attributes: item.attributes
-             })
-             RETURN ri.edge_id AS edge_id,
-                    ri.source_node_id AS src,
-                    ri.target_node_id AS tgt`,
-            {
-              rows: chunk.map(r => ({
-                src: r.src,
-                tgt: r.tgt,
-                attributes: JSON.stringify(r.attributes),
-              })),
-              namespace: session.namespace,
-              relationship: batch.relationship,
-              metamodel: session.metamodel,
-            },
-          );
-
-          // Step 2: create INSTANCE_REL graph edges through the shared helper,
-          // which owns the statement shape and its batching. This used to be a
-          // duplicated local copy of the same logic; see createInstanceRelEdges
-          // for why each endpoint is resolved in its own keyed MATCH and why
-          // that shape is RiaGraph-only.
-          await createInstanceRelEdges(
-            createRows.map(r => ({
-              source_node_id: Number(r.src),
-              target_node_id: Number(r.tgt),
-              edge_id: Number(r.edge_id),
-              relationship: batch.relationship,
-              metamodel: session.metamodel,
-            })),
-            dbModule,
-          );
-
-          totalCreated += createRows.length;
-          totalRelInserted += createRows.length;
-          writeProgress(`\r  [relationships] ${batch.relationship} +${totalRelInserted} (${Date.now() - t0}ms)   `);
-        }
-      }
-      writeProgress('\n');
-      return totalCreated;
+      // Resolved at the first write and reused by every later batch.
+      let resolved: Promise<string> | null = null;
+      const engine = (): Promise<string> => (resolved ??= sessionEngineNamespace(session));
+      return {
+        async writeConcepts(batch) {
+          const items = validator ? validator.acceptConcepts(batch) : batch.items;
+          const { nodeIdMap, rows } = items.length > 0
+            ? await insertConcepts(session, await engine(), [{ concept: batch.concept, items }], false)
+            : { nodeIdMap: new Map<string, number>(), rows: 0 };
+          for (const [key, nodeId] of nodeIdMap) stablePathMap.set(key, nodeId);
+          return { written: rows, dropped: batch.items.length - rows };
+        },
+        async writeRelationships(batch) {
+          const items = validator ? validator.acceptRelationships(batch) : batch.items;
+          const { created } = items.length > 0
+            ? await insertRelationships(session, await engine(), [{ relationship: batch.relationship, items }], stablePathMap, false)
+            : { created: 0 };
+          relationshipsCreated += created;
+          return { written: created, dropped: batch.items.length - created };
+        },
+        get conceptsCreated() { return stablePathMap.size; },
+        get relationshipsCreated() { return relationshipsCreated; },
+      };
     },
 
     // -----------------------------------------------------------------

@@ -4,15 +4,21 @@
   "private": true,
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "ria-importer-bundle": "scripts/bundle-importer.mjs",
+    "ria-importer": "scripts/ria-importer.mjs"
+  },
   "scripts": {
     "build": "tsc",
     "test": "vitest --run --passWithNoTests"
   },
   "dependencies": {
-    "@riacore/app-contracts": "workspace:*"
+    "@riacore/app-contracts": "workspace:*",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
+    "esbuild": "0.28.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.10"
   }

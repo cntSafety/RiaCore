@@ -23,6 +23,7 @@ import { DatabaseOutlined, ImportOutlined, SafetyOutlined, FolderOutlined } from
 import { useQuery } from '@tanstack/react-query';
 import { useWorkspaceStore, type NamespaceContext } from '../store/workspaceStore';
 import { api } from '../api/riacore';
+import { isReservedNamespaceName } from '@riacore/app-contracts';
 
 interface WorkspaceSidebarProps {
   onSelectNamespace?: (ns: NamespaceContext) => void;
@@ -64,7 +65,9 @@ export function WorkspaceSidebar({ onSelectNamespace, onNavigateHome }: Workspac
   );
 
   const namespaces: NamespaceContext[] = namespaceRows
-    .filter((ns) => ns.role !== 'supervised_update_temp')
+    // The core already omits internal namespaces; this keeps the sidebar
+    // correct against an older core (plan WP10).
+    .filter((ns) => ns.role !== 'supervised_update_temp' && !isReservedNamespaceName(ns.name))
     .map((ns) => ({
       namespaceId: ns.namespaceId,
       name: ns.name,

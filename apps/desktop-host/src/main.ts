@@ -400,14 +400,14 @@ async function bootstrap(): Promise<void> {
           label: 'Copy Malfunction',
           accelerator: 'CmdOrCtrl+D',
           enabled: false,
-          click: () => { BrowserWindow.getFocusedWindow()?.webContents.send('menu.copyMalfunction'); },
+          click: (_item, window) => { (window instanceof BrowserWindow ? window : BrowserWindow.getFocusedWindow())?.webContents.send('menu.copyMalfunction'); },
         },
         {
           id: 'edit-paste-malfunction',
           label: 'Paste Malfunction',
           accelerator: 'CmdOrCtrl+Shift+D',
           enabled: false,
-          click: () => { BrowserWindow.getFocusedWindow()?.webContents.send('menu.pasteMalfunction'); },
+          click: (_item, window) => { (window instanceof BrowserWindow ? window : BrowserWindow.getFocusedWindow())?.webContents.send('menu.pasteMalfunction'); },
         },
         { type: 'separator' },
         {

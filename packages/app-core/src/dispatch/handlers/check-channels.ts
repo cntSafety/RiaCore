@@ -29,7 +29,7 @@
 import { randomUUID } from 'node:crypto';
 import { evaluateSysmlPortAsil } from '../../checks/sysml-port-asil-evaluator.js';
 import type { ApplicableCheck, CheckRunSummary, CheckPageResult, CheckViolation, CheckFinding, CheckFindingCategory } from '@riacore/app-contracts';
-import { resolveAttributeKey } from '@riacore/app-contracts';
+import { isSysmlPortAsilEvaluator, resolveAttributeKey } from '@riacore/app-contracts';
 import type { createRegistry } from '../channel-registry.js';
 import { extractNodeName } from '../utils/node-name.js';
 import {
@@ -42,6 +42,14 @@ import {
   loadCheckSummaryFromFile,
   saveCheckSummaryToFile,
 } from '../../checks/check-file-service.js';
+import {
+  findEngineNamespace,
+  inNamespace,
+  loadNamespaceDirectory,
+  namespaceSelector,
+} from '../../namespaces/engine-namespaces.js';
+import { checkCategoryLinkPolicy, readCategoryLinkPolicyMode } from '../../ucm/link-policy.js';
+import { rewriteCheckNamespaceScope } from '../../checks/check-namespace-rewrite.js';
 
 type Registry = ReturnType<typeof createRegistry>;
 
@@ -105,10 +113,13 @@ async function loadViolationRows(
   // node_id values come from our own DB query (integers) so this is safe.
   const idList = nodeIds.join(', ');
 
+  // The namespace name is that of the row whose engine namespace the node is
+  // a member of (docs/knowledge/persistence/native-namespaces.md).
   const rows = await dbModule.runQuery(
     `MATCH (n:RIA_UNIV_ConceptInstance)
      WHERE n.node_id IN [${idList}]
-     RETURN n.node_id AS node_id, n.namespace AS namespace,
+     OPTIONAL MATCH (nNs:RIA_UNIV_Namespace) WHERE nNs.engine_namespace = namespace(n)
+     RETURN n.node_id AS node_id, nNs.name AS namespace,
             n.concept AS concept, n.attributes AS attributes`,
     {},
   );
@@ -150,6 +161,57 @@ async function loadViolationRows(
       },
     } satisfies CheckViolation;
   });
+}
+
+/**
+ * Drop violations that lie in a reserved namespace (plan WP10). A check query
+ * is user-authored Cypher scoped by `$namespace` only where its author scoped
+ * it; a query that also matches unanchored elements (for example every
+ * component without a malfunction) would otherwise report the elements of a
+ * staging generation. Filtering the result keeps every check correct without
+ * editing check files.
+ */
+async function withoutReservedNamespaces(
+  dbModule: import('../../db/db-module.js').IDbModule,
+  nodeIds: number[],
+): Promise<number[]> {
+  if (nodeIds.length === 0) return nodeIds;
+  // Members of the hidden namespaces' engine namespaces (reserved names and
+  // the Git update's scratch role); none exist most of the time.
+  const hiddenEngineNamespaces = (await loadNamespaceDirectory(dbModule)).entries
+    .filter((entry) => entry.reserved)
+    .map((entry) => entry.engineNamespace);
+  if (hiddenEngineNamespaces.length === 0) return nodeIds;
+  const hidden = namespaceSelector(hiddenEngineNamespaces);
+  const reserved = new Set<number>();
+  // Integers from our own query, as in loadViolationRows.
+  const CHUNK = 5000;
+  for (let i = 0; i < nodeIds.length; i += CHUNK) {
+    const rows = await dbModule.runQuery(
+      `MATCH (n:RIA_UNIV_ConceptInstance ${hidden})
+       WHERE n.node_id IN [${nodeIds.slice(i, i + CHUNK).join(', ')}]
+       RETURN n.node_id AS node_id`,
+      {},
+    );
+    for (const row of rows) reserved.add(Number(row.node_id));
+  }
+  return reserved.size === 0 ? nodeIds : nodeIds.filter((id) => !reserved.has(id));
+}
+
+/**
+ * `[{cnt}]` with the number of concept instances in `namespace`; a namespace
+ * that does not exist has none.
+ */
+async function countNamespaceConcepts(
+  dbModule: import('../../db/db-module.js').IDbModule,
+  namespace: string,
+): Promise<Record<string, unknown>[]> {
+  const engineNamespace = await findEngineNamespace(dbModule, namespace);
+  if (engineNamespace === null) return [{ cnt: 0 }];
+  return dbModule.runQuery(
+    `MATCH (n:RIA_UNIV_ConceptInstance ${inNamespace(engineNamespace)})
+     RETURN count(n) AS cnt`,
+  );
 }
 
 // ── Channel registration ──────────────────────────────────────────────────────
@@ -207,12 +269,31 @@ export function registerCheckChannels(registry: Registry): void {
       throw new Error(`Check "${payload.checkId}" contains a write operation: ${writeReason}`);
     }
 
-    // Execute the user Cypher with $namespace auto-injected
+    // Execute the user Cypher with $namespace (the RiaCore name) and
+    // $engineNamespace (its engine namespace, for `namespace(n) = $engineNamespace`;
+    // '' when the namespace does not exist, which matches nothing) auto-injected,
+    // or the built-in evaluator, which reports the authored endpoints of failing links.
     let rawRows: Record<string, unknown>[];
-    try {
-      rawRows = await deps.dbModule.runQuery(checkDef.query, { namespace: payload.namespace });
-    } catch (err) {
-      throw new Error(`Check query execution failed: ${String(err)}`);
+    if (checkDef.evaluator === 'category-link-policy') {
+      const report = await checkCategoryLinkPolicy(deps.dbModule, {
+        mode: readCategoryLinkPolicyMode(workingDir),
+        namespace: payload.namespace,
+      });
+      const authored = new Set(report.violations
+        .filter((violation) => violation.authoredNamespace === payload.namespace)
+        .map((violation) => violation.authoredNodeId));
+      rawRows = [...authored].map((violation) => ({ violation }));
+    } else {
+      // A check written in the RiaCore form (`v.namespace = $namespace`) is
+      // translated to the engine namespace first (RIA-GAP-174); the check
+      // file is not changed.
+      const engineNamespace = await findEngineNamespace(deps.dbModule, payload.namespace);
+      const { query } = rewriteCheckNamespaceScope(checkDef.query, engineNamespace);
+      try {
+        rawRows = await deps.dbModule.runQuery(query, { namespace: payload.namespace, engineNamespace: engineNamespace ?? '' });
+      } catch (err) {
+        throw new Error(`Check query execution failed: ${String(err)}`);
+      }
     }
 
     // Extract violation node IDs: use the first column that contains integer values
@@ -220,7 +301,7 @@ export function registerCheckChannels(registry: Registry): void {
     let nodeIds: number[] = [];
     let computedAttributes: Record<number, Record<string, string>> | undefined;
     let findings: Record<number, CheckFinding[]> | undefined;
-    if (checkDef.evaluator) {
+    if (isSysmlPortAsilEvaluator(checkDef.evaluator)) {
       const evaluated = evaluateSysmlPortAsil(rawRows, checkDef.evaluator);
       nodeIds = evaluated.nodeIds;
       computedAttributes = evaluated.computedAttributes;
@@ -240,6 +321,8 @@ export function registerCheckChannels(registry: Registry): void {
         }
       }
     }
+
+    nodeIds = await withoutReservedNamespaces(deps.dbModule, nodeIds);
 
     // Store run state for pagination
     const runId = randomUUID();
@@ -349,11 +432,7 @@ export function registerCheckChannels(registry: Registry): void {
     // structural changes (added/deleted nodes) on subsequent loads.
     let nodeCountSnapshot = 0;
     try {
-      const countRows = await deps.dbModule.runQuery(
-        `MATCH (n:RIA_UNIV_ConceptInstance) WHERE n.namespace = $namespace
-         RETURN count(n) AS cnt`,
-        { namespace: payload.namespace },
-      );
+      const countRows = await countNamespaceConcepts(deps.dbModule, payload.namespace);
       if (countRows.length > 0) {
         const val = countRows[0].cnt;
         nodeCountSnapshot = typeof val === 'bigint' ? Number(val) : typeof val === 'number' ? val : 0;
@@ -395,11 +474,7 @@ export function registerCheckChannels(registry: Registry): void {
     // 1. Check if the namespace node count has changed since the last run.
     //    A count mismatch means nodes were added or deleted.
     try {
-      const countRows = await deps.dbModule.runQuery(
-        `MATCH (n:RIA_UNIV_ConceptInstance) WHERE n.namespace = $namespace
-         RETURN count(n) AS cnt`,
-        { namespace: payload.namespace },
-      );
+      const countRows = await countNamespaceConcepts(deps.dbModule, payload.namespace);
       if (countRows.length > 0) {
         const val = countRows[0].cnt;
         const currentCount = typeof val === 'bigint' ? Number(val) : typeof val === 'number' ? val : 0;

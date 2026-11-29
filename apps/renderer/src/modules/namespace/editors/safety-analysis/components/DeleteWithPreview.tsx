@@ -19,43 +19,54 @@
  */
 import { Modal, Spin, Tag, Space, theme } from 'antd';
 import { ExclamationCircleOutlined } from '@ant-design/icons';
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { api } from '../../../../../api/riacore';
 import type { DeleteImpactPreview } from '@riacore/app-contracts';
 
 interface DeleteWithPreviewProps {
   nodeId: number;
+  requirePreview?: boolean;
   onConfirm: () => void | Promise<void>;
   /** Called when the user dismisses the modal without confirming (Cancel / mask / Esc). */
   onCancel?: () => void;
   children: (openPreview: () => void) => React.ReactNode;
 }
 
-export function DeleteWithPreview({ nodeId, onConfirm, onCancel, children }: DeleteWithPreviewProps) {
+export function DeleteWithPreview({ nodeId, requirePreview = false, onConfirm, onCancel, children }: DeleteWithPreviewProps) {
   const { token } = theme.useToken();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [preview, setPreview] = useState<DeleteImpactPreview | null>(null);
   const [confirming, setConfirming] = useState(false);
 
+  const [deleteError, setDeleteError] = useState('');
+  const requestId = useRef(0);
+
   const openPreview = useCallback(async () => {
+    const request = ++requestId.current;
+    setDeleteError('');
+    setPreview(null);
     setOpen(true);
     setLoading(true);
     try {
       const data = await api.safety.previewDeleteImpact(nodeId);
-      setPreview(data);
+      if (request === requestId.current) setPreview(data);
     } catch {
-      setPreview(null);
+      if (request === requestId.current) setPreview(null);
     } finally {
-      setLoading(false);
+      if (request === requestId.current) setLoading(false);
     }
   }, [nodeId]);
 
   const handleOk = async () => {
+    if (confirming || (requirePreview && (loading || !preview))) return;
+    setDeleteError('');
     setConfirming(true);
     try {
       await onConfirm();
       setOpen(false);
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : 'Could not delete the element.');
     } finally {
       setConfirming(false);
     }
@@ -68,10 +79,10 @@ export function DeleteWithPreview({ nodeId, onConfirm, onCancel, children }: Del
         title={<Space><ExclamationCircleOutlined style={{ color: '#faad14' }} />Delete Impact Preview</Space>}
         open={open}
         onOk={handleOk}
-        onCancel={() => { setOpen(false); onCancel?.(); }}
+        onCancel={() => { if (!confirming) { setOpen(false); onCancel?.(); } }}
         confirmLoading={confirming}
         okText="Delete"
-        okButtonProps={{ danger: true }}
+        okButtonProps={{ danger: true, disabled: requirePreview && (loading || !preview) }}
         width={480}
       >
         {loading ? (
@@ -99,11 +110,13 @@ export function DeleteWithPreview({ nodeId, onConfirm, onCancel, children }: Del
             )}
             {preview.relationships.length > 0 && (
               <div style={{ marginBottom: 8 }}>
-                <div style={{ fontWeight: 500, marginBottom: 4 }}>Relationships that will be removed:</div>
+                <div style={{ fontWeight: 500, marginBottom: 4 }}>{preview.element.concept === 'safety_task' ? 'Malfunctions that will lose this task link' : 'Relationships that will be removed:'}</div>
                 {preview.relationships.map(r => (
                   <div key={r.edge_id} style={{ paddingLeft: 12, color: token.colorTextSecondary }}>
-                    <Tag style={{ fontSize: 11 }}>{r.relationship}</Tag>
-                    <span style={{ color: token.colorTextTertiary }}>({r.type})</span>
+                    {r.linkedMalfunctionName ?? <>
+                      <Tag style={{ fontSize: 11 }}>{r.relationship}</Tag>
+                      <span style={{ color: token.colorTextTertiary }}>({r.type})</span>
+                    </>}
                   </div>
                 ))}
               </div>
@@ -113,8 +126,11 @@ export function DeleteWithPreview({ nodeId, onConfirm, onCancel, children }: Del
             </div>
           </div>
         ) : (
-          <p>Unable to load impact preview. The element will be deleted with all owned children.</p>
+          requirePreview
+            ? <p role="alert">Could not load the deletion preview. <button type="button" onClick={openPreview}>Retry</button></p>
+            : <p>Unable to load impact preview. The element will be deleted with all owned children.</p>
         )}
+        {deleteError && <p role="alert" style={{ color: token.colorError }}>{deleteError}</p>}
       </Modal>
     </>
   );

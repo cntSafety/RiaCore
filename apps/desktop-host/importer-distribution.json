@@ -1,0 +1,18 @@
+{
+  "description": "Importer plug-ins of the RiaCore distribution (importer plug-in plan WP18). scripts/importer-packages.cjs builds every in-repository importer package into a signed .riaimporter file in plugins/importers/ and writes plugins/policy.json from `policy`, with the signing key as the only trusted publisher key (plugins/keys/<name>.pem). `releaseKey` is the production key slot: the public key of the RiaCore distribution key and its name. A stable release build (RIACORE_RELEASE_BUILD=1) requires a private key that matches this pinned public key. Private RC builds use the separately pinned privatePrereleaseKey, the preparation key used for the private 0.7 previews. Local and CI builds sign with a development key generated in memory for that build only.",
+  "policy": {
+    "workspaceImporters": "signed",
+    "allowUserKeys": true,
+    "allowDeveloperMode": true,
+    "allowApproveOnRun": true,
+    "blockedImporters": []
+  },
+  "releaseKey": {
+    "name": "riacore-production-2026",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAnDtJAFReHkFkW6oMb97AgeFpuxlaNmvb23jijMDjboY=\n-----END PUBLIC KEY-----\n"
+  },
+  "privatePrereleaseKey": {
+    "name": "riacore-preview",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAlr2xuarq7PSstUI+fRYdW3Da2lFDtsrsbdGboF+0i+w=\n-----END PUBLIC KEY-----\n"
+  }
+}

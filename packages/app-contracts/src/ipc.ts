@@ -17,14 +17,18 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { safetyNeedsExportChannel, type SafetyPayload } from './safety-payloads.js';
 import { WorkspaceConfig, WorkspaceInfo, WorkspaceStatus, SnapshotDriftInfo, SyncReport } from './workspace.js';
 import { DbStatus } from './db.js';
-import { RunImportParams, ImportRunSummary, ImportRunStatus, ImportSourceInfo, ImportConfigView, SaveImportConfigParams, RunFromSourceParams, ExportConfigParams, ImportConfigParams, ArxmlTreeData, ImpactReport, OrphanedEntry, OrphanedEntryWithContext, ListOrphanedEntriesParams, UpdateFromImportedBranchResult } from './import-types.js';
+import { RunImportParams, ImportRunSummary, ImportRunStatus, ActiveImportInfo, ImportSourceInfo, ImportConfigView, SaveImportConfigParams, RunFromSourceParams, ExportConfigParams, ImportConfigParams, ArxmlTreeData, ImpactReport, OrphanedEntry, OrphanedEntryWithContext, ListOrphanedEntriesParams, UpdateFromImportedBranchResult } from './import-types.js';
 import { PersistorStoreParams, PersistorLoadParams, PersistorRepairParams, StoreResult, LoadResult, RepairManifestResult, DbStats, NamespaceStats } from './persistor-types.js';
 import { ProvisionConfigParams, ImporterInfo } from './provisioning-types.js';
+import type { ImporterDescription, DescribeImporterParams } from './importer-properties.js';
+import type { SetImporterVersionParams, SetImporterVersionResult, VersionChangePreview } from './importer-enablement-types.js';
+import type { ImporterSettingsList, SetImporterEnabledParams, ApproveImporterParams, SetDeveloperModeParams, AddImporterUserKeyParams, RemoveImporterUserKeyParams, ConfirmImportPublicationParams, PendingImportPublication } from './importer-enablement-types.js';
 import { ProfileInfo, CreateAuthoredNamespaceParams, CreatedNamespaceInfo, NamespaceInfo, NamespaceDeleteImpactPreview } from './profile-types.js';
 import { GraphQueryResult } from './graph-types.js';
-import { ConceptInstanceData, RelationshipData, AggregatedRelationshipsResult, MalfunctionData, PropagationMalfunctionData, CreateMalfunctionParams, CreateRiskRatingParams, ReviewItemData, TreeChildNode, GetChildrenResponse, TreeNodeLocation, DeleteImpactPreview, SearchResultNode, SearchResult, CreateTagParams, ScopedPropagationResult } from './safety-types.js';
+import { ConceptInstanceData, RelationshipData, AggregatedRelationshipsResult, MalfunctionData, PropagationMalfunctionData, ReviewItemData, TreeChildNode, GetChildrenResponse, TreeNodeLocation, DeleteImpactPreview, SearchResultNode, SearchResult, ScopedPropagationResult } from './safety-types.js';
 import { ApplicableCheck, CheckRunSummary, CheckPageResult, NamespaceCheckSummary } from './check-types.js';
 import { GetPortConnectorsInput, GetNamespacePortConnectorsInput, GetComponentPortConnectorsInput, PortConnectorResult, NamespacePortConnectorsResult, ComponentPortConnectorsResult } from './arxml-types.js';
 import type { ShowInTreePayload } from './show-in-tree.js';
@@ -38,7 +42,7 @@ import type { GitSemanticDiffParams, GitSemanticDiffResult, GitEnsureGitignoreRe
 import type { SafetyExportData } from './safety-export-types.js';
 import type { LlmSettings, LlmSaveSettingsInput, LlmStartReviewInput, LlmStartReviewResult, LlmCancelReviewInput, LlmTestConnectionResult, LlmDryRunInput, LlmDryRunResult } from './llm-types.js';
 import type { MetamodelProfileMetadata, MetamodelRenderingConfig } from './metamodel-types.js';
-import type { NamespaceConnectionGraph, ConnectionEntry, DisconnectResult, CrossNsLinkSettings } from './namespace-connection-types.js';
+import type { NamespaceConnectionGraph, ConnectionEntry, DisconnectResult, CrossNsLinkSettings, CategoryLinkPolicyMode, CategoryLinkPolicyReport } from './namespace-connection-types.js';
 import type { ExportSettings } from './export-settings-types.js';
 import type { LayoutRecord, DiagramLayout, ViewLayoutSourceRef } from './canvas-layout-types.js';
 import type { ViewDefinition, CreateViewParams, UpdateViewParams, EvaluateViewParams, EvaluationResult, MaterializeViewParams, MaterializeResult } from './view-types.js';
@@ -152,8 +156,16 @@ export interface IpcChannelMap {
   'imports.getConfig': { input: { sourceId: string }; output: ImportConfigView };
   'imports.saveConfig': { input: SaveImportConfigParams; output: void };
   'imports.runFromSource': { input: RunFromSourceParams; output: ImportRunSummary };
+  /**
+   * Publish or discard a run whose importer was disabled while it ran (plan
+   * WP13, decision D5). Publishing returns the completed summary; discarding
+   * returns the summary with status `failed` and keeps the previous import.
+   */
+  'imports.confirmPublication': { input: ConfirmImportPublicationParams; output: ImportRunSummary };
+  /** Runs awaiting that decision. */
+  'imports.listPendingPublications': { input: void; output: PendingImportPublication[] };
   'imports.getArxmlTree': { input: { sourceId: string }; output: ArxmlTreeData };
-  'imports.getActiveImport': { input: void; output: { sourceId: string } | null };
+  'imports.getActiveImport': { input: void; output: ActiveImportInfo | null };
   'imports.exportConfig': { input: ExportConfigParams; output: string };
   'imports.importConfig': { input: ImportConfigParams; output: void };
   'imports.getImpactReport': { input: { runId: string }; output: ImpactReport | null };
@@ -167,6 +179,25 @@ export interface IpcChannelMap {
   'persistor.repairManifest': { input: PersistorRepairParams; output: RepairManifestResult };
   'importers.provisionConfig': { input: ProvisionConfigParams; output: string };
   'importers.listAvailable': { input: void; output: ImporterInfo[] };
+  /** Property schema and presentation of one importer (importer plug-in plan WP2). */
+  'importers.describe': { input: DescribeImporterParams; output: ImporterDescription };
+  /** Settings › Importers: every installed version with its effective state (plan WP13). */
+  'importers.listSettings': { input: void; output: ImporterSettingsList };
+  /** Enable or disable one importer version for the current user (plan WP13). */
+  'importers.setEnabled': { input: SetImporterEnabledParams; output: ImporterSettingsList };
+  /** Approve one workspace importer version for this user and workspace (plan WP16). */
+  'importers.approve': { input: ApproveImporterParams; output: ImporterSettingsList };
+  /** Withdraw an approval (plan WP16). */
+  'importers.revokeApproval': { input: ApproveImporterParams; output: ImporterSettingsList };
+  /** Developer mode, only where the distribution policy allows it (plan WP16). */
+  'importers.setDeveloperMode': { input: SetDeveloperModeParams; output: ImporterSettingsList };
+  /** User keys, only where the distribution policy sets allowUserKeys (plan WP16). */
+  'importers.addUserKey': { input: AddImporterUserKeyParams; output: ImporterSettingsList };
+  'importers.removeUserKey': { input: RemoveImporterUserKeyParams; output: ImporterSettingsList };
+  /** Preview of binding a source to another importer version (plan WP17). */
+  'imports.previewVersionChange': { input: SetImporterVersionParams; output: VersionChangePreview };
+  /** Bind a source to another exact importer version after the preview allows it (plan WP17). */
+  'imports.setVersion': { input: SetImporterVersionParams; output: SetImporterVersionResult };
   'profiles.listAvailable': { input: void; output: ProfileInfo[] };
   'namespaces.list': { input: void; output: NamespaceInfo[] };
   'namespaces.createAuthored': { input: CreateAuthoredNamespaceParams; output: CreatedNamespaceInfo };
@@ -217,88 +248,88 @@ export interface IpcChannelMap {
   'graph.expand': { input: { nodeId: string; nodeLabel: string; properties: Record<string, unknown> }; output: GraphQueryResult };
 
   // --- Safety channels ---
-  'safety.getMalfunctions': { input: { namespace: string }; output: ConceptInstanceData[] };
-  'safety.getMalfunction': { input: { nodeId: number }; output: MalfunctionData };
-  'safety.createMalfunction': { input: CreateMalfunctionParams; output: { node_id: number } };
-  'safety.updateMalfunction': { input: { nodeId: number; updates: Record<string, unknown> }; output: void };
-  'safety.deleteMalfunction': { input: { nodeId: number }; output: void };
-  'safety.attachOccursAt': { input: { failureModeNodeId: number; targetNodeId: number }; output: { edge_id: number } };
-  'safety.detachOccursAt': { input: { failureModeNodeId: number; targetNodeId: number }; output: void };
-  'safety.moveOccursAt': { input: { failureModeNodeId: number; oldTargetNodeId: number; newTargetNodeId: number }; output: void };
-  'safety.addPropagation': { input: { sourceFailureModeNodeId: number; targetFailureModeNodeId: number }; output: { edge_id: number } };
-  'safety.removePropagation': { input: { sourceFailureModeNodeId: number; targetFailureModeNodeId: number }; output: void };
-  'safety.getPropagations': { input: { failureModeNodeId: number }; output: { propagatesTo: PropagationMalfunctionData[]; propagatesFrom: PropagationMalfunctionData[] } };
-  'safety.getPropagationsForComponent': { input: { structuralNodeId: number; safetyNamespace?: string }; output: ScopedPropagationResult };
-  'safety.createRiskRating': { input: CreateRiskRatingParams; output: { node_id: number } };
-  'safety.getRiskRating': { input: { failureModeNodeId: number }; output: ConceptInstanceData | null };
-  'safety.updateRiskRating': { input: { nodeId: number; updates: Record<string, unknown> }; output: void };
-  'safety.deleteRiskRating': { input: { nodeId: number }; output: void };
-  'safety.createSafetyTask': { input: { namespace: string; name: string; description: string; status: string; type: string; responsible?: string; reference?: string }; output: { node_id: number } };
-  'safety.linkSafetyTaskToFm': { input: { failureModeNodeId: number; safetyTaskNodeId: number }; output: { edge_id: number } };
-  'safety.unlinkSafetyTaskFromFm': { input: { failureModeNodeId: number; safetyTaskNodeId: number }; output: void };
-  'safety.getSafetyTasks': { input: { failureModeNodeId: number }; output: ConceptInstanceData[] };
-  'safety.getMalfunctionForTask': { input: { safetyTaskNodeId: number }; output: ConceptInstanceData | null };
-  'safety.getMalfunctionForRiskRating': { input: { riskRatingNodeId: number }; output: ConceptInstanceData | null };
-  'safety.getMalfunctionForReviewItem': { input: { reviewItemNodeId: number }; output: ConceptInstanceData | null };
-  'safety.getAllSafetyTasks': { input: { namespace: string }; output: ConceptInstanceData[] };
-  'safety.updateSafetyTask': { input: { nodeId: number; updates: Record<string, unknown> }; output: void };
-  'safety.deleteSafetyTask': { input: { nodeId: number }; output: void };
+  'safety.getMalfunctions': { input: SafetyPayload<'safety.getMalfunctions'>; output: ConceptInstanceData[] };
+  'safety.getMalfunction': { input: SafetyPayload<'safety.getMalfunction'>; output: MalfunctionData };
+  'safety.createMalfunction': { input: SafetyPayload<'safety.createMalfunction'>; output: { node_id: number; policyWarnings?: string[] } };
+  'safety.updateMalfunction': { input: SafetyPayload<'safety.updateMalfunction'>; output: void };
+  'safety.deleteMalfunction': { input: SafetyPayload<'safety.deleteMalfunction'>; output: void };
+  'safety.attachOccursAt': { input: SafetyPayload<'safety.attachOccursAt'>; output: { edge_id: number; policyWarnings?: string[] } };
+  'safety.detachOccursAt': { input: SafetyPayload<'safety.detachOccursAt'>; output: void };
+  'safety.moveOccursAt': { input: SafetyPayload<'safety.moveOccursAt'>; output: void };
+  'safety.addPropagation': { input: SafetyPayload<'safety.addPropagation'>; output: { edge_id: number } };
+  'safety.removePropagation': { input: SafetyPayload<'safety.removePropagation'>; output: void };
+  'safety.getPropagations': { input: SafetyPayload<'safety.getPropagations'>; output: { propagatesTo: PropagationMalfunctionData[]; propagatesFrom: PropagationMalfunctionData[] } };
+  'safety.getPropagationsForComponent': { input: SafetyPayload<'safety.getPropagationsForComponent'>; output: ScopedPropagationResult };
+  'safety.createRiskRating': { input: SafetyPayload<'safety.createRiskRating'>; output: { node_id: number } };
+  'safety.getRiskRating': { input: SafetyPayload<'safety.getRiskRating'>; output: ConceptInstanceData | null };
+  'safety.updateRiskRating': { input: SafetyPayload<'safety.updateRiskRating'>; output: void };
+  'safety.deleteRiskRating': { input: SafetyPayload<'safety.deleteRiskRating'>; output: void };
+  'safety.createSafetyTask': { input: SafetyPayload<'safety.createSafetyTask'>; output: { node_id: number } };
+  'safety.linkSafetyTaskToFm': { input: SafetyPayload<'safety.linkSafetyTaskToFm'>; output: { edge_id: number } };
+  'safety.unlinkSafetyTaskFromFm': { input: SafetyPayload<'safety.unlinkSafetyTaskFromFm'>; output: void };
+  'safety.getSafetyTasks': { input: SafetyPayload<'safety.getSafetyTasks'>; output: ConceptInstanceData[] };
+  'safety.getMalfunctionForTask': { input: SafetyPayload<'safety.getMalfunctionForTask'>; output: ConceptInstanceData | null };
+  'safety.getMalfunctionForRiskRating': { input: SafetyPayload<'safety.getMalfunctionForRiskRating'>; output: ConceptInstanceData | null };
+  'safety.getMalfunctionForReviewItem': { input: SafetyPayload<'safety.getMalfunctionForReviewItem'>; output: ConceptInstanceData | null };
+  'safety.getAllSafetyTasks': { input: SafetyPayload<'safety.getAllSafetyTasks'>; output: ConceptInstanceData[] };
+  'safety.updateSafetyTask': { input: SafetyPayload<'safety.updateSafetyTask'>; output: void };
+  'safety.deleteSafetyTask': { input: SafetyPayload<'safety.deleteSafetyTask'>; output: void };
   // SOTIF: functional insufficiencies (shared node, linked 1-to-n to malfunctions)
-  'safety.createFunctionalInsufficiency': { input: { namespace: string; name: string; description?: string; source?: string }; output: { node_id: number } };
-  'safety.linkFunctionalInsufficiencyToFm': { input: { failureModeNodeId: number; functionalInsufficiencyNodeId: number }; output: { edge_id: number } };
-  'safety.unlinkFunctionalInsufficiencyFromFm': { input: { failureModeNodeId: number; functionalInsufficiencyNodeId: number }; output: void };
-  'safety.getFunctionalInsufficiencies': { input: { failureModeNodeId: number }; output: ConceptInstanceData[] };
-  'safety.getAllFunctionalInsufficiencies': { input: { namespace: string }; output: ConceptInstanceData[] };
-  'safety.getMalfunctionsForFunctionalInsufficiency': { input: { functionalInsufficiencyNodeId: number }; output: ConceptInstanceData[] };
-  'safety.updateFunctionalInsufficiency': { input: { nodeId: number; updates: Record<string, unknown> }; output: void };
-  'safety.deleteFunctionalInsufficiency': { input: { nodeId: number }; output: void };
+  'safety.createFunctionalInsufficiency': { input: SafetyPayload<'safety.createFunctionalInsufficiency'>; output: { node_id: number } };
+  'safety.linkFunctionalInsufficiencyToFm': { input: SafetyPayload<'safety.linkFunctionalInsufficiencyToFm'>; output: { edge_id: number } };
+  'safety.unlinkFunctionalInsufficiencyFromFm': { input: SafetyPayload<'safety.unlinkFunctionalInsufficiencyFromFm'>; output: void };
+  'safety.getFunctionalInsufficiencies': { input: SafetyPayload<'safety.getFunctionalInsufficiencies'>; output: ConceptInstanceData[] };
+  'safety.getAllFunctionalInsufficiencies': { input: SafetyPayload<'safety.getAllFunctionalInsufficiencies'>; output: ConceptInstanceData[] };
+  'safety.getMalfunctionsForFunctionalInsufficiency': { input: SafetyPayload<'safety.getMalfunctionsForFunctionalInsufficiency'>; output: ConceptInstanceData[] };
+  'safety.updateFunctionalInsufficiency': { input: SafetyPayload<'safety.updateFunctionalInsufficiency'>; output: void };
+  'safety.deleteFunctionalInsufficiency': { input: SafetyPayload<'safety.deleteFunctionalInsufficiency'>; output: void };
   // SOTIF: triggering conditions (shared node, linked 1-to-n to malfunctions)
-  'safety.createTriggeringCondition': { input: { namespace: string; name: string; description?: string; source?: string }; output: { node_id: number } };
-  'safety.linkTriggeringConditionToFm': { input: { failureModeNodeId: number; triggeringConditionNodeId: number }; output: { edge_id: number } };
-  'safety.unlinkTriggeringConditionFromFm': { input: { failureModeNodeId: number; triggeringConditionNodeId: number }; output: void };
-  'safety.getTriggeringConditions': { input: { failureModeNodeId: number }; output: ConceptInstanceData[] };
-  'safety.getAllTriggeringConditions': { input: { namespace: string }; output: ConceptInstanceData[] };
-  'safety.getMalfunctionsForTriggeringCondition': { input: { triggeringConditionNodeId: number }; output: ConceptInstanceData[] };
-  'safety.updateTriggeringCondition': { input: { nodeId: number; updates: Record<string, unknown> }; output: void };
-  'safety.deleteTriggeringCondition': { input: { nodeId: number }; output: void };
-  'safety.createRequirement': { input: { namespace: string; name: string; reqId: string; reqText: string; asil?: string; linkedToUrl?: string }; output: { node_id: number } };
-  'safety.getRequirement': { input: { nodeId: number }; output: ConceptInstanceData };
-  'safety.getRequirements': { input: { namespace: string }; output: ConceptInstanceData[] };
-  'safety.unlinkRequirementFromFm': { input: { failureModeNodeId: number; requirementNodeId: number }; output: void };
-  'safety.updateRequirement': { input: { nodeId: number; updates: Record<string, unknown> }; output: void };
-  'safety.deleteRequirement': { input: { nodeId: number }; output: void };
-  'safety.createSafetyNote': { input: { namespace: string; noteText: string; targetNodeId: number }; output: { node_id: number } };
-  'safety.getSafetyNote': { input: { nodeId: number }; output: ConceptInstanceData };
-  'safety.getSafetyNotes': { input: { namespace: string }; output: ConceptInstanceData[] };
-  'safety.updateSafetyNote': { input: { nodeId: number; updates: Record<string, unknown> }; output: void };
-  'safety.deleteSafetyNote': { input: { nodeId: number }; output: void };
-  'safety.getNoteParent': { input: { noteNodeId: number }; output: ConceptInstanceData | null };
-  'safety.createReviewItem': { input: { namespace: string; reviewerComment: string; reviewedElementId: number; name?: string }; output: { node_id: number } };
-  'safety.getReviewItem': { input: { nodeId: number }; output: ReviewItemData };
-  'safety.getReviewItems': { input: { reviewedElementNodeId: number }; output: ReviewItemData[] };
-  'safety.getAllReviewItems': { input: { namespace: string }; output: ConceptInstanceData[] };
-  'safety.updateReviewItem': { input: { nodeId: number; updates: Record<string, unknown> }; output: void };
-  'safety.deleteReviewItem': { input: { nodeId: number }; output: void };
-  'safety.getMalfunctionsForElement': { input: { targetNodeId: number }; output: ConceptInstanceData[] };
+  'safety.createTriggeringCondition': { input: SafetyPayload<'safety.createTriggeringCondition'>; output: { node_id: number } };
+  'safety.linkTriggeringConditionToFm': { input: SafetyPayload<'safety.linkTriggeringConditionToFm'>; output: { edge_id: number } };
+  'safety.unlinkTriggeringConditionFromFm': { input: SafetyPayload<'safety.unlinkTriggeringConditionFromFm'>; output: void };
+  'safety.getTriggeringConditions': { input: SafetyPayload<'safety.getTriggeringConditions'>; output: ConceptInstanceData[] };
+  'safety.getAllTriggeringConditions': { input: SafetyPayload<'safety.getAllTriggeringConditions'>; output: ConceptInstanceData[] };
+  'safety.getMalfunctionsForTriggeringCondition': { input: SafetyPayload<'safety.getMalfunctionsForTriggeringCondition'>; output: ConceptInstanceData[] };
+  'safety.updateTriggeringCondition': { input: SafetyPayload<'safety.updateTriggeringCondition'>; output: void };
+  'safety.deleteTriggeringCondition': { input: SafetyPayload<'safety.deleteTriggeringCondition'>; output: void };
+  'safety.createRequirement': { input: SafetyPayload<'safety.createRequirement'>; output: { node_id: number } };
+  'safety.getRequirement': { input: SafetyPayload<'safety.getRequirement'>; output: ConceptInstanceData };
+  'safety.getRequirements': { input: SafetyPayload<'safety.getRequirements'>; output: ConceptInstanceData[] };
+  'safety.unlinkRequirementFromFm': { input: SafetyPayload<'safety.unlinkRequirementFromFm'>; output: void };
+  'safety.updateRequirement': { input: SafetyPayload<'safety.updateRequirement'>; output: void };
+  'safety.deleteRequirement': { input: SafetyPayload<'safety.deleteRequirement'>; output: void };
+  'safety.createSafetyNote': { input: SafetyPayload<'safety.createSafetyNote'>; output: { node_id: number; policyWarnings?: string[] } };
+  'safety.getSafetyNote': { input: SafetyPayload<'safety.getSafetyNote'>; output: ConceptInstanceData };
+  'safety.getSafetyNotes': { input: SafetyPayload<'safety.getSafetyNotes'>; output: ConceptInstanceData[] };
+  'safety.updateSafetyNote': { input: SafetyPayload<'safety.updateSafetyNote'>; output: void };
+  'safety.deleteSafetyNote': { input: SafetyPayload<'safety.deleteSafetyNote'>; output: void };
+  'safety.getNoteParent': { input: SafetyPayload<'safety.getNoteParent'>; output: ConceptInstanceData | null };
+  'safety.createReviewItem': { input: SafetyPayload<'safety.createReviewItem'>; output: { node_id: number } };
+  'safety.getReviewItem': { input: SafetyPayload<'safety.getReviewItem'>; output: ReviewItemData };
+  'safety.getReviewItems': { input: SafetyPayload<'safety.getReviewItems'>; output: ReviewItemData[] };
+  'safety.getAllReviewItems': { input: SafetyPayload<'safety.getAllReviewItems'>; output: ConceptInstanceData[] };
+  'safety.updateReviewItem': { input: SafetyPayload<'safety.updateReviewItem'>; output: void };
+  'safety.deleteReviewItem': { input: SafetyPayload<'safety.deleteReviewItem'>; output: void };
+  'safety.getMalfunctionsForElement': { input: SafetyPayload<'safety.getMalfunctionsForElement'>; output: ConceptInstanceData[] };
   /**
    * Batch peer of `safety.getMalfunctionsForElement`. Every requested node id
    * appears as a key, mapping to an empty array when it has none, so a caller
    * never has to distinguish "no malfunctions" from "not requested".
    */
-  'safety.getMalfunctionsForElements': { input: { targetNodeIds: number[]; safetyNamespace?: string }; output: Record<number, ConceptInstanceData[]> };
-  'safety.getMalfunctionsForRequirement': { input: { requirementNodeId: number }; output: ConceptInstanceData[] };
-  'safety.getRequirementsForFm': { input: { failureModeNodeId: number }; output: ConceptInstanceData[] };
-  'safety.linkRequirementToFm': { input: { failureModeNodeId: number; requirementNodeId: number }; output: { edge_id: number } };
-  'safety.getNotesForFm': { input: { failureModeNodeId: number }; output: ConceptInstanceData[] };
-  'safety.createNoteForFm': { input: { failureModeNodeId: number; namespace: string; noteText: string }; output: { node_id: number } };
-  'safety.getNotesForElement': { input: { elementNodeId: number }; output: ConceptInstanceData[] };
-  'safety.createNoteForElement': { input: { elementNodeId: number; namespace: string; noteText: string }; output: { node_id: number } };
-  'safety.previewDeleteImpact': { input: { nodeId: number }; output: DeleteImpactPreview };
-  'safety.getInstance': { input: { nodeId: number }; output: ConceptInstanceData };
-  'safety.getRelationships': { input: { nodeId: number }; output: RelationshipData[] };
+  'safety.getMalfunctionsForElements': { input: SafetyPayload<'safety.getMalfunctionsForElements'>; output: Record<number, ConceptInstanceData[]> };
+  'safety.getMalfunctionsForRequirement': { input: SafetyPayload<'safety.getMalfunctionsForRequirement'>; output: ConceptInstanceData[] };
+  'safety.getRequirementsForFm': { input: SafetyPayload<'safety.getRequirementsForFm'>; output: ConceptInstanceData[] };
+  'safety.linkRequirementToFm': { input: SafetyPayload<'safety.linkRequirementToFm'>; output: { edge_id: number } };
+  'safety.getNotesForFm': { input: SafetyPayload<'safety.getNotesForFm'>; output: ConceptInstanceData[] };
+  'safety.createNoteForFm': { input: SafetyPayload<'safety.createNoteForFm'>; output: { node_id: number } };
+  'safety.getNotesForElement': { input: SafetyPayload<'safety.getNotesForElement'>; output: ConceptInstanceData[] };
+  'safety.createNoteForElement': { input: SafetyPayload<'safety.createNoteForElement'>; output: { node_id: number; policyWarnings?: string[] } };
+  'safety.previewDeleteImpact': { input: SafetyPayload<'safety.previewDeleteImpact'>; output: DeleteImpactPreview };
+  'safety.getInstance': { input: SafetyPayload<'safety.getInstance'>; output: ConceptInstanceData };
+  'safety.getRelationships': { input: SafetyPayload<'safety.getRelationships'>; output: RelationshipData[] };
   /** `depth` defaults to 1 (the flat rollup); above that, endpoints are reported one containment level deeper per step. */
-  'safety.getAggregatedRelationships': { input: { nodeId: number; depth?: number }; output: AggregatedRelationshipsResult };
-  'safety.getInstanceByUuid': { input: { uuid: string }; output: ConceptInstanceData };
+  'safety.getAggregatedRelationships': { input: SafetyPayload<'safety.getAggregatedRelationships'>; output: AggregatedRelationshipsResult };
+  'safety.getInstanceByUuid': { input: SafetyPayload<'safety.getInstanceByUuid'>; output: ConceptInstanceData };
 
   // --- User-defined checks ---
   'checks.loadApplicable': { input: { namespace: string }; output: ApplicableCheck[] };
@@ -339,22 +370,23 @@ export interface IpcChannelMap {
   'checks.loadSummary': { input: { namespace: string }; output: NamespaceCheckSummary | null };
 
   // --- Tag channels ---
-  'safety.createTag': { input: CreateTagParams; output: { node_id: number } };
-  'safety.getTag': { input: { nodeId: number }; output: ConceptInstanceData };
-  'safety.getAllTags': { input: { namespace: string }; output: ConceptInstanceData[] };
-  'safety.updateTag': { input: { nodeId: number; updates: Record<string, unknown> }; output: void };
-  'safety.deleteTag': { input: { nodeId: number }; output: void };
-  'safety.linkTag': { input: { elementNodeId: number; tagNodeId: number }; output: { edge_id: number } };
-  'safety.unlinkTag': { input: { elementNodeId: number; tagNodeId: number }; output: void };
-  'safety.getTagsForElement': { input: { elementNodeId: number }; output: ConceptInstanceData[] };
-  'safety.getElementsForTag': { input: { tagNodeId: number }; output: ConceptInstanceData[] };
-  'safety.linkTagCrossNs': { input: { tagNodeId: number; importedElementNodeId: number }; output: { edge_id: number } };
-  'safety.unlinkTagCrossNs': { input: { tagNodeId: number; importedElementNodeId: number }; output: void };
-  'safety.getTagsForImportedElement': { input: { importedElementNodeId: number }; output: ConceptInstanceData[] };
-  'safety.linkDirectRequirementToFm': { input: { failureModeNodeId: number; requirementNodeId: number }; output: { edge_id: number } };
-  'safety.unlinkDirectRequirementFromFm': { input: { failureModeNodeId: number; requirementNodeId: number }; output: void };
-  'safety.getDirectRequirementsForFm': { input: { failureModeNodeId: number }; output: ConceptInstanceData[] };
-  'safety.searchRequirementsAcrossNamespaces': { input: { query: string }; output: ConceptInstanceData[] };
+  'safety.createTag': { input: SafetyPayload<'safety.createTag'>; output: { node_id: number } };
+  'safety.getTag': { input: SafetyPayload<'safety.getTag'>; output: ConceptInstanceData };
+  'safety.getAllTags': { input: SafetyPayload<'safety.getAllTags'>; output: ConceptInstanceData[] };
+  'safety.updateTag': { input: SafetyPayload<'safety.updateTag'>; output: void };
+  'safety.deleteTag': { input: SafetyPayload<'safety.deleteTag'>; output: void };
+  'safety.linkTag': { input: SafetyPayload<'safety.linkTag'>; output: { edge_id: number } };
+  'safety.unlinkTag': { input: SafetyPayload<'safety.unlinkTag'>; output: void };
+  'safety.getTagsForElement': { input: SafetyPayload<'safety.getTagsForElement'>; output: ConceptInstanceData[] };
+  'safety.getElementsForTag': { input: SafetyPayload<'safety.getElementsForTag'>; output: ConceptInstanceData[] };
+  'safety.linkTagCrossNs': { input: SafetyPayload<'safety.linkTagCrossNs'>; output: { edge_id: number } };
+  'safety.unlinkTagCrossNs': { input: SafetyPayload<'safety.unlinkTagCrossNs'>; output: void };
+  'safety.getTagsForImportedElement': { input: SafetyPayload<'safety.getTagsForImportedElement'>; output: ConceptInstanceData[] };
+  'safety.linkDirectRequirementToFm': { input: SafetyPayload<'safety.linkDirectRequirementToFm'>; output: { edge_id: number; policyWarnings?: string[] } };
+  'safety.unlinkDirectRequirementFromFm': { input: SafetyPayload<'safety.unlinkDirectRequirementFromFm'>; output: void };
+  'safety.getDirectRequirementsForFm': { input: SafetyPayload<'safety.getDirectRequirementsForFm'>; output: ConceptInstanceData[] };
+  'safety.listImportedRequirementSources': { input: SafetyPayload<'safety.listImportedRequirementSources'>; output: string[] };
+  'safety.searchRequirementsAcrossNamespaces': { input: SafetyPayload<'safety.searchRequirementsAcrossNamespaces'>; output: ConceptInstanceData[] };
   /**
    * `includeRiskRatings` mirrors {@link ExportSettings.includeRiskRatings}. It is
    * passed in the payload rather than read from the store inside the handler
@@ -362,10 +394,10 @@ export interface IpcChannelMap {
    * and is not injected into worker / CLI dependencies. Omitted → `true`, so
    * existing callers keep the historical output.
    */
-  'safety.exportSphinxNeeds': { input: { namespace: string; outputDir: string; includeRiskRatings?: boolean }; output: { exportedFiles: string[]; outputDir: string } };
-  'safety.exportOkf': { input: { namespace: string; outputDir: string; includeRiskRatings?: boolean }; output: { exportedFiles: string[]; outputDir: string } };
-  'safety.exportXlsx': { input: { namespace: string; outputPath: string }; output: { outputPath: string } };
-  'safety.getSafetyData': { input: { namespace: string }; output: SafetyExportData };
+  [safetyNeedsExportChannel]: { input: SafetyPayload<typeof safetyNeedsExportChannel>; output: { exportedFiles: string[]; outputDir: string } };
+  'safety.exportOkf': { input: SafetyPayload<'safety.exportOkf'>; output: { exportedFiles: string[]; outputDir: string } };
+  'safety.exportXlsx': { input: SafetyPayload<'safety.exportXlsx'>; output: { outputPath: string } };
+  'safety.getSafetyData': { input: SafetyPayload<'safety.getSafetyData'>; output: SafetyExportData };
 
   // --- Tree channel ---
   // includeDefinitionMembers opts into read-only SysML declaration references.
@@ -380,7 +412,7 @@ export interface IpcChannelMap {
    * includeDefinitionMembers must likewise match the child-read projection.
    */
   'namespaces.getNodeLocation': { input: { namespace: string; nodeId: number; showAll?: boolean; includeDefinitionMembers?: boolean }; output: TreeNodeLocation };
-  'namespaces.search': { input: { query: string; offset?: number; limit?: number; exact?: boolean }; output: SearchResult };
+  'namespaces.search': { input: { query: string; offset?: number; limit?: number; exact?: boolean; analysisNamespace?: string; namespace?: string }; output: SearchResult };
 
   // --- Metamodel channels ---
   /**
@@ -442,6 +474,15 @@ export interface IpcChannelMap {
    */
   'crossNsLinkSettings.getSettings':  { input: void;                 output: CrossNsLinkSettings };
   'crossNsLinkSettings.saveSettings': { input: CrossNsLinkSettings;  output: void };
+
+  /**
+   * Category link policy (UCM proposal, G7): the workspace mode in
+   * `ria-config/category-link-policy.yaml` and the violation report over
+   * existing cross-namespace links, optionally scoped to one authored namespace.
+   */
+  'linkPolicy.getMode': { input: void; output: CategoryLinkPolicyMode };
+  'linkPolicy.setMode': { input: { mode: CategoryLinkPolicyMode }; output: void };
+  'linkPolicy.check': { input: { namespace?: string }; output: CategoryLinkPolicyReport };
 
   /**
    * Global (per-user, workspace-independent) report-export preferences —
@@ -720,6 +761,8 @@ export const IPC_CHANNELS: WorkerIpcChannel[] = [
   'imports.getConfig',
   'imports.saveConfig',
   'imports.runFromSource',
+  'imports.confirmPublication',
+  'imports.listPendingPublications',
   'imports.getArxmlTree',
   'imports.getActiveImport',
   'imports.exportConfig',
@@ -732,6 +775,16 @@ export const IPC_CHANNELS: WorkerIpcChannel[] = [
   'persistor.repairManifest',
   'importers.provisionConfig',
   'importers.listAvailable',
+  'importers.describe',
+  'importers.listSettings',
+  'importers.setEnabled',
+  'importers.approve',
+  'importers.revokeApproval',
+  'importers.setDeveloperMode',
+  'importers.addUserKey',
+  'importers.removeUserKey',
+  'imports.previewVersionChange',
+  'imports.setVersion',
   'profiles.listAvailable',
   'namespaces.list',
   'namespaces.createAuthored',
@@ -826,8 +879,9 @@ export const IPC_CHANNELS: WorkerIpcChannel[] = [
   'safety.linkDirectRequirementToFm',
   'safety.unlinkDirectRequirementFromFm',
   'safety.getDirectRequirementsForFm',
+  'safety.listImportedRequirementSources',
   'safety.searchRequirementsAcrossNamespaces',
-  'safety.exportSphinxNeeds',
+  safetyNeedsExportChannel,
   'safety.exportOkf',
   'safety.exportXlsx',
   'safety.getSafetyData',
@@ -853,6 +907,9 @@ export const IPC_CHANNELS: WorkerIpcChannel[] = [
   'namespaceConnections:countDependents',
   'crossNsLinkSettings.getSettings',
   'crossNsLinkSettings.saveSettings',
+  'linkPolicy.getMode',
+  'linkPolicy.setMode',
+  'linkPolicy.check',
   // report-export settings channels
   'exportSettings.getSettings',
   'exportSettings.saveSettings',

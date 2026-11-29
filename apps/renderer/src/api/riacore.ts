@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import type { SafetyPayload, SafetyRequirementRole } from '@riacore/app-contracts';
 /**
  * Typed API layer over window.riacore (the Electron preload bridge).
  *
@@ -41,6 +42,7 @@ import type {
   RunImportParams,
   ImportRunSummary,
   ImportRunStatus,
+  ActiveImportInfo,
   ImportSourceInfo,
   ImportConfigView,
   SaveImportConfigParams,
@@ -60,6 +62,12 @@ import type {
   RepairManifestResult,
   LoadProgressPushEvent,
   ImporterInfo,
+  ImporterDescription,
+  ImporterSettingsList,
+  PendingImportPublication,
+  SetImporterVersionParams,
+  SetImporterVersionResult,
+  VersionChangePreview,
   ProvisionConfigParams,
   ProfileInfo,
   CreateAuthoredNamespaceParams,
@@ -119,6 +127,8 @@ import type {
   ConnectionEntry,
   DisconnectResult,
   CrossNsLinkSettings,
+  CategoryLinkPolicyMode,
+  CategoryLinkPolicyReport,
   ExportSettings,
   LayoutRecord,
   ViewLayoutSourceRef,
@@ -211,15 +221,24 @@ export const api = {
       window.riacore.imports.getConfig(sourceId),
     saveConfig: (params: SaveImportConfigParams): Promise<void> =>
       window.riacore.imports.saveConfig(params),
+    previewVersionChange: (params: SetImporterVersionParams): Promise<VersionChangePreview> =>
+      window.riacore.imports.previewVersionChange(params),
+    setVersion: (params: SetImporterVersionParams): Promise<SetImporterVersionResult> =>
+      window.riacore.imports.setVersion(params),
     runFromSource: (params: RunFromSourceParams): Promise<ImportRunSummary> =>
       window.riacore.imports.runFromSource(params),
+    /** Publish or discard a run whose importer was disabled while it ran (plan WP13, D5). */
+    confirmPublication: (runId: string, publish: boolean): Promise<ImportRunSummary> =>
+      window.riacore.imports.confirmPublication({ runId, publish }),
+    listPendingPublications: (): Promise<PendingImportPublication[]> =>
+      window.riacore.imports.listPendingPublications(),
     exportConfig: (params: ExportConfigParams): Promise<string> =>
       window.riacore.imports.exportConfig(params),
     importConfig: (params: ImportConfigParams): Promise<void> =>
       window.riacore.imports.importConfig(params),
     getArxmlTree: (sourceId: string): Promise<ArxmlTreeData> =>
       window.riacore.imports.getArxmlTree(sourceId),
-    getActiveImport: (): Promise<{ sourceId: string } | null> =>
+    getActiveImport: (): Promise<ActiveImportInfo | null> =>
       window.riacore.imports.getActiveImport(),
     getImpactReport: (runId: string): Promise<ImpactReport | null> =>
       window.riacore.imports.getImpactReport(runId),
@@ -275,6 +294,25 @@ export const api = {
   importers: {
     listAvailable: (): Promise<ImporterInfo[]> =>
       window.riacore.importers.listAvailable(),
+    /** Property schema and presentation of one importer (generated form, readiness). */
+    describe: (importer: string, version?: string): Promise<ImporterDescription> =>
+      window.riacore.importers.describe({ importer, ...(version ? { version } : {}) }),
+    /** Settings › Importers (plan WP13). */
+    listSettings: (): Promise<ImporterSettingsList> =>
+      window.riacore.importers.listSettings(),
+    setEnabled: (importerId: string, version: string, enabled: boolean): Promise<ImporterSettingsList> =>
+      window.riacore.importers.setEnabled({ importerId, version, enabled }),
+    /** Plan WP16: approve a workspace importer version for this user and workspace. */
+    approve: (importerId: string, version: string): Promise<ImporterSettingsList> =>
+      window.riacore.importers.approve({ importerId, version }),
+    revokeApproval: (importerId: string, version: string): Promise<ImporterSettingsList> =>
+      window.riacore.importers.revokeApproval({ importerId, version }),
+    setDeveloperMode: (enabled: boolean): Promise<ImporterSettingsList> =>
+      window.riacore.importers.setDeveloperMode({ enabled }),
+    addUserKey: (name: string, publicKeyPem: string): Promise<ImporterSettingsList> =>
+      window.riacore.importers.addUserKey({ name, publicKeyPem }),
+    removeUserKey: (fingerprint: string): Promise<ImporterSettingsList> =>
+      window.riacore.importers.removeUserKey({ fingerprint }),
     provisionConfig: (params: ProvisionConfigParams): Promise<string> =>
       window.riacore.importers.provisionConfig(params),
   },
@@ -307,6 +345,16 @@ export const api = {
       window.riacore.crossNsLinkSettings.getSettings(),
     saveSettings: (settings: CrossNsLinkSettings): Promise<void> =>
       window.riacore.crossNsLinkSettings.saveSettings(settings),
+  },
+
+  /** Category link policy of the open workspace (plan WP23). */
+  linkPolicy: {
+    getMode: (): Promise<CategoryLinkPolicyMode> =>
+      window.riacore.linkPolicy.getMode(),
+    setMode: (mode: CategoryLinkPolicyMode): Promise<void> =>
+      window.riacore.linkPolicy.setMode({ mode }),
+    check: (namespace?: string): Promise<CategoryLinkPolicyReport> =>
+      window.riacore.linkPolicy.check(namespace ? { namespace } : {}),
   },
 
   exportSettings: {
@@ -355,8 +403,8 @@ export const api = {
      */
     getNodeLocation: (namespace: string, nodeId: number, showAll?: boolean, includeDefinitionMembers?: boolean): Promise<TreeNodeLocation> =>
       window.riacore.namespaces.getNodeLocation({ namespace, nodeId, showAll, includeDefinitionMembers }),
-    search: (query: string, offset?: number, limit?: number): Promise<SearchResult> =>
-      window.riacore.namespaces.search({ query, offset, limit }),
+    search: (query: string, offset?: number, limit?: number, scope?: Pick<import('@riacore/app-contracts').IpcChannelMap['namespaces.search']['input'], 'analysisNamespace' | 'namespace'>): Promise<SearchResult> =>
+      window.riacore.namespaces.search({ query, offset, limit, ...scope }),
     previewDeleteImpact: (namespace: string): Promise<NamespaceDeleteImpactPreview> =>
       window.riacore.namespaces.previewDeleteImpact(namespace),
     delete: (namespace: string): Promise<void> =>
@@ -378,13 +426,13 @@ export const api = {
       window.riacore.safety.getMalfunctions({ namespace }),
     getMalfunction: (nodeId: number): Promise<MalfunctionData> =>
       window.riacore.safety.getMalfunction({ nodeId }),
-    createMalfunction: (params: CreateMalfunctionParams): Promise<{ node_id: number }> =>
+    createMalfunction: (params: CreateMalfunctionParams): Promise<{ node_id: number } & { policyWarnings?: string[] }> =>
       window.riacore.safety.createMalfunction(params),
     updateMalfunction: (nodeId: number, updates: Record<string, unknown>): Promise<void> =>
       window.riacore.safety.updateMalfunction({ nodeId, updates }),
     deleteMalfunction: (nodeId: number): Promise<void> =>
       window.riacore.safety.deleteMalfunction({ nodeId }),
-    attachOccursAt: (failureModeNodeId: number, targetNodeId: number): Promise<{ edge_id: number }> =>
+    attachOccursAt: (failureModeNodeId: number, targetNodeId: number): Promise<{ edge_id: number } & { policyWarnings?: string[] }> =>
       window.riacore.safety.attachOccursAt({ failureModeNodeId, targetNodeId }),
     detachOccursAt: (failureModeNodeId: number, targetNodeId: number): Promise<void> =>
       window.riacore.safety.detachOccursAt({ failureModeNodeId, targetNodeId }),
@@ -402,8 +450,8 @@ export const api = {
       window.riacore.safety.createRiskRating(params),
     getRiskRating: (failureModeNodeId: number): Promise<ConceptInstanceData | null> =>
       window.riacore.safety.getRiskRating({ failureModeNodeId }),
-    updateRiskRating: (nodeId: number, updates: Record<string, unknown>): Promise<void> =>
-      window.riacore.safety.updateRiskRating({ nodeId, updates }),
+    updateRiskRating: (nodeId: number, updates: Record<string, unknown>, resetAxes?: true): Promise<void> =>
+      window.riacore.safety.updateRiskRating({ nodeId, updates, resetAxes }),
     deleteRiskRating: (nodeId: number): Promise<void> =>
       window.riacore.safety.deleteRiskRating({ nodeId }),
     createSafetyTask: (namespace: string, name: string, description: string, status: string, type: string, responsible?: string, reference?: string): Promise<{ node_id: number }> =>
@@ -458,19 +506,19 @@ export const api = {
       window.riacore.safety.updateTriggeringCondition({ nodeId, updates }),
     deleteTriggeringCondition: (nodeId: number): Promise<void> =>
       window.riacore.safety.deleteTriggeringCondition({ nodeId }),
-    createRequirement: (namespace: string, name: string, reqId: string, reqText: string, asil?: string, linkedToUrl?: string): Promise<{ node_id: number }> =>
-      window.riacore.safety.createRequirement({ namespace, name, reqId, reqText, asil, linkedToUrl }),
+    createRequirement: (namespace: string, name: string, reqId: string, reqText: string, asil?: string, linkedToUrl?: string, link?: { failureModeNodeId: number; role?: SafetyRequirementRole }): Promise<{ node_id: number }> =>
+      window.riacore.safety.createRequirement({ namespace, name, reqId, reqText, asil, linkedToUrl, ...link }),
     getRequirement: (nodeId: number): Promise<ConceptInstanceData> =>
       window.riacore.safety.getRequirement({ nodeId }),
     getRequirements: (namespace: string): Promise<ConceptInstanceData[]> =>
       window.riacore.safety.getRequirements({ namespace }),
-    unlinkRequirementFromFm: (failureModeNodeId: number, requirementNodeId: number): Promise<void> =>
-      window.riacore.safety.unlinkRequirementFromFm({ failureModeNodeId, requirementNodeId }),
+    unlinkRequirementFromFm: (failureModeNodeId: number, requirementNodeId: number, role?: SafetyRequirementRole): Promise<void> =>
+      window.riacore.safety.unlinkRequirementFromFm({ failureModeNodeId, requirementNodeId, role }),
     updateRequirement: (nodeId: number, updates: Record<string, unknown>): Promise<void> =>
       window.riacore.safety.updateRequirement({ nodeId, updates }),
     deleteRequirement: (nodeId: number): Promise<void> =>
       window.riacore.safety.deleteRequirement({ nodeId }),
-    createSafetyNote: (namespace: string, noteText: string, targetNodeId: number): Promise<{ node_id: number }> =>
+    createSafetyNote: (namespace: string, noteText: string, targetNodeId: number): Promise<{ node_id: number } & { policyWarnings?: string[] }> =>
       window.riacore.safety.createSafetyNote({ namespace, noteText, targetNodeId }),
     getSafetyNote: (nodeId: number): Promise<ConceptInstanceData> =>
       window.riacore.safety.getSafetyNote({ nodeId }),
@@ -498,21 +546,21 @@ export const api = {
       window.riacore.safety.getMalfunctionsForElement({ targetNodeId }),
     getMalfunctionsForElements: (targetNodeIds: number[], safetyNamespace?: string): Promise<Record<number, ConceptInstanceData[]>> =>
       window.riacore.safety.getMalfunctionsForElements({ targetNodeIds, safetyNamespace }),
-    getMalfunctionsForRequirement: (requirementNodeId: number): Promise<ConceptInstanceData[]> =>
-      window.riacore.safety.getMalfunctionsForRequirement({ requirementNodeId }),
+    getMalfunctionsForRequirement: (requirementNodeId: number, role?: SafetyRequirementRole): Promise<ConceptInstanceData[]> =>
+      window.riacore.safety.getMalfunctionsForRequirement({ requirementNodeId, role }),
     getMalfunctionForTask: (safetyTaskNodeId: number): Promise<ConceptInstanceData | null> =>
       window.riacore.safety.getMalfunctionForTask({ safetyTaskNodeId }),
-    getRequirementsForFm: (failureModeNodeId: number): Promise<ConceptInstanceData[]> =>
-      window.riacore.safety.getRequirementsForFm({ failureModeNodeId }),
-    linkRequirementToFm: (failureModeNodeId: number, requirementNodeId: number): Promise<{ edge_id: number }> =>
-      window.riacore.safety.linkRequirementToFm({ failureModeNodeId, requirementNodeId }),
+    getRequirementsForFm: (failureModeNodeId: number, role?: SafetyRequirementRole): Promise<ConceptInstanceData[]> =>
+      window.riacore.safety.getRequirementsForFm({ failureModeNodeId, role }),
+    linkRequirementToFm: (failureModeNodeId: number, requirementNodeId: number, role?: SafetyRequirementRole): Promise<{ edge_id: number }> =>
+      window.riacore.safety.linkRequirementToFm({ failureModeNodeId, requirementNodeId, role }),
     getNotesForFm: (failureModeNodeId: number): Promise<ConceptInstanceData[]> =>
       window.riacore.safety.getNotesForFm({ failureModeNodeId }),
     createNoteForFm: (failureModeNodeId: number, namespace: string, noteText: string): Promise<{ node_id: number }> =>
       window.riacore.safety.createNoteForFm({ failureModeNodeId, namespace, noteText }),
     getNotesForElement: (elementNodeId: number): Promise<ConceptInstanceData[]> =>
       window.riacore.safety.getNotesForElement({ elementNodeId }),
-    createNoteForElement: (elementNodeId: number, namespace: string, noteText: string): Promise<{ node_id: number }> =>
+    createNoteForElement: (elementNodeId: number, namespace: string, noteText: string): Promise<{ node_id: number } & { policyWarnings?: string[] }> =>
       window.riacore.safety.createNoteForElement({ elementNodeId, namespace, noteText }),
     previewDeleteImpact: (nodeId: number): Promise<import('@riacore/app-contracts').DeleteImpactPreview> =>
       window.riacore.safety.previewDeleteImpact({ nodeId }),
@@ -546,14 +594,16 @@ export const api = {
       window.riacore.safety.unlinkTagCrossNs({ tagNodeId, importedElementNodeId }),
     getTagsForImportedElement: (importedElementNodeId: number): Promise<ConceptInstanceData[]> =>
       window.riacore.safety.getTagsForImportedElement({ importedElementNodeId }),
-    linkDirectRequirementToFm: (failureModeNodeId: number, requirementNodeId: number): Promise<{ edge_id: number }> =>
-      window.riacore.safety.linkDirectRequirementToFm({ failureModeNodeId, requirementNodeId }),
-    unlinkDirectRequirementFromFm: (failureModeNodeId: number, requirementNodeId: number): Promise<void> =>
-      window.riacore.safety.unlinkDirectRequirementFromFm({ failureModeNodeId, requirementNodeId }),
-    getDirectRequirementsForFm: (failureModeNodeId: number): Promise<ConceptInstanceData[]> =>
-      window.riacore.safety.getDirectRequirementsForFm({ failureModeNodeId }),
-    searchRequirementsAcrossNamespaces: (query: string): Promise<ConceptInstanceData[]> =>
-      window.riacore.safety.searchRequirementsAcrossNamespaces({ query }),
+    linkDirectRequirementToFm: (failureModeNodeId: number, requirementNodeId: number, role?: SafetyRequirementRole): Promise<{ edge_id: number } & { policyWarnings?: string[] }> =>
+      window.riacore.safety.linkDirectRequirementToFm({ failureModeNodeId, requirementNodeId, role }),
+    unlinkDirectRequirementFromFm: (failureModeNodeId: number, requirementNodeId: number, role?: SafetyRequirementRole): Promise<void> =>
+      window.riacore.safety.unlinkDirectRequirementFromFm({ failureModeNodeId, requirementNodeId, role }),
+    getDirectRequirementsForFm: (failureModeNodeId: number, role?: SafetyRequirementRole): Promise<ConceptInstanceData[]> =>
+      window.riacore.safety.getDirectRequirementsForFm({ failureModeNodeId, role }),
+    listImportedRequirementSources: (namespace: string): Promise<string[]> =>
+      window.riacore.safety.listImportedRequirementSources({ namespace }),
+    searchRequirementsAcrossNamespaces: (query: string, namespace?: string, role?: SafetyRequirementRole, scope?: SafetyPayload<'safety.searchRequirementsAcrossNamespaces'>['scope']): Promise<ConceptInstanceData[]> =>
+      window.riacore.safety.searchRequirementsAcrossNamespaces({ query, namespace, role, scope }),
     exportSphinxNeeds: (
       namespace: string,
       outputDir: string,

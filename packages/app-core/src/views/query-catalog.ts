@@ -28,6 +28,15 @@ import { packagedAssetPath } from '@riacore/importer-sdk';
  * repository directory, whose entries replace shipped entries of the same
  * `id` in full (never merged field by field).
  *
+ * Namespace content has no `namespace` property: it is a member of its RiaCore
+ * namespace's RiaGraph engine namespace
+ * (docs/knowledge/persistence/native-namespaces.md). Entries stay parametric,
+ * so they select with `namespace(x) IN $sourceEngineNamespaces`, which
+ * evaluation binds to the view sources' engine namespaces (the names remain
+ * bound as `$sourceNamespaces`), and compare `namespace(a) = namespace(b)`. A
+ * `source_namespace` column may carry `namespace(x)`; evaluation maps an
+ * engine namespace back to the RiaCore name before it leaves the service.
+ *
  * Read on demand rather than cached for the process lifetime, so an updated
  * catalog takes effect without a restart.
  */
@@ -73,14 +82,14 @@ export const WRITE_STATEMENT_PATTERN = /\b(CREATE|MERGE|DELETE|SET|DROP|ALTER|CH
  * look like a bug in the entry you are editing.
  *
  * 1. **`UNWIND` feeding a primary-key lookup whose properties you project.**
- *    `UNWIND $ns AS n / MATCH (ri) WHERE ri.namespace = n / MATCH (src) WHERE
+ *    `UNWIND $ns AS n / MATCH (ri) WHERE namespace(ri) = n / MATCH (src) WHERE
  *    src.node_id = ri.source_node_id / RETURN src.attributes` raises
  *    "Cannot evaluate expression with type PROPERTY" on 0.19.1, and on 0.20.1
  *    silently returns zero rows instead. It is specifically *projecting* a
  *    property of the looked-up node that breaks it — filtering on one is fine,
  *    which is exactly why the `Ownership`/`Expose` branches here filter on
  *    `src`/`tgt` but project only `ri.*`. That is load-bearing. Safe forms:
- *    `WHERE x.namespace IN $sourceNamespaces` with no `UNWIND`, or one
+ *    `WHERE namespace(x) IN $sourceEngineNamespaces` with no `UNWIND`, or one
  *    comma-joined `MATCH (a), (b)` under a single `WHERE` (the workaround
  *    `import-write-service.ts` already applies on the write side).
  *
@@ -107,8 +116,8 @@ export const WRITE_STATEMENT_PATTERN = /\b(CREATE|MERGE|DELETE|SET|DROP|ALTER|CH
  *    first and let the `CASE` test that (`WITH ci, (ci.concept IN $group) AS
  *    isConnection`), or split into branches so the parameter only appears in a
  *    `WHERE`. The same applies to anything derived from a parameter:
- *    `UNWIND $sourceNamespaces AS ns` makes `ns` parameter-typed, so project
- *    `ci.namespace` rather than `ns`.
+ *    `UNWIND $sourceEngineNamespaces AS ns` makes `ns` parameter-typed, so
+ *    project `namespace(ci)` rather than `ns` where it feeds a `CASE`.
  *
  * 5. **An `UNWIND`-bound scalar anchor collapses a variable-length plan.**
  *    `UNWIND $representativeIds AS ridStr / WITH CAST(ridStr AS INT64) AS rid /

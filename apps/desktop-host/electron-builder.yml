@@ -35,6 +35,13 @@ extraResources:
     to: vendor/riagraph-core
     filter:
       - '**/*'
+  # Importer plug-ins (prepare-package.cjs, importer-packages.cjs): the signed
+  # .riaimporter files of the built-in importers in plugins/importers/, the
+  # distribution policy plugins/policy.json and its key in plugins/keys/.
+  - from: .release/plugins
+    to: plugins
+    filter:
+      - '**/*'
 artifactName: ${productName}-${version}-${os}-${arch}.${ext}
 msi:
   oneClick: false

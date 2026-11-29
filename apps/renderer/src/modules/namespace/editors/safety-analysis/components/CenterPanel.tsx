@@ -17,11 +17,14 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { readCopiedMalfunction } from '../utils/readCopiedMalfunction';
+import { useImporterCatalog } from '../../../../../hooks/useImporterCatalog';
+import { importedSourceBadge } from '../../../../../lib/namespaceTypeDecoration';
 import { AsilSelect } from './AsilSelect';
-import { Alert, App, Button, Card, Dropdown, Empty, Input, Popconfirm, Segmented, Select, Space, Spin, Tag, Tooltip, Typography, theme } from 'antd';
-import type { InputRef, MenuProps } from 'antd';
+import { Alert, App, Button, Card, Empty, Input, Popconfirm, Select, Space, Spin, Tag, Tooltip, Typography, theme } from 'antd';
+import type { InputRef } from 'antd';
 import './malfunction-editor.css';
-import { CheckOutlined, CloseOutlined, CopyOutlined, DeleteOutlined, DisconnectOutlined, FileTextOutlined, MoreOutlined, PlusOutlined, WarningOutlined, TagOutlined } from '@ant-design/icons';
+import { CheckOutlined, CloseOutlined, CopyOutlined, DeleteOutlined, DisconnectOutlined, FileTextOutlined, PlusOutlined, WarningOutlined, TagOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ConceptInstanceData, ReviewItemData, PropagationMalfunctionData } from '@riacore/app-contracts';
 import {
@@ -49,11 +52,8 @@ import {
   useCreateNoteForFm,
   useCreateRequirement,
   useCreateReviewItem,
-  useCreateRiskRating,
   useCreateSafetyTask,
   useDeleteRequirement,
-  useDeleteReviewItem,
-  useDeleteRiskRating,
   useDeleteSafetyNote,
   useDeleteTag,
   useUpdateFunctionalInsufficiency,
@@ -68,8 +68,6 @@ import {
   useUnlinkDirectRequirementFromFm,
   useUpdateMalfunction,
   useUpdateRequirement,
-  useUpdateReviewItem,
-  useUpdateRiskRating,
   useUpdateSafetyNote,
   useUpdateSafetyTask,
   usePasteMalfunction,
@@ -96,6 +94,7 @@ import {
   SafetyTaskSection,
   RequirementsSection,
   ReviewSection as ReviewSectionExtracted,
+  ReviewItemEditorCard,
 } from './MalfunctionSections';
 import { FunctionalInsufficiencySection, TriggeringConditionSection } from './SotifSections';
 import { useSafetyMetamodel } from '../hooks/safetyMetamodelContext';
@@ -114,7 +113,6 @@ import { PropertyRow } from './PropertyRow';
 import { ElementRelationships } from './ElementRelationships';
 import { ElementDetails } from './ElementDetails';
 import { SectionHeader } from './SectionHeader';
-import { ActionPriorityTag } from './ActionPriorityTag';
 import { useSafetyProfileMetadata } from '../hooks/useSafetyProfileMetadata';
 
 function CopyableValue({ value, mono }: { value: string; mono?: boolean }) {
@@ -698,6 +696,8 @@ export function CenterPanel({ namespace, selectedTreeElement, onShowRelationship
   const tasksQuery = useSafetyTasks(isMalfunction ? selectedTreeElement?.nodeId : undefined);
   const requirementsQuery = useRequirementsForFm(isMalfunction ? selectedTreeElement?.nodeId : undefined);
   const directRequirementsQuery = useDirectRequirementsForFm(isMalfunction ? selectedTreeElement?.nodeId : undefined);
+  const riskReductionRequirementsQuery = useRequirementsForFm(isMalfunction ? selectedTreeElement?.nodeId : undefined, 'riskReduction');
+  const externalRiskReductionRequirementsQuery = useDirectRequirementsForFm(isMalfunction ? selectedTreeElement?.nodeId : undefined, 'riskReduction');
   const notesForFmQuery = useNotesForFm(isMalfunction ? selectedTreeElement?.nodeId : undefined);
   const propagationsQuery = usePropagations(isMalfunction ? selectedTreeElement?.nodeId : undefined);
   const reviewItemsQuery = useReviewItems(isMalfunction ? selectedTreeElement?.nodeId : undefined);
@@ -813,12 +813,7 @@ export function CenterPanel({ namespace, selectedTreeElement, onShowRelationship
     try {
       await updateMalfunction.mutateAsync({
         nodeId: fmQuery.data.node_id,
-        updates: {
-          has_name: String(fmQuery.data.attributes?.has_name ?? '').trim(),
-          malfunction_description: fmDescription.trim(),
-          malfunction_asil: fmAsil ?? '',
-          ...updates,
-        },
+        updates,
       });
       markFmHeaderSaved();
     } catch (err: unknown) {
@@ -890,7 +885,7 @@ export function CenterPanel({ namespace, selectedTreeElement, onShowRelationship
         case 'safety-tasks':
           return { ...tab, count: tasksQuery.data?.length ?? 0 };
         case 'requirements':
-          return { ...tab, count: (requirementsQuery.data?.length ?? 0) + (directRequirementsQuery.data?.length ?? 0) };
+          return { ...tab, count: (requirementsQuery.data?.length ?? 0) + (directRequirementsQuery.data?.length ?? 0) + (riskReductionRequirementsQuery.data?.length ?? 0) + (externalRiskReductionRequirementsQuery.data?.length ?? 0) };
         case 'propagation':
           return { ...tab, count: (propagationsQuery.data?.propagatesTo.length ?? 0) + (propagationsQuery.data?.propagatesFrom.length ?? 0) };
         case 'review':
@@ -899,7 +894,7 @@ export function CenterPanel({ namespace, selectedTreeElement, onShowRelationship
           return tab; // Overview and Risk Rating have no count badges
       }
     });
-  }, [isMalfunction, malfunctionTabList, fiQuery.data, tcQuery.data, riskRatingQuery.data, tasksQuery.data, requirementsQuery.data, directRequirementsQuery.data, propagationsQuery.data, reviewItemsQuery.data]);
+  }, [isMalfunction, malfunctionTabList, fiQuery.data, tcQuery.data, riskRatingQuery.data, tasksQuery.data, requirementsQuery.data, directRequirementsQuery.data, riskReductionRequirementsQuery.data, externalRiskReductionRequirementsQuery.data, propagationsQuery.data, reviewItemsQuery.data]);
 
   // Derive display name from fresh query data (never from selectedTreeElement.name)
   const displayName = useMemo(() => {
@@ -926,28 +921,19 @@ export function CenterPanel({ namespace, selectedTreeElement, onShowRelationship
   // ── Copy / Paste malfunction callbacks ────────────────────────────
   const isHostElement = !isMalfunction && canHostCrossNSSafetyElements(selectedTreeElement?.concept ?? '');
 
-  const handleCopyMalfunction = useCallback(() => {
+  const handleCopyMalfunction = useCallback(async () => {
     if (!isMalfunction || !selectedTreeElement || !fmQuery.data) return;
-    const fm = fmQuery.data;
-    const rr = riskRatingQuery.data;
-    setCopiedMalfunction({
-      sourceNodeId: selectedTreeElement.nodeId,
-      sourceNamespace: namespace,
-      name: displayName,
-      description: String(fm.attributes?.malfunction_description ?? ''),
-      asil: String(fm.attributes?.malfunction_asil ?? '') || undefined,
-      riskRating: rr ? {
-        severity: String(rr.attributes?.has_severity ?? '') || undefined,
-        occurrence: String(rr.attributes?.has_occurrence_level ?? '') || undefined,
-        detection: String(rr.attributes?.has_detection_level ?? '') || undefined,
-        note: String(rr.attributes?.risk_rating_note ?? '') || undefined,
-      } : null,
-      safetyTaskNodeIds: (tasksQuery.data ?? []).map((t) => t.node_id),
-      requirementNodeIds: (requirementsQuery.data ?? []).map((r) => r.node_id),
-      directRequirementNodeIds: (directRequirementsQuery.data ?? []).map((r) => r.node_id),
-    });
-    void message.success(`"${displayName}" copied to clipboard`);
-  }, [isMalfunction, selectedTreeElement, fmQuery.data, riskRatingQuery.data, tasksQuery.data, requirementsQuery.data, directRequirementsQuery.data, displayName, namespace, setCopiedMalfunction]);
+    try {
+      setCopiedMalfunction(await readCopiedMalfunction({
+        sourceNodeId: selectedTreeElement.nodeId, sourceNamespace: namespace, name: displayName,
+        description: String(fmQuery.data.attributes?.malfunction_description ?? ''),
+        asil: String(fmQuery.data.attributes?.malfunction_asil ?? '') || undefined,
+      }));
+      void message.success(`"${displayName}" copied to clipboard`);
+    } catch (error) {
+      void message.error(error instanceof Error ? error.message : String(error));
+    }
+  }, [isMalfunction, selectedTreeElement, fmQuery.data, displayName, namespace, setCopiedMalfunction, message]);
 
   const handlePasteMalfunction = useCallback(async () => {
     if (!copiedMalfunction || !selectedTreeElement || !isHostElement) return;
@@ -1323,9 +1309,9 @@ function MalfunctionTabContent({
               <div>
                 <AsilSelect
                   size="small"
+                  className="malfunction-overview-asil"
                   value={fmAsil}
                   onChange={(value) => { setFmAsil(value); saveFmField({ malfunction_asil: value ?? '' }); }}
-                  style={{ width: 110 }}
                 />
               </div>
             </div>
@@ -1394,6 +1380,7 @@ function MalfunctionTabContent({
           fmNodeId={selectedTreeElement.nodeId}
           namespace={namespace}
           workspaceKey={workspaceKey ?? null}
+          onNavigateToNode={onNavigateToNode}
           triggerAutoSave={triggerAutoSave}
         />
       );
@@ -1412,6 +1399,7 @@ function MalfunctionTabContent({
     case 'review':
       return (
         <ReviewSectionExtracted
+          onNavigateToNode={onNavigateToNode}
           fmNodeId={selectedTreeElement.nodeId}
           namespace={namespace}
           workspaceKey={workspaceKey ?? null}
@@ -1817,6 +1805,8 @@ function MalfunctionWorkspace({
   const tasksQuery = useSafetyTasks(selectedTreeElement.nodeId);
   const requirementsQuery = useRequirementsForFm(selectedTreeElement.nodeId);
   const directRequirementsQuery = useDirectRequirementsForFm(selectedTreeElement.nodeId);
+  const riskReductionRequirementsQuery = useRequirementsForFm(selectedTreeElement.nodeId, 'riskReduction');
+  const externalRiskReductionRequirementsQuery = useDirectRequirementsForFm(selectedTreeElement.nodeId, 'riskReduction');
   const notesQuery = useNotesForFm(selectedTreeElement.nodeId);
   const propagationsQuery = usePropagations(selectedTreeElement.nodeId);
   const taskGhostRef = useRef<InputRef>(null);
@@ -1857,12 +1847,7 @@ function MalfunctionWorkspace({
     try {
       await updateMalfunction.mutateAsync({
         nodeId: failureMode.node_id,
-        updates: {
-          has_name: name.trim(),
-          malfunction_description: description.trim(),
-          malfunction_asil: asil ?? '',
-          ...updates,
-        },
+        updates,
       });
       markHeaderSaved();
     } catch (err: unknown) {
@@ -1940,7 +1925,6 @@ function MalfunctionWorkspace({
                   size="small"
                   value={asil}
                   onChange={(value) => { setAsil(value); saveField({ malfunction_asil: value ?? '' }); }}
-                  style={{ width: 110 }}
                 />
               </div>
             </div>
@@ -1966,7 +1950,7 @@ function MalfunctionWorkspace({
 
       <div style={{ borderLeft: `3px solid ${token.colorWarning}`, paddingLeft: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
         <SectionCard title="Risk Rating" count={riskRatingQuery.data ? 1 : 0}>
-          <RiskRatingSection fmNodeId={selectedTreeElement.nodeId} riskRating={riskRatingQuery.data} loading={riskRatingQuery.isLoading} />
+          <RiskRatingSectionExtracted fmNodeId={selectedTreeElement.nodeId} namespace={namespace} workspaceKey={workspaceKey ?? null} />
         </SectionCard>
 
         <SectionCard title="Safety Tasks" count={tasksQuery.data?.length ?? 0} shortcut="Ctrl+T">
@@ -1980,13 +1964,20 @@ function MalfunctionWorkspace({
           />
         </SectionCard>
 
-        <SectionCard title="Requirements" count={(requirementsQuery.data?.length ?? 0) + (directRequirementsQuery.data?.length ?? 0)}>
+        <SectionCard title="Potentially violated requirements" count={(requirementsQuery.data?.length ?? 0) + (directRequirementsQuery.data?.length ?? 0)}>
           <RequirementSection
             namespace={namespace}
             fmNodeId={selectedTreeElement.nodeId}
-            requirements={requirementsQuery.data ?? []}
-            directRequirements={directRequirementsQuery.data ?? []}
-            loading={requirementsQuery.isLoading || directRequirementsQuery.isLoading}
+            workspaceKey={workspaceKey}
+            onNavigateToNode={onNavigateToNode}
+          />
+        </SectionCard>
+
+        <SectionCard title="Risk reduction requirements" count={(riskReductionRequirementsQuery.data?.length ?? 0) + (externalRiskReductionRequirementsQuery.data?.length ?? 0)}>
+          <RequirementSection
+            role="riskReduction"
+            namespace={namespace}
+            fmNodeId={selectedTreeElement.nodeId}
             workspaceKey={workspaceKey}
             onNavigateToNode={onNavigateToNode}
           />
@@ -2008,7 +1999,7 @@ function MalfunctionWorkspace({
         </SectionCard>
 
         <SectionCard title="Review Items" count={reviewItemsQuery.data?.length ?? 0}>
-          <ReviewSection namespace={namespace} reviewedElementId={selectedTreeElement.nodeId} reviewItems={reviewItemsQuery.data ?? []} loading={reviewItemsQuery.isLoading} workspaceKey={workspaceKey} />
+          <ReviewSection namespace={namespace} onNavigateToNode={onNavigateToNode} reviewedElementId={selectedTreeElement.nodeId} reviewItems={reviewItemsQuery.data ?? []} loading={reviewItemsQuery.isLoading} workspaceKey={workspaceKey} />
         </SectionCard>
       </div>
     </div>
@@ -2025,185 +2016,6 @@ function SectionCard({ title, count, shortcut, children }: { title: string; coun
       ) : undefined} />
       {children}
     </Card>
-  );
-}
-
-function RiskRatingSection({
-  fmNodeId,
-  riskRating,
-  loading,
-  triggerAutoSave,
-}: {
-  fmNodeId: number;
-  riskRating: ConceptInstanceData | null | undefined;
-  loading: boolean;
-  triggerAutoSave?: () => void;
-}) {
-  const { token: rrt } = theme.useToken();
-  const { message } = App.useApp();
-  const createRiskRating = useCreateRiskRating(triggerAutoSave);
-  const updateRiskRating = useUpdateRiskRating(fmNodeId, triggerAutoSave);
-  const deleteRiskRating = useDeleteRiskRating(fmNodeId, triggerAutoSave);
-  const profile = useSafetyProfileMetadata();
-  const [severity, setSeverity] = useState('');
-  const [occurrence, setOccurrence] = useState('');
-  const [detection, setDetection] = useState('');
-  const [note, setNote] = useState('');
-  const { isSaved, markSaved } = useSavedFeedback();
-  const [instructionsOpen, setInstructionsOpen] = useState(false);
-
-  useEffect(() => {
-    setSeverity(String(riskRating?.attributes?.has_severity ?? profile.riskDefaults.severity));
-    setOccurrence(String(riskRating?.attributes?.has_occurrence_level ?? profile.riskDefaults.occurrence));
-    setDetection(String(riskRating?.attributes?.has_detection_level ?? profile.riskDefaults.detection));
-    setNote(String(riskRating?.attributes?.risk_rating_note ?? ''));
-  }, [riskRating, profile.riskDefaults]);
-
-  const saveField = useCallback(async (updates: Record<string, string>) => {
-    if (!riskRating) return;
-    try {
-      await updateRiskRating.mutateAsync({ nodeId: riskRating.node_id, updates });
-      markSaved();
-    } catch (err: unknown) {
-      message.error(String((err as Error)?.message ?? 'Failed to update risk rating'));
-    }
-  }, [riskRating, updateRiskRating, markSaved]);
-
-  const handleCreate = async () => {
-    try {
-      await createRiskRating.mutateAsync({
-        failureModeNodeId: fmNodeId,
-        severity: profile.riskDefaults.severity,
-        occurrence: profile.riskDefaults.occurrence,
-        detection: profile.riskDefaults.detection,
-      });
-    } catch (err: unknown) {
-      message.error(String((err as Error)?.message ?? 'Failed to create risk rating'));
-    }
-  };
-
-  if (loading || profile.isLoading) {
-    return <div style={{ padding: 12, textAlign: 'center' }}><Spin size="small" /></div>;
-  }
-
-  if (profile.error) {
-    return <Alert type="error" showIcon message="Could not load safety profile metadata" description={profile.error.message} />;
-  }
-
-  if (!riskRating) {
-    return (
-      <div
-        tabIndex={0}
-        role="button"
-        style={{
-          border: `1px solid ${rrt.colorBorder}`,
-          borderRadius: rrt.borderRadiusSM,
-          padding: '6px 10px',
-          cursor: 'pointer',
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 8,
-          fontSize: 12,
-          color: rrt.colorText,
-          background: rrt.colorBgContainer,
-          outline: 'none',
-        }}
-        onClick={handleCreate}
-        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleCreate(); } }}
-        onFocus={(e) => { (e.currentTarget as HTMLDivElement).style.borderColor = rrt.colorBorder; }}
-        onBlur={(e) => { (e.currentTarget as HTMLDivElement).style.borderColor = rrt.colorBorderSecondary; }}
-      >
-        {createRiskRating.isPending ? <Spin size="small" /> : <PlusOutlined style={{ fontSize: 11, color: rrt.colorPrimary }} />}
-        <span>Add Risk Rating</span>
-      </div>
-    );
-  }
-
-  const labelStyle: React.CSSProperties = { width: 90, flexShrink: 0, fontSize: 12, color: 'inherit', fontWeight: 600 };
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      {/* Property rows */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <span style={labelStyle}>Severity</span>
-        <Select
-          size="small"
-          value={severity}
-          options={profile.severityOptions}
-          onChange={(v) => { setSeverity(v); saveField({ has_severity: v }); }}
-          style={{ flex: 1, maxWidth: 300 }}
-        />
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <span style={labelStyle}>Occurrence</span>
-        <Select
-          size="small"
-          value={occurrence}
-          options={profile.occurrenceOptions}
-          onChange={(v) => { setOccurrence(v); saveField({ has_occurrence_level: v }); }}
-          style={{ flex: 1, maxWidth: 300 }}
-          optionRender={(option) => (
-            <div>
-              <div>{option.label}</div>
-              {(option.data as any).desc && <div style={{ fontSize: 11, color: rrt.colorTextTertiary, whiteSpace: 'normal', lineHeight: '1.3' }}>{(option.data as any).desc}</div>}
-            </div>
-          )}
-          popupMatchSelectWidth={360}
-        />
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <span style={labelStyle}>Detection</span>
-        <Select
-          size="small"
-          value={detection}
-          options={profile.detectionOptions}
-          onChange={(v) => { setDetection(v); saveField({ has_detection_level: v }); }}
-          style={{ flex: 1, maxWidth: 300 }}
-          optionRender={(option) => (
-            <div>
-              <div>{option.label}</div>
-              {(option.data as any).desc && <div style={{ fontSize: 11, color: rrt.colorTextTertiary, whiteSpace: 'normal', lineHeight: '1.3' }}>{(option.data as any).desc}</div>}
-            </div>
-          )}
-          popupMatchSelectWidth={360}
-        />
-      </div>
-      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
-        <span style={{ ...labelStyle, paddingTop: 6 }}>Note</span>
-        <Input.TextArea
-          size="small"
-          autoSize={{ minRows: 2 }}
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          onBlur={() => saveField({ risk_rating_note: note })}
-          placeholder="Rationale…"
-          style={{ flex: 1, fontSize: 13 }}
-        />
-      </div>
-
-      {/* Footer */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 4 }}>
-        <Space size={8}>
-          <Tag color="purple" style={{ fontSize: 12 }}>RPN {String(riskRating.attributes?.risk_priority_number ?? 'N/A')}</Tag>
-          <ActionPriorityTag
-            actionPriority={profile.actionPriority}
-            severity={severity}
-            occurrence={occurrence}
-            detection={detection}
-          />
-          <SavedBadge visible={isSaved} />
-        </Space>
-        <Space size={8}>
-          <Button size="small" icon={<FileTextOutlined />} onClick={() => setInstructionsOpen(true)}>Review Instructions</Button>
-          <DeleteWithPreview nodeId={riskRating.node_id} onConfirm={() => deleteRiskRating.mutateAsync(riskRating.node_id)}>
-            {(openPreview) => (
-              <Button size="small" danger icon={<DeleteOutlined />} onClick={openPreview}>Delete</Button>
-            )}
-          </DeleteWithPreview>
-        </Space>
-      </div>
-      <ReviewInstructionsModal open={instructionsOpen} onClose={() => setInstructionsOpen(false)} />
-    </div>
   );
 }
 
@@ -2320,27 +2132,28 @@ function TaskSection({
 function RequirementSection({
   namespace,
   fmNodeId,
-  requirements,
-  directRequirements,
-  loading,
+  role,
   workspaceKey,
   onNavigateToNode,
   triggerAutoSave,
 }: {
   namespace: string;
   fmNodeId: number;
-  requirements: ConceptInstanceData[];
-  directRequirements: ConceptInstanceData[];
-  loading: boolean;
+  role?: 'riskReduction';
   workspaceKey?: string | null;
   onNavigateToNode?: (nodeId: number, namespace: string, concept: string) => void;
   triggerAutoSave?: () => void;
 }) {
+  const authoredQuery = useRequirementsForFm(fmNodeId, role);
+  const importedQuery = useDirectRequirementsForFm(fmNodeId, role);
+  const requirements = authoredQuery.data ?? [];
+  const directRequirements = importedQuery.data ?? [];
+  const loading = authoredQuery.isLoading || importedQuery.isLoading;
   const { token } = theme.useToken();
   const { message } = App.useApp();
   const createRequirement = useCreateRequirement(namespace, workspaceKey ?? null, triggerAutoSave);
-  const linkRequirement = useLinkRequirementToFm(namespace, triggerAutoSave);
-  const unlinkDirectReq = useUnlinkDirectRequirementFromFm(triggerAutoSave);
+  const linkRequirement = useLinkRequirementToFm(namespace, triggerAutoSave, role);
+  const unlinkDirectReq = useUnlinkDirectRequirementFromFm(triggerAutoSave, role);
   const allRequirementsQuery = useRequirements(namespace);
   const [linkingExisting, setLinkingExisting] = useState(false);
   const [ghostActive, setGhostActive] = useState(false);
@@ -2350,6 +2163,7 @@ function RequirementSection({
 
   const linkedRequirementIds = useMemo(() => new Set(requirements.map((r) => r.node_id)), [requirements]);
   const directRequirementIds = useMemo(() => new Set(directRequirements.map((r) => r.node_id)), [directRequirements]);
+  const importers = useImporterCatalog();
   const availableRequirements = useMemo(
     () => (allRequirementsQuery.data ?? []).filter((r) => !linkedRequirementIds.has(r.node_id)),
     [allRequirementsQuery.data, linkedRequirementIds],
@@ -2357,12 +2171,13 @@ function RequirementSection({
 
   const handleCreate = async () => {    if (!ghostReqId.trim() || !ghostName.trim()) return;
     try {
-      const created = await createRequirement.mutateAsync({
+      await createRequirement.mutateAsync({
         name: ghostName.trim(),
         reqId: ghostReqId.trim(),
         reqText: ghostName.trim(),
+        fmNodeId,
+        linkRole: role ?? 'violation',
       });
-      await linkRequirement.mutateAsync({ failureModeNodeId: fmNodeId, requirementNodeId: created.node_id });
       setGhostReqId('');
       setGhostName('');
       setGhostActive(false);
@@ -2392,7 +2207,7 @@ function RequirementSection({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
       {/* Link existing row */}
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, alignItems: 'center' }}>
-        <ImportedRequirementPicker fmNodeId={fmNodeId} linkedNodeIds={directRequirementIds} malfunctionNamespace={namespace} />
+        <ImportedRequirementPicker fmNodeId={fmNodeId} linkedNodeIds={directRequirementIds} malfunctionNamespace={namespace} role={role} />
         {linkingExisting ? (
           <Space wrap>
             <Select
@@ -2426,7 +2241,7 @@ function RequirementSection({
 
       {requirements.map((requirement) => (
         <Card key={requirement.node_id} size="small" styles={{ body: { padding: 14 } }}>
-          <RequirementEditorCard namespace={namespace} fmNodeId={fmNodeId} requirement={requirement} workspaceKey={workspaceKey} triggerAutoSave={triggerAutoSave} />
+          <RequirementEditorCard namespace={namespace} fmNodeId={fmNodeId} requirement={requirement} role={role} workspaceKey={workspaceKey} triggerAutoSave={triggerAutoSave} />
         </Card>
       ))}
 
@@ -2508,8 +2323,7 @@ function RequirementSection({
             const attrs = r.attributes as Record<string, unknown>;
             const elementId = String(attrs.id ?? attrs.elementId ?? '');
             const label = String(attrs.title ?? attrs.name ?? attrs.has_name ?? elementId ?? r.node_id);
-            const badgeColor = r.concept.startsWith('need_') ? 'blue' : 'purple';
-            const badgeText = r.concept.startsWith('need_') ? 'sphinx-needs' : 'sysml-v2';
+            const { text: badgeText, color: badgeColor } = importedSourceBadge(r.metamodel, r.namespace, importers);
             const asil = attrs.asil ?? attrs.Asil ?? attrs.ASIL;
             const status = attrs.status ?? attrs.Status;
             const typeName = attrs.type_name ?? attrs.typeName ?? attrs.Type_Name;
@@ -2791,6 +2605,7 @@ function ReviewSection({
   namespace,
   reviewedElementId,
   reviewItems,
+  onNavigateToNode,
   loading,
   workspaceKey,
   triggerAutoSave,
@@ -2798,6 +2613,7 @@ function ReviewSection({
   namespace: string;
   reviewedElementId: number;
   reviewItems: ReviewItemData[];
+  onNavigateToNode?: TreeNodeNavigator;
   loading: boolean;
   workspaceKey?: string | null;
   triggerAutoSave?: () => void;
@@ -2805,6 +2621,7 @@ function ReviewSection({
   const { message } = App.useApp();
   const profile = useSafetyProfileMetadata();
   const createReviewItem = useCreateReviewItem(namespace, workspaceKey ?? null, triggerAutoSave);
+  const [createdReviewId, setCreatedReviewId] = useState<number>();
   const [instructionsOpen, setInstructionsOpen] = useState(false);
 
   const v = (verdict: string) => (r: ReviewItemData) => r.attributes?.reviewer_verdict === verdict;
@@ -2820,7 +2637,7 @@ function ReviewSection({
     }
     return profile.authorStatuses.map((status) => ({
       count: reviewItems.filter((item) => v(verdict.value)(item) && s(status.value)(item)).length,
-      label: `${verdict.label} ${status.label.toLowerCase()}`,
+      label: `${verdict.label} · Response ${status.label}`,
       color: status.tag ?? status.color ?? 'default',
     }));
   });
@@ -2831,7 +2648,8 @@ function ReviewSection({
 
   const handleCreate = async () => {
     try {
-      await createReviewItem.mutateAsync({ reviewerComment: '', reviewedElementId });
+      const created = await createReviewItem.mutateAsync({ reviewerComment: '', reviewedElementId });
+      setCreatedReviewId(created.node_id);
     } catch (err: unknown) {
       message.error(String((err as Error)?.message ?? 'Failed to create review item'));
     }
@@ -2853,7 +2671,7 @@ function ReviewSection({
         >
           Add review
         </Button>
-        {statTags.map(s => (
+        {reviewItems.length > 1 && statTags.map(s => (
           <Tag key={s.label} color={s.color} style={{ margin: 0 }}>{s.count} {s.label}</Tag>
         ))}
         <div style={{ flex: 1 }} />
@@ -2868,7 +2686,7 @@ function ReviewSection({
 
       {reviewItems.map((reviewItem) => (
         <Card key={reviewItem.node_id} size="small" styles={{ body: { padding: 14 } }}>
-          <ReviewItemEditorCard namespace={namespace} reviewedElementId={reviewedElementId} reviewItem={reviewItem} workspaceKey={workspaceKey} triggerAutoSave={triggerAutoSave} />
+          <ReviewItemEditorCard newlyCreated={reviewItem.node_id === createdReviewId} onNavigateToNode={onNavigateToNode} namespace={namespace} reviewedElementId={reviewedElementId} reviewItem={reviewItem} workspaceKey={workspaceKey} triggerAutoSave={triggerAutoSave} />
         </Card>
       ))}
       <ReviewInstructionsModal open={instructionsOpen} onClose={() => setInstructionsOpen(false)} />
@@ -3071,10 +2889,10 @@ function TaskEditorCard({ namespace, fmNodeId, task, workspaceKey, triggerAutoSa
   );
 }
 
-function RequirementEditorCard({ namespace, fmNodeId, requirement, workspaceKey, triggerAutoSave }: { namespace: string; fmNodeId: number; requirement: ConceptInstanceData; workspaceKey?: string | null; triggerAutoSave?: () => void }) {
+function RequirementEditorCard({ namespace, fmNodeId, requirement, role, workspaceKey, triggerAutoSave }: { namespace: string; fmNodeId: number; requirement: ConceptInstanceData; role?: 'riskReduction'; workspaceKey?: string | null; triggerAutoSave?: () => void }) {
   const { message } = App.useApp();
   const updateRequirement = useUpdateRequirement(namespace, workspaceKey ?? null, triggerAutoSave);
-  const unlinkRequirement = useUnlinkRequirementFromFm(namespace, triggerAutoSave);
+  const unlinkRequirement = useUnlinkRequirementFromFm(namespace, triggerAutoSave, role);
   const deleteRequirement = useDeleteRequirement(namespace, workspaceKey ?? null, triggerAutoSave);
   const [reqId, setReqId] = useState(String(requirement.attributes?.req_id ?? ''));
   const [name, setName] = useState(String(requirement.attributes?.req_name ?? requirement.attributes?.has_name ?? ''));
@@ -3133,7 +2951,6 @@ function RequirementEditorCard({ namespace, fmNodeId, requirement, workspaceKey,
               size="small"
               value={asil}
               onChange={(v) => { setAsil(v); saveField({ req_asil: v ?? '' }); }}
-              style={{ width: 110 }}
             />
           </div>
         </div>
@@ -3233,190 +3050,6 @@ function NoteEditorCard({ namespace, note, parentNodeId, workspaceKey, triggerAu
         </DeleteWithPreview>
       </div>
     </div>
-  );
-}
-
-function dot(color: string) {
-  return <span style={{ width: 8, height: 8, borderRadius: 4, background: color, display: 'inline-block', marginRight: 6 }} />;
-}
-
-function ReviewItemEditorCard({ namespace, reviewedElementId, reviewItem, workspaceKey, triggerAutoSave }: { namespace: string; reviewedElementId: number; reviewItem: ReviewItemData; workspaceKey?: string | null; triggerAutoSave?: () => void }) {
-  const { token } = theme.useToken();
-  const { message } = App.useApp();
-  const updateReviewItem = useUpdateReviewItem(namespace, workspaceKey ?? null, triggerAutoSave);
-  const deleteReviewItem = useDeleteReviewItem(namespace, workspaceKey ?? null, triggerAutoSave);
-  const profile = useSafetyProfileMetadata();
-  const verdictSegmentedOptions = profile.verdicts.map((option) => ({
-    value: option.value,
-    label: <>{dot(option.color ?? token.colorTextTertiary)}{option.label}</>,
-  }));
-  const authorStatusSegmentedOptions = profile.authorStatuses.map((option) => ({
-    value: option.value,
-    label: <>{dot(option.color ?? token.colorTextTertiary)}{option.label}</>,
-  }));
-  const resolutionStatus = profile.authorStatuses.find((option) => option.isResolution)?.value ?? '';
-  const [reviewerVerdict, setReviewerVerdict] = useState(String(reviewItem.attributes?.reviewer_verdict ?? ''));
-  const [reviewerComment, setReviewerComment] = useState(String(reviewItem.attributes?.reviewer_comment ?? ''));
-  const [authorStatus, setAuthorStatus] = useState(String(reviewItem.attributes?.author_status ?? ''));
-  const [authorComment, setAuthorComment] = useState(String(reviewItem.attributes?.author_comment ?? ''));
-  const { isSaved, markSaved } = useSavedFeedback();
-
-  useEffect(() => {
-    setReviewerVerdict(String(reviewItem.attributes?.reviewer_verdict ?? ''));
-    setReviewerComment(String(reviewItem.attributes?.reviewer_comment ?? ''));
-    setAuthorStatus(String(reviewItem.attributes?.author_status ?? profile.authorStatusDefault));
-    setAuthorComment(String(reviewItem.attributes?.author_comment ?? ''));
-  }, [reviewItem, profile.authorStatusDefault]);
-
-  const saveField = useCallback(async (updates: Record<string, string>) => {
-    try {
-      await updateReviewItem.mutateAsync({ nodeId: reviewItem.node_id, reviewedElementId, updates });
-      markSaved();
-    } catch (err: unknown) {
-      message.error(String((err as Error)?.message ?? 'Failed to update review item'));
-    }
-  }, [updateReviewItem, reviewItem.node_id, reviewedElementId, markSaved]);
-
-  const reviewerHasVerdict = reviewerVerdict.trim().length > 0;
-  const isResolved = resolutionStatus.length > 0 && authorStatus === resolutionStatus;
-  const authorHasContent = authorComment.trim().length > 0 || authorStatus !== profile.authorStatusDefault;
-  // Start expanded if there's already author content, collapsed otherwise (PR-style)
-  const [authorExpanded, setAuthorExpanded] = useState(authorHasContent);
-
-  // If incoming data already has author content (e.g. switching items), keep expanded
-  useEffect(() => {
-    if (authorHasContent) setAuthorExpanded(true);
-  }, [authorHasContent]);
-
-  return (
-    <DeleteWithPreview nodeId={reviewItem.node_id} onConfirm={() => deleteReviewItem.mutateAsync({ nodeId: reviewItem.node_id, reviewedElementId })}>
-      {(openDeletePreview) => {
-        const moreMenu: MenuProps = {
-          items: [
-            reviewerHasVerdict && resolutionStatus && !isResolved ? {
-              key: 'resolve',
-              label: 'Resolve',
-              icon: <CheckOutlined />,
-              onClick: () => {
-                setAuthorStatus(resolutionStatus);
-                void saveField({ author_status: resolutionStatus });
-              },
-            } : null,
-            isResolved ? {
-              key: 'reopen',
-              label: 'Reopen',
-              onClick: () => {
-                setAuthorStatus(profile.authorStatusDefault);
-                void saveField({ author_status: profile.authorStatusDefault });
-              },
-            } : null,
-            { type: 'divider' as const },
-            {
-              key: 'delete',
-              label: 'Delete',
-              danger: true,
-              icon: <DeleteOutlined />,
-              onClick: openDeletePreview,
-            },
-          ].filter(Boolean) as MenuProps['items'],
-        };
-
-        return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
-            {/* Reviewer row */}
-            <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-              <div style={{
-                width: 32, height: 32, borderRadius: 16,
-                background: '#722ed1', color: '#fff',
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-                fontSize: 12, fontWeight: 700, flexShrink: 0,
-              }}>R</div>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
-                  <Typography.Text strong style={{ fontSize: 13 }}>Reviewer</Typography.Text>
-                  {reviewItem.suspect && <Tag color="warning" style={{ margin: 0 }}>Suspect</Tag>}
-                  <div style={{ flex: 1 }} />
-                  <Dropdown menu={moreMenu} trigger={['click']}>
-                    <Button size="small" type="text" icon={<MoreOutlined />} style={{ padding: '0 4px' }} />
-                  </Dropdown>
-                </div>
-                <div style={{ marginTop: 6 }}>
-                  <Segmented
-                    value={reviewerVerdict || undefined}
-                    onChange={(v: string) => { setReviewerVerdict(v); void saveField({ reviewer_verdict: v }); }}
-                    options={verdictSegmentedOptions}
-                  />
-                </div>
-                <Input.TextArea
-                  autoSize={{ minRows: 1 }}
-                  value={reviewerComment}
-                  onChange={(e) => setReviewerComment(e.target.value)}
-                  onBlur={() => void saveField({ reviewer_comment: reviewerComment })}
-                  placeholder="Reviewer finding or acceptance statement"
-                  style={{ marginTop: 6, fontSize: 13, resize: 'none' }}
-                />
-              </div>
-            </div>
-
-            {/* Author nested reply — PR-style: show "Comment" button until author engages */}
-            {reviewerHasVerdict && !authorExpanded && (
-              <div style={{ marginTop: 8, marginLeft: 42, paddingLeft: 14 }}>
-                <Button
-                  size="small"
-                  onClick={() => setAuthorExpanded(true)}
-                >
-                  Comment
-                </Button>
-              </div>
-            )}
-
-            {reviewerHasVerdict && authorExpanded && (
-              <div style={{
-                marginTop: 10, marginLeft: 42,
-                borderLeft: `2px solid ${token.colorBorderSecondary}`,
-                paddingLeft: 14,
-              }}>
-                <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-                  <div style={{
-                    width: 28, height: 28, borderRadius: 14,
-                    background: token.colorPrimary, color: '#fff',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    fontSize: 11, fontWeight: 700, flexShrink: 0,
-                  }}>A</div>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
-                      <Typography.Text strong style={{ fontSize: 13 }}>Author</Typography.Text>
-                      {authorComment.trim().length > 0 && <Tag style={{ margin: 0, fontSize: 11, letterSpacing: 0.3 }}>RESPONDED</Tag>}
-                    </div>
-                    <div style={{ marginTop: 6 }}>
-                      <Segmented
-                        value={authorStatus}
-                        onChange={(v: string) => { setAuthorStatus(v); void saveField({ author_status: v }); }}
-                        options={authorStatusSegmentedOptions}
-                      />
-                    </div>
-                    <Input.TextArea
-                      autoSize={{ minRows: 1 }}
-                      value={authorComment}
-                      onChange={(e) => setAuthorComment(e.target.value)}
-                      onBlur={() => void saveField({ author_comment: authorComment })}
-                      placeholder="Author response or rejection rationale"
-                      style={{ marginTop: 6, fontSize: 13, resize: 'none' }}
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {isSaved && (
-              <div style={{ marginTop: 8 }}>
-                <SavedBadge visible={isSaved} />
-              </div>
-            )}
-          </div>
-        );
-      }}
-    </DeleteWithPreview>
   );
 }
 

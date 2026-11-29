@@ -20,6 +20,7 @@
 import type { Result } from '@riacore/app-contracts';
 import type { IDbModule } from '../db/db-module.js';
 import type { ImportLogger } from '../infra/logger.js';
+import { findEngineNamespace } from './engine-namespaces.js';
 
 /** Escape single-quotes and backslashes for Cypher string literals. */
 function esc(s: string): string {
@@ -270,14 +271,19 @@ export function createConnectionService(
         deletedDependentCount = Number(depRows[0]?.cnt ?? 0);
 
         // Delete the backing CROSSNS_INSTANCE_REL edges between concept instances
-        // living in the two namespaces (either direction).
-        await dbModule.runQuery(
-          `MATCH (src:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
-           WHERE (src.namespace = $imported AND tgt.namespace = $authored)
-              OR (src.namespace = $authored AND tgt.namespace = $imported)
-           DELETE r`,
-          { imported: importedNamespace, authored: authoredNamespace },
-        );
+        // living in the two namespaces (either direction). The edges are global;
+        // their endpoints are members of the two namespaces' engine namespaces.
+        const importedEngine = await findEngineNamespace(dbModule, importedNamespace);
+        const authoredEngine = await findEngineNamespace(dbModule, authoredNamespace);
+        if (importedEngine !== null && authoredEngine !== null) {
+          await dbModule.runQuery(
+            `MATCH (src:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
+             WHERE (namespace(src) = $imported AND namespace(tgt) = $authored)
+                OR (namespace(src) = $authored AND namespace(tgt) = $imported)
+             DELETE r`,
+            { imported: importedEngine, authored: authoredEngine },
+          );
+        }
 
         // Delete the cross-NS relationship instance nodes for the pair.
         await dbModule.runQuery(

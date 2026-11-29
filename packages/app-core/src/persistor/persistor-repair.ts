@@ -70,7 +70,7 @@ export function prepareManifestForExplicitLoad(
     if (!fs.statSync(path.join(exportDir, directory)).isDirectory()) {
       throw new Error(`Namespace directory '${directory}' is missing`);
     }
-    directories.push(`${directory}/concepts`, `${directory}/relationships`);
+    directories.push(`${directory}/concepts`, `${directory}/relationships`, `${directory}/categories`);
   }
   // Include newly added files even when a stale inventory does not list them.
   for (const directory of directories) {

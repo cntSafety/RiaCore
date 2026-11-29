@@ -24,7 +24,7 @@ description: >-
   needed. Structurally identical to the SW SAFETY_ANALYSIS profile; the
   occurrence rating, review instructions, and failure-mode catalog are framed
   for system development.
-version: "1.0.0"
+version: "1.1.1"
 
 prefixes:
   linkml: https://w3id.org/linkml/
@@ -81,7 +81,8 @@ annotations:
               "title": "Question 3: Are the safety requirements linked?",
               "paragraphs": [
                 "The failure modes of an analysis should have a relation to the main System Safety Requirements. For example, if a system element does not deliver its specified function, what is the Safety Requirement which is violated?",
-                "It is **NOT sufficient** to just select an ASIL — the requirement which is related to the ASIL shall be linked."
+                "It is **NOT sufficient** to just select an ASIL — the requirement which is related to the ASIL shall be linked.",
+                "Use Risk reduction requirements for requirements that define measures to prevent or detect the malfunction or mitigate its effects."
               ]
             },
             {

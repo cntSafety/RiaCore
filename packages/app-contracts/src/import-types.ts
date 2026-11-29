@@ -17,6 +17,10 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import type { ImporterConfigEnvelope } from './importer-config-envelope.js';
+import type { ImporterPropertySchema } from './importer-properties.js';
+import type { PendingImportPublication, SourceImporterStatus } from './importer-enablement-types.js';
+import type { StoreResult } from './persistor-types.js';
 export interface ImportSession {
   sessionId: string;
   runId: string;
@@ -41,7 +45,7 @@ export interface BeginSessionParams {
    * absolute path there makes the workspace unusable on another machine (and
    * unusable even on the same machine from a different checkout). The caller
    * relativises at the orchestration boundary, where the workspace root is
-   * known; `ImporterContext.configPath` keeps the absolute form for the runtime.
+   * known; the importer receives the absolute form in `initialize.configPath`.
    */
   configPath: string;
   configDigest: string;
@@ -57,10 +61,24 @@ export interface BeginSessionParams {
   metamodelDigest: string;
   triggeredBy: 'cli' | 'gui';
   importerVersion: string;
+  /**
+   * The schema identity this run writes (importer plug-in plan WP9), recorded
+   * on the `ImportRun`. Absent for callers that register no identity.
+   */
+  schemaId?: string;
   namespaceRole: 'imported' | 'authored' | 'supervised_update_temp';
   namespaceOwningApplication: string;
-  /** Optional structured config data to store on the Source node. */
-  configData?: ImportConfigData;
+  /**
+   * The source's configuration envelope, stored as `config_data` on the
+   * Source node (importer plug-in plan WP3).
+   */
+  configData?: ImporterConfigEnvelope;
+  /**
+   * The property schema the configuration was saved against. Stored with the
+   * source as a snapshot, so the configuration stays describable when the
+   * importer is missing or changes.
+   */
+  propertySchema?: ImporterPropertySchema;
   /**
    * When true, the write service will NOT overwrite config_data for existing
    * sources. Propagated from RunImportParams.preserveStoredConfigData.
@@ -96,6 +114,29 @@ export interface ImportStats {
   boundaryNodesChecked?: number;
   orphanedBoundaryNodes?: number;
   modifiedBoundaryNodes?: number;
+  /** The exact importer a run used and what it wrote (importer plug-in plan WP17). */
+  provenance?: ImportRunProvenance;
+}
+
+/**
+ * Which importer produced a run and what it wrote (proposal §2 "Workspace
+ * importer record", plan WP17). Recorded on the run (in its stats) and, after
+ * publication, as the source's last published provenance. A failed attempt
+ * never changes the source's published provenance.
+ */
+export interface ImportRunProvenance {
+  importerId: string;
+  version: string;
+  /** SHA-256 of the `.riaimporter` archive; null for a package built into the application. */
+  digest: string | null;
+  folder: 'installation' | 'workspace';
+  builtIn: boolean;
+  /** The linear metamodel version the run wrote. */
+  metamodelVersion: number;
+  /** The schema identity the run wrote (plan WP9); empty when none was registered. */
+  schemaId: string;
+  /** The staging generation that was published; empty for a run in place. */
+  generationId: string;
 }
 
 export interface ImportRunSummary {
@@ -103,12 +144,69 @@ export interface ImportRunSummary {
   sourceId: string;
   namespace: string;
   metamodel: string;
-  status: 'completed' | 'failed';
+  /**
+   * `awaiting-confirmation` (plan WP13, decision D5): the run finished staging
+   * but its importer was disabled while it ran, so it is not published until
+   * the user confirms through `imports.confirmPublication`. The previous
+   * import is unchanged meanwhile; `pendingPublication` says why.
+   */
+  status: 'completed' | 'failed' | 'awaiting-confirmation';
   stats: ImportStats;
   startedAt: string;
   completedAt: string;
   triggeredBy: 'cli' | 'gui';
+  /** Present only with status `awaiting-confirmation`. */
+  pendingPublication?: PendingImportPublication;
   impactReport?: ImpactReport;
+  /**
+   * What the core's batch validation at the importer boundary found (plan
+   * WP8). Present only when an item was rejected, dropped or written with a warning.
+   */
+  validation?: ImportValidationSummary;
+  /**
+   * Timings of the publication that swapped the staged generation in (plan
+   * WP12): the exclusive DB lock hold and the wall time per phase. Absent for
+   * a run written in place (a Git update's scratch namespace).
+   */
+  publication?: {
+    lockHeldMs: number;
+    phaseMs: Record<string, number>;
+    /**
+     * The snapshot store of phase 5, when it ran: hosts run their post-store
+     * steps (lifecycle state, the Git auto-commit hook) after it, as after a
+     * `persistor.store`.
+     */
+    stored?: StoreResult;
+  };
+}
+
+/** Findings of the core's batch validation for one run. Rule names are stable IDs. */
+export interface ImportValidationSummary {
+  /** Items not written because a rejecting rule found them. */
+  rejectedItems: number;
+  /** Items written with at least one warning. */
+  warnedItems: number;
+  /** Relationships dropped for an endpoint the run did not write, without failing it. */
+  droppedItems: number;
+  /** Findings that rejected an item, by rule. */
+  rejected: Partial<Record<string, number>>;
+  /** Findings on written items, by rule. */
+  warnings: Partial<Record<string, number>>;
+  /** A bounded sample of the findings. */
+  diagnostics: ImportDiagnostic[];
+  /** Findings beyond that sample. */
+  diagnosticsDropped: number;
+}
+
+/**
+ * The import the dispatcher is running (`imports.getActiveImport`).
+ * `written` counts the rows acknowledged so far. A run writes a reserved
+ * staging namespace until publication, so per-namespace statistics do not
+ * show them; it is absent when the run has no held entry yet.
+ */
+export interface ActiveImportInfo {
+  sourceId: string;
+  written?: { concepts: number; relationships: number };
 }
 
 export interface ImportRunStatus {
@@ -129,8 +227,8 @@ export interface RunImportParams {
   configPath: string;
   workingDir: string;
   triggeredBy: 'cli' | 'gui';
-  /** Optional pre-parsed config data — when provided, skips reading the YAML file */
-  configData?: import('./import-types.js').ImportConfigData;
+  /** The source's configuration envelope — when provided, the YAML file is not read. */
+  configData?: ImporterConfigEnvelope;
   /**
    * Optional namespace role override. Defaults to 'imported'.
    * Use 'supervised_update_temp' for supervised-update temporary namespaces
@@ -147,6 +245,14 @@ export interface RunImportParams {
    * the source's canonical project_dir (already in the DB) must be preserved.
    */
   preserveStoredConfigData?: boolean;
+  /**
+   * Write the metamodel of this namespace (its registered name, version and,
+   * for a generated schema, its source identity) instead of the metamodel the
+   * run would choose for its own namespace. A Git update imports into a
+   * scratch namespace and merges the result into the original one, so it
+   * writes the original's metamodel (plan WP10).
+   */
+  metamodelOf?: string;
   onProgress?: (progress: { phase: string; message: string; current?: number; total?: number }) => void;
 }
 
@@ -173,45 +279,67 @@ export interface ImportSourceInfo {
   lastImportBranch?: string;
   /** Commit hash from which data was last imported via git ref. */
   lastImportCommitId?: string;
+  /**
+   * Status of the source's importer (plan WP13). Absent when the host has no
+   * enablement settings (tests), which means `ok`. Anything but `ok` gates
+   * run, re-import and Git update; it never hides the namespace.
+   */
+  importerStatus?: SourceImporterStatus;
+  /** One sentence naming the remedy, when `importerStatus` is not `ok`. */
+  importerStatusMessage?: string;
 }
 
-/** Parsed import config returned to the UI. */
+/**
+ * A source's stored configuration as the UI edits it (importer plug-in plan
+ * WP4). Properties are keyed by the importer's property schema; the core
+ * fields are named here. No field names an importer property.
+ */
 export interface ImportConfigView {
   sourceId: string;
   sourceType: string;
   namespace: string;
   sourceName: string;
-  /** Absolute, or relative to the workspace root. This is the stored, editable value. */
-  projectDir: string;
   /**
-   * `projectDir` resolved to an absolute filesystem path against the workspace
-   * root (see `resolveWorkspacePath`). Derived and read-only — never sent back on
-   * save. The UI must use this, not `projectDir`, whenever it hands the path to a
-   * filesystem- or git-facing channel, since the renderer has no working
-   * directory to resolve a relative value against.
+   * Stored property values by schema key, as stored and editable: a path is
+   * absolute or relative to the workspace root. An unset property with a
+   * schema `default` shows that default; a `multiEnum` is a boolean map over
+   * its options; an unset `globList` without a default is an empty list.
    */
-  projectDirAbsolute: string;
-  scanResultDir?: string;
-  needsFile?: string;
-  filesInclude: string[];
-  filesExclude: string[];
-  elements: Record<string, boolean>;
+  properties: Record<string, unknown>;
+  /**
+   * Each set `path` property resolved to an absolute filesystem path against
+   * the workspace root. Derived and read-only — never sent back on save. The UI
+   * uses this whenever it hands a path to a filesystem- or git-facing channel,
+   * since the renderer has no working directory to resolve a relative value.
+   */
+  resolvedPaths: Record<string, string>;
   /** Absolute path to the YAML config file on disk (optional). */
   configPath?: string;
+  /** Manifest ID of the importer the stored configuration is written for. */
+  importerId?: string;
+  /** Importer version recorded in the stored configuration envelope. */
+  importerVersion?: string;
+  /** Property-schema version the stored properties follow. */
+  configVersion?: number;
+  /** Validated saved schema for inspecting a configuration whose exact importer package is unavailable. */
+  propertySchema?: ImporterPropertySchema;
+  /** Present when configuration inspection is read-only; stored values are returned without migration or defaults. */
+  readOnlyReason?: string;
 }
 
 export interface SaveImportConfigParams {
   sourceId: string;
-  sourceType: string;
+  /** Fallback when the stored source records no source type. */
+  sourceType?: string;
   namespace: string;
   sourceName: string;
-  projectDir: string;
-  scanResultDir?: string;
-  needsFile?: string;
-  filesInclude: string[];
-  filesExclude: string[];
-  elements: Record<string, boolean>;
   configPath?: string;
+  /**
+   * Property values by schema key. Every property the importer declares is
+   * taken from here (absent or empty means unset); stored properties the
+   * importer does not declare are always kept (plan WP3).
+   */
+  properties: Record<string, unknown>;
 }
 
 export interface RunFromSourceParams {
@@ -219,19 +347,6 @@ export interface RunFromSourceParams {
   workingDir: string;
 }
 
-/** Structured config data stored in DB on the Source node. */
-export interface ImportConfigData {
-  namespace: string;
-  source_name: string;
-  project_dir?: string;
-  scan_result_dir?: string;
-  needs_file?: string;
-  files_include?: string[];
-  files_exclude?: string[];
-  elements?: Record<string, boolean>;
-  /** Source type used to resolve the importer (e.g. 'arxml_file') */
-  sourceType?: string;
-}
 
 /** Params for exporting config from DB to YAML. */
 export interface ExportConfigParams {
@@ -302,6 +417,11 @@ export interface BoundaryNodeSnapshot {
   concept: string;
   attributes: Record<string, unknown>;
   affectedEdges: AffectedEdge[];
+  /**
+   * UCM categories of the imported node when the snapshot was taken; absent
+   * when its namespace had no UCM categorization.
+   */
+  categories?: string[];
 }
 
 /** The pre-wipe capture of all boundary nodes for a namespace. */
@@ -338,6 +458,24 @@ export interface ModifiedEntry {
   affectedEdges: AffectedEdge[];
 }
 
+/**
+ * A boundary node whose new UCM categories differ from its previous ones and
+ * no longer satisfy the category link policy of some of its links (UCM
+ * proposal: the `category-changed` outcome). In `warn` mode those links are
+ * reconnected and reported; in `enforce` mode they are not reconnected.
+ */
+export interface CategoryChangedEntry {
+  stablePath: string;
+  concept: string;
+  newNodeId: number;
+  /** Categories before the update (empty when the namespace was not categorized). */
+  before: string[];
+  after: string[];
+  /** The links whose policy the new categories fail. */
+  affectedEdges: AffectedEdge[];
+  reconnected: boolean;
+}
+
 /** The structured impact report produced after re-import. */
 export interface ImpactReport {
   namespace: string;
@@ -345,6 +483,8 @@ export interface ImpactReport {
   orphaned: OrphanedEntry[];
   modified: ModifiedEntry[];
   stableCount: number;
+  /** Links whose imported endpoint changed category and fails its policy. */
+  categoryChanged?: CategoryChangedEntry[];
 }
 
 /**

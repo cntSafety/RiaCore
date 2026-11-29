@@ -18,12 +18,11 @@
  *
  */
 import { Alert, Button, Empty, Input, Space, Spin, Typography } from 'antd';
-import { useQuery } from '@tanstack/react-query';
+import { useScopedElementSearch } from '../hooks/useScopedElementSearch';
 import { useEffect, useState } from 'react';
 import { api } from '../../../../../api/riacore';
 import type { TagAssignmentTarget } from './TagAssignmentPanel';
 
-/** Uses the existing workspace search, including elements with no tags yet. */
 export function FindTagTarget({ namespace, onSelect, onCancel }: {
   namespace: string;
   onSelect: (target: TagAssignmentTarget) => void;
@@ -38,11 +37,7 @@ export function FindTagTarget({ namespace, onSelect, onCancel }: {
     const timer = setTimeout(() => { setTerm(search.trim()); setOffset(0); }, 250);
     return () => clearTimeout(timer);
   }, [search]);
-  const query = useQuery({
-    queryKey: ['tagsOverview.search', term, offset],
-    queryFn: () => api.namespaces.search(term, offset, 50),
-    enabled: term.length >= 2,
-  });
+  const query = useScopedElementSearch(term, offset, namespace);
   const select = async (nodeId: number) => {
     setPending(true);
     setError('');
@@ -59,7 +54,7 @@ export function FindTagTarget({ namespace, onSelect, onCancel }: {
   };
   return <section className="tag-assignment" aria-label="Find element to tag">
     <Typography.Text strong>Find an element to tag</Typography.Text>
-    <Typography.Text type="secondary">Search the workspace, including elements with no tags yet.</Typography.Text>
+    <Typography.Text type="secondary">Search this analysis and its connected imports, including untagged elements.</Typography.Text>
     <Input aria-label="Find element by name" placeholder="Enter at least 2 characters…" autoFocus allowClear disabled={pending}
       value={search} onChange={e => setSearch(e.target.value)} />
     {(error || query.error) && <Alert type="error" title={error || String(query.error?.message)} action={query.error ? <Button onClick={() => query.refetch()}>Retry</Button> : undefined} showIcon />}

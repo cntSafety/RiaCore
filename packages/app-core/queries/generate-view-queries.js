@@ -32,6 +32,13 @@ if (!repoRoot) throw new Error('usage: node gen-view-queries.js <repo-root>');
 // Canonical row shape (spec-view.md Phase 3.1.1). Every entry of every kind
 // returns these twelve STRING columns in this order.
 // ---------------------------------------------------------------------------
+// Native namespaces (docs/knowledge/persistence/native-namespaces.md): content
+// carries no `namespace` property; it is a member of its RiaCore namespace's
+// engine namespace. Entries therefore select by `namespace(x) IN
+// $sourceEngineNamespaces` (evaluation resolves the view's source names to
+// engine namespaces, because a catalog statement must stay parametric) and
+// project `namespace(x)` as `source_namespace`, which evaluation maps back to
+// the RiaCore name. Same-namespace joins compare `namespace(a) = namespace(b)`.
 // Two notes, both learned the hard way:
 //
 // 1. Kuzu collapses two projections of the *same* expression into a single
@@ -221,15 +228,15 @@ const SN_LINK_GUARD = (relAlias, riAlias) => `MATCH (${relAlias}:RIA_META_Relati
 
 /** Documents are containers, separate from the per-project need subtypes. */
 const SN_DOCUMENT_ROWS = (filter) => `MATCH (doc:RIA_UNIV_ConceptInstance)
-WHERE doc.concept = 'need_document' AND doc.namespace IN $sourceNamespaces${filter}
-${repRow('doc', `'StructuralElement'`, 'doc.namespace')}`;
+WHERE doc.concept = 'need_document' AND namespace(doc) IN $sourceEngineNamespaces${filter}
+${repRow('doc', `'StructuralElement'`, 'namespace(doc)')}`;
 
 const SN_OWNERSHIP_ROWS = (filter = '') => `MATCH (contains:RIA_UNIV_RelationshipInstance)
-WHERE contains.namespace IN $sourceNamespaces AND contains.relationship = 'contains_need'${filter}
+WHERE namespace(contains) IN $sourceEngineNamespaces AND contains.relationship = 'contains_need'${filter}
 MATCH (doc:RIA_UNIV_ConceptInstance)
-WHERE doc.node_id = contains.source_node_id AND doc.concept = 'need_document' AND doc.namespace = contains.namespace
+WHERE doc.node_id = contains.source_node_id AND doc.concept = 'need_document' AND namespace(doc) = namespace(contains)
 MATCH (need:RIA_UNIV_ConceptInstance)
-WHERE need.node_id = contains.target_node_id AND need.namespace = contains.namespace
+WHERE need.node_id = contains.target_node_id AND namespace(need) = namespace(contains)
 ${SN_NEED_GUARD('need')}
 ${relRow(`'Ownership'`, 'CAST(contains.source_node_id AS STRING)', 'CAST(contains.target_node_id AS STRING)')}`;
 
@@ -308,16 +315,16 @@ function addTraversalEntries(baseId, sourceMetamodel, traversalSpec, conceptCase
           + `'both' is served by evaluation running this entry and its counterpart, never by an undirected pattern.`,
         sourceMetamodel,
         mode: 'traversal',
-        parameters: ['representativeIds', 'relationship', 'direction', 'depth', 'maxResults', 'sourceNamespaces'],
+        parameters: ['representativeIds', 'relationship', 'direction', 'depth', 'maxResults', 'sourceEngineNamespaces'],
         cypher: `UNWIND $representativeIds AS ridStr
 WITH CAST(ridStr AS INT64) AS rid
 WHERE $relationship = '${commonRel}' AND $direction = '${dir}'
 MATCH (a:RIA_UNIV_ConceptInstance) WHERE a.node_id = rid
 ${pattern}
 WITH DISTINCT b, r, length(r) AS hops
-WHERE hops <= $depth AND b.namespace IN $sourceNamespaces${filter}${relFilterGuard(spec)}
+WHERE hops <= $depth AND namespace(b) IN $sourceEngineNamespaces${filter}${relFilterGuard(spec)}
 WITH DISTINCT b
-${repRow('b', conceptCase('b'), 'b.namespace')}
+${repRow('b', conceptCase('b'), 'namespace(b)')}
 LIMIT $maxResults`,
       });
     }
@@ -330,20 +337,20 @@ add({
   description: 'Whole-view projection of an SW_ARXML namespace onto CommonModel: structural elements, active elements, ports, connections, and their Ownership/Expose/ConnectionSource/ConnectionTarget/ConnectionOwner relationships. ConnectionOwner is derived from has_connector with its endpoints swapped, because ARXML models it composition -> connector while CommonModel anchors it at the Connection.',
   sourceMetamodel: 'SW_ARXML',
   mode: 'whole',
-  parameters: ['sourceNamespaces'],
-  cypher: `UNWIND $sourceNamespaces AS ns
+  parameters: ['sourceEngineNamespaces'],
+  cypher: `UNWIND $sourceEngineNamespaces AS ns
 MATCH (ci:RIA_UNIV_ConceptInstance)
-WHERE ci.namespace = ns AND ci.concept IN ${list(arxmlConcepts)}
-${repRow('ci', arxmlCase('ci'), 'ns')}
+WHERE namespace(ci) = ns AND ci.concept IN ${list(arxmlConcepts)}
+${repRow('ci', arxmlCase('ci'), 'namespace(ci)')}
 UNION ALL
-UNWIND $sourceNamespaces AS ns2
+UNWIND $sourceEngineNamespaces AS ns2
 MATCH (ri:RIA_UNIV_RelationshipInstance)
-WHERE ri.namespace = ns2 AND ri.relationship IN ${list(Object.keys(ARXML_RELS))}
+WHERE namespace(ri) = ns2 AND ri.relationship IN ${list(Object.keys(ARXML_RELS))}
 ${relRow(caseExpr('ri', 'relationship', ARXML_RELS), 'CAST(ri.source_node_id AS STRING)', 'CAST(ri.target_node_id AS STRING)')}
 UNION ALL
-UNWIND $sourceNamespaces AS ns3
+UNWIND $sourceEngineNamespaces AS ns3
 MATCH (rio:RIA_UNIV_RelationshipInstance)
-WHERE rio.namespace = ns3 AND rio.relationship = '${ARXML_CONNECTION_OWNER_REL}'
+WHERE namespace(rio) = ns3 AND rio.relationship = '${ARXML_CONNECTION_OWNER_REL}'
 ${relRow(`'ConnectionOwner'`, 'CAST(rio.target_node_id AS STRING)', 'CAST(rio.source_node_id AS STRING)')}`,
 });
 
@@ -352,10 +359,10 @@ add({
   description: 'Resolves a single SW_ARXML source element to its CommonModel representative, without loading the rest of the namespace.',
   sourceMetamodel: 'SW_ARXML',
   mode: 'element',
-  parameters: ['elementNodeId', 'sourceNamespaces'],
+  parameters: ['elementNodeId', 'sourceEngineNamespaces'],
   cypher: `MATCH (ci:RIA_UNIV_ConceptInstance)
-WHERE ci.node_id = $elementNodeId AND ci.namespace IN $sourceNamespaces AND ci.concept IN ${list(arxmlConcepts)}
-${repRow('ci', arxmlCase('ci'), 'ci.namespace')}`,
+WHERE ci.node_id = $elementNodeId AND namespace(ci) IN $sourceEngineNamespaces AND ci.concept IN ${list(arxmlConcepts)}
+${repRow('ci', arxmlCase('ci'), 'namespace(ci)')}`,
 });
 
 add({
@@ -363,11 +370,11 @@ add({
   description: 'Resolves a list of SW_ARXML source elements to their CommonModel representatives, without loading the rest of the namespace.',
   sourceMetamodel: 'SW_ARXML',
   mode: 'elements',
-  parameters: ['elementNodeIds', 'sourceNamespaces'],
+  parameters: ['elementNodeIds', 'sourceEngineNamespaces'],
   cypher: `UNWIND $elementNodeIds AS nid
 MATCH (ci:RIA_UNIV_ConceptInstance)
-WHERE ci.node_id = nid AND ci.namespace IN $sourceNamespaces AND ci.concept IN ${list(arxmlConcepts)}
-${repRow('ci', arxmlCase('ci'), 'ci.namespace')}`,
+WHERE ci.node_id = nid AND namespace(ci) IN $sourceEngineNamespaces AND ci.concept IN ${list(arxmlConcepts)}
+${repRow('ci', arxmlCase('ci'), 'namespace(ci)')}`,
 });
 
 addTraversalEntries('arxml.common_model.traversal', 'SW_ARXML', ARXML_TRAVERSAL, arxmlCase, null);
@@ -377,14 +384,14 @@ add({
   description: 'Returns the CommonModel relationships whose source and target are both in $nodeIds. Completes element/elements/traversal results with their edges, which those modes cannot return themselves. ConnectionOwner is emitted with has_connector\'s endpoints swapped, matching arxml.common_model.whole.',
   sourceMetamodel: 'SW_ARXML',
   mode: 'edges',
-  parameters: ['nodeIds', 'sourceNamespaces'],
+  parameters: ['nodeIds', 'sourceEngineNamespaces'],
   cypher: `MATCH (ri:RIA_UNIV_RelationshipInstance)
-WHERE ri.namespace IN $sourceNamespaces AND ri.relationship IN ${list(Object.keys(ARXML_RELS))}
+WHERE namespace(ri) IN $sourceEngineNamespaces AND ri.relationship IN ${list(Object.keys(ARXML_RELS))}
   AND ri.source_node_id IN $nodeIds AND ri.target_node_id IN $nodeIds
 ${relRow(caseExpr('ri', 'relationship', ARXML_RELS), 'CAST(ri.source_node_id AS STRING)', 'CAST(ri.target_node_id AS STRING)')}
 UNION ALL
 MATCH (rio:RIA_UNIV_RelationshipInstance)
-WHERE rio.namespace IN $sourceNamespaces AND rio.relationship = '${ARXML_CONNECTION_OWNER_REL}'
+WHERE namespace(rio) IN $sourceEngineNamespaces AND rio.relationship = '${ARXML_CONNECTION_OWNER_REL}'
   AND rio.source_node_id IN $nodeIds AND rio.target_node_id IN $nodeIds
 ${relRow(`'ConnectionOwner'`, 'CAST(rio.target_node_id AS STRING)', 'CAST(rio.source_node_id AS STRING)')}`,
 });
@@ -398,43 +405,43 @@ add({
   description: 'Whole-view projection of a SysMLv2 namespace onto CommonModel. Ownership and Expose are both derived from the single generic owns_element relation, discriminated by the concept of its two endpoints (SysML v2 has no separate containment relation per pair, unlike ARXML). ConnectionSource/ConnectionTarget are derived from connects edges out of a connection_usage to its (at least two) port_usage endpoints, ordered by node_id — SysML v2\'s connects relation does not itself distinguish source from target, so the ordering is an accepted v1 simplification. Refinement and Implements are not produced: the imported SysMLv2 metamodel captures no satisfy/allocate-style relation to derive them from.',
   sourceMetamodel: 'SysMLv2',
   mode: 'whole',
-  parameters: ['sourceNamespaces'],
-  cypher: `UNWIND $sourceNamespaces AS ns
+  parameters: ['sourceEngineNamespaces'],
+  cypher: `UNWIND $sourceEngineNamespaces AS ns
 MATCH (ci:RIA_UNIV_ConceptInstance)
-WHERE ci.namespace = ns AND ci.concept IN ${list(sysmlConcepts)}
-${repRow('ci', sysmlCase('ci'), 'ns')}
+WHERE namespace(ci) = ns AND ci.concept IN ${list(sysmlConcepts)}
+${repRow('ci', sysmlCase('ci'), 'namespace(ci)')}
 UNION ALL
-UNWIND $sourceNamespaces AS ns2
-MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE ri.namespace = ns2 AND ri.relationship = 'owns_element'
+UNWIND $sourceEngineNamespaces AS ns2
+MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE namespace(ri) = ns2 AND ri.relationship = 'owns_element'
 MATCH (src:RIA_UNIV_ConceptInstance) WHERE src.node_id = ri.source_node_id
 MATCH (tgt:RIA_UNIV_ConceptInstance) WHERE tgt.node_id = ri.target_node_id
   AND ${sysmlOwnershipPairs}
 ${relRow(`'Ownership'`, 'CAST(ri.source_node_id AS STRING)', 'CAST(ri.target_node_id AS STRING)')}
 UNION ALL
-UNWIND $sourceNamespaces AS ns3
-MATCH (ri2:RIA_UNIV_RelationshipInstance) WHERE ri2.namespace = ns3 AND ri2.relationship = 'owns_element'
+UNWIND $sourceEngineNamespaces AS ns3
+MATCH (ri2:RIA_UNIV_RelationshipInstance) WHERE namespace(ri2) = ns3 AND ri2.relationship = 'owns_element'
 MATCH (src2:RIA_UNIV_ConceptInstance) WHERE src2.node_id = ri2.source_node_id AND src2.concept = 'part_usage'
 MATCH (tgt2:RIA_UNIV_ConceptInstance) WHERE tgt2.node_id = ri2.target_node_id AND tgt2.concept = 'port_usage'
 ${relRow(`'Expose'`, 'CAST(ri2.source_node_id AS STRING)', 'CAST(ri2.target_node_id AS STRING)')}
 UNION ALL
-UNWIND $sourceNamespaces AS ns4
-MATCH (ri3:RIA_UNIV_RelationshipInstance) WHERE ri3.namespace = ns4 AND ri3.relationship = 'connects'
+UNWIND $sourceEngineNamespaces AS ns4
+MATCH (ri3:RIA_UNIV_RelationshipInstance) WHERE namespace(ri3) = ns4 AND ri3.relationship = 'connects'
 MATCH (conn:RIA_UNIV_ConceptInstance) WHERE conn.node_id = ri3.source_node_id AND conn.concept = 'connection_usage'
 MATCH (endpoint:RIA_UNIV_ConceptInstance) WHERE endpoint.node_id = ri3.target_node_id AND endpoint.concept = 'port_usage'
 WITH conn, min(endpoint.node_id) AS lo, count(DISTINCT endpoint.node_id) AS endpointCount
 WHERE endpointCount >= 2
 ${relRow(`'ConnectionSource'`, 'CAST(conn.node_id AS STRING)', 'CAST(lo AS STRING)')}
 UNION ALL
-UNWIND $sourceNamespaces AS ns5
-MATCH (ri4:RIA_UNIV_RelationshipInstance) WHERE ri4.namespace = ns5 AND ri4.relationship = 'connects'
+UNWIND $sourceEngineNamespaces AS ns5
+MATCH (ri4:RIA_UNIV_RelationshipInstance) WHERE namespace(ri4) = ns5 AND ri4.relationship = 'connects'
 MATCH (conn2:RIA_UNIV_ConceptInstance) WHERE conn2.node_id = ri4.source_node_id AND conn2.concept = 'connection_usage'
 MATCH (endpoint2:RIA_UNIV_ConceptInstance) WHERE endpoint2.node_id = ri4.target_node_id AND endpoint2.concept = 'port_usage'
 WITH conn2, max(endpoint2.node_id) AS hi2, count(DISTINCT endpoint2.node_id) AS endpointCount2
 WHERE endpointCount2 >= 2
 ${relRow(`'ConnectionTarget'`, 'CAST(conn2.node_id AS STRING)', 'CAST(hi2 AS STRING)')}
 UNION ALL
-UNWIND $sourceNamespaces AS ns6
-MATCH (ri5:RIA_UNIV_RelationshipInstance) WHERE ri5.namespace = ns6 AND ri5.relationship = 'owns_element'
+UNWIND $sourceEngineNamespaces AS ns6
+MATCH (ri5:RIA_UNIV_RelationshipInstance) WHERE namespace(ri5) = ns6 AND ri5.relationship = 'owns_element'
 MATCH (owner:RIA_UNIV_ConceptInstance) WHERE owner.node_id = ri5.source_node_id AND owner.concept IN ${list(SYSML_CONNECTION_OWNERS)}
 MATCH (ownedConn:RIA_UNIV_ConceptInstance) WHERE ownedConn.node_id = ri5.target_node_id AND ownedConn.concept = 'connection_usage'
 ${relRow(`'ConnectionOwner'`, 'CAST(ri5.target_node_id AS STRING)', 'CAST(ri5.source_node_id AS STRING)')}`,
@@ -445,10 +452,10 @@ add({
   description: 'Resolves a single SysMLv2 source element to its CommonModel representative, without loading the rest of the namespace.',
   sourceMetamodel: 'SysMLv2',
   mode: 'element',
-  parameters: ['elementNodeId', 'sourceNamespaces'],
+  parameters: ['elementNodeId', 'sourceEngineNamespaces'],
   cypher: `MATCH (ci:RIA_UNIV_ConceptInstance)
-WHERE ci.node_id = $elementNodeId AND ci.namespace IN $sourceNamespaces AND ci.concept IN ${list(sysmlConcepts)}
-${repRow('ci', sysmlCase('ci'), 'ci.namespace')}`,
+WHERE ci.node_id = $elementNodeId AND namespace(ci) IN $sourceEngineNamespaces AND ci.concept IN ${list(sysmlConcepts)}
+${repRow('ci', sysmlCase('ci'), 'namespace(ci)')}`,
 });
 
 add({
@@ -456,11 +463,11 @@ add({
   description: 'Resolves a list of SysMLv2 source elements to their CommonModel representatives, without loading the rest of the namespace.',
   sourceMetamodel: 'SysMLv2',
   mode: 'elements',
-  parameters: ['elementNodeIds', 'sourceNamespaces'],
+  parameters: ['elementNodeIds', 'sourceEngineNamespaces'],
   cypher: `UNWIND $elementNodeIds AS nid
 MATCH (ci:RIA_UNIV_ConceptInstance)
-WHERE ci.node_id = nid AND ci.namespace IN $sourceNamespaces AND ci.concept IN ${list(sysmlConcepts)}
-${repRow('ci', sysmlCase('ci'), 'ci.namespace')}`,
+WHERE ci.node_id = nid AND namespace(ci) IN $sourceEngineNamespaces AND ci.concept IN ${list(sysmlConcepts)}
+${repRow('ci', sysmlCase('ci'), 'namespace(ci)')}`,
 });
 
 addTraversalEntries('sysml_v2.common_model.traversal', 'SysMLv2', SYSML_TRAVERSAL, sysmlCase, null);
@@ -470,9 +477,9 @@ add({
   description: 'Returns the CommonModel relationships whose source and target are both in $nodeIds. Connection endpoint ordering matches sysml_v2.common_model.whole: min/max node_id over ALL of the connection\'s endpoints, so an edge is reported identically whether or not the other endpoint happens to be in $nodeIds.',
   sourceMetamodel: 'SysMLv2',
   mode: 'edges',
-  parameters: ['nodeIds', 'sourceNamespaces'],
+  parameters: ['nodeIds', 'sourceEngineNamespaces'],
   cypher: `MATCH (ri:RIA_UNIV_RelationshipInstance)
-WHERE ri.namespace IN $sourceNamespaces AND ri.relationship = 'owns_element'
+WHERE namespace(ri) IN $sourceEngineNamespaces AND ri.relationship = 'owns_element'
   AND ri.source_node_id IN $nodeIds AND ri.target_node_id IN $nodeIds
 MATCH (src:RIA_UNIV_ConceptInstance) WHERE src.node_id = ri.source_node_id
 MATCH (tgt:RIA_UNIV_ConceptInstance) WHERE tgt.node_id = ri.target_node_id
@@ -480,20 +487,20 @@ MATCH (tgt:RIA_UNIV_ConceptInstance) WHERE tgt.node_id = ri.target_node_id
 ${relRow(`'Ownership'`, 'CAST(ri.source_node_id AS STRING)', 'CAST(ri.target_node_id AS STRING)')}
 UNION ALL
 MATCH (ri2:RIA_UNIV_RelationshipInstance)
-WHERE ri2.namespace IN $sourceNamespaces AND ri2.relationship = 'owns_element'
+WHERE namespace(ri2) IN $sourceEngineNamespaces AND ri2.relationship = 'owns_element'
   AND ri2.source_node_id IN $nodeIds AND ri2.target_node_id IN $nodeIds
 MATCH (src2:RIA_UNIV_ConceptInstance) WHERE src2.node_id = ri2.source_node_id AND src2.concept = 'part_usage'
 MATCH (tgt2:RIA_UNIV_ConceptInstance) WHERE tgt2.node_id = ri2.target_node_id AND tgt2.concept = 'port_usage'
 ${relRow(`'Expose'`, 'CAST(ri2.source_node_id AS STRING)', 'CAST(ri2.target_node_id AS STRING)')}
 UNION ALL
-MATCH (ri3:RIA_UNIV_RelationshipInstance) WHERE ri3.namespace IN $sourceNamespaces AND ri3.relationship = 'connects'
+MATCH (ri3:RIA_UNIV_RelationshipInstance) WHERE namespace(ri3) IN $sourceEngineNamespaces AND ri3.relationship = 'connects'
 MATCH (conn:RIA_UNIV_ConceptInstance) WHERE conn.node_id = ri3.source_node_id AND conn.concept = 'connection_usage' AND conn.node_id IN $nodeIds
 MATCH (endpoint:RIA_UNIV_ConceptInstance) WHERE endpoint.node_id = ri3.target_node_id AND endpoint.concept = 'port_usage'
 WITH conn, min(endpoint.node_id) AS lo, count(DISTINCT endpoint.node_id) AS endpointCount
 WHERE endpointCount >= 2 AND lo IN $nodeIds
 ${relRow(`'ConnectionSource'`, 'CAST(conn.node_id AS STRING)', 'CAST(lo AS STRING)')}
 UNION ALL
-MATCH (ri4:RIA_UNIV_RelationshipInstance) WHERE ri4.namespace IN $sourceNamespaces AND ri4.relationship = 'connects'
+MATCH (ri4:RIA_UNIV_RelationshipInstance) WHERE namespace(ri4) IN $sourceEngineNamespaces AND ri4.relationship = 'connects'
 MATCH (conn2:RIA_UNIV_ConceptInstance) WHERE conn2.node_id = ri4.source_node_id AND conn2.concept = 'connection_usage' AND conn2.node_id IN $nodeIds
 MATCH (endpoint2:RIA_UNIV_ConceptInstance) WHERE endpoint2.node_id = ri4.target_node_id AND endpoint2.concept = 'port_usage'
 WITH conn2, max(endpoint2.node_id) AS hi2, count(DISTINCT endpoint2.node_id) AS endpointCount2
@@ -501,7 +508,7 @@ WHERE endpointCount2 >= 2 AND hi2 IN $nodeIds
 ${relRow(`'ConnectionTarget'`, 'CAST(conn2.node_id AS STRING)', 'CAST(hi2 AS STRING)')}
 UNION ALL
 MATCH (ri5:RIA_UNIV_RelationshipInstance)
-WHERE ri5.namespace IN $sourceNamespaces AND ri5.relationship = 'owns_element'
+WHERE namespace(ri5) IN $sourceEngineNamespaces AND ri5.relationship = 'owns_element'
   AND ri5.source_node_id IN $nodeIds AND ri5.target_node_id IN $nodeIds
 MATCH (owner:RIA_UNIV_ConceptInstance) WHERE owner.node_id = ri5.source_node_id AND owner.concept IN ${list(SYSML_CONNECTION_OWNERS)}
 MATCH (ownedConn:RIA_UNIV_ConceptInstance) WHERE ownedConn.node_id = ri5.target_node_id AND ownedConn.concept = 'connection_usage'
@@ -514,14 +521,14 @@ add({
   description: 'Projects Sphinx-Needs documents as StructuralElements, needs as Requirements, contains_need as Ownership, and need-to-need links as Refinement. Dynamic need subtypes and links are resolved through the metamodel.',
   sourceMetamodel: '',
   mode: 'whole',
-  parameters: ['sourceNamespaces'],
-  cypher: `UNWIND $sourceNamespaces AS ns
-MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = ns
+  parameters: ['sourceEngineNamespaces'],
+  cypher: `UNWIND $sourceEngineNamespaces AS ns
+MATCH (ci:RIA_UNIV_ConceptInstance) WHERE namespace(ci) = ns
 ${SN_NEED_GUARD('ci')}
-${repRow('ci', `'Requirement'`, 'ns')}
+${repRow('ci', `'Requirement'`, 'namespace(ci)')}
 UNION ALL
-UNWIND $sourceNamespaces AS ns2
-MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE ri.namespace = ns2
+UNWIND $sourceEngineNamespaces AS ns2
+MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE namespace(ri) = ns2
 ${SN_LINK_GUARD('rel', 'ri')}
 ${relRow(`'Refinement'`, 'CAST(ri.source_node_id AS STRING)', 'CAST(ri.target_node_id AS STRING)')}
 UNION ALL
@@ -535,10 +542,10 @@ add({
   description: 'Resolves a single Sphinx-Needs document or need to its CommonModel representative, without loading the rest of the namespace.',
   sourceMetamodel: '',
   mode: 'element',
-  parameters: ['elementNodeId', 'sourceNamespaces'],
-  cypher: `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.node_id = $elementNodeId AND ci.namespace IN $sourceNamespaces
+  parameters: ['elementNodeId', 'sourceEngineNamespaces'],
+  cypher: `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.node_id = $elementNodeId AND namespace(ci) IN $sourceEngineNamespaces
 ${SN_NEED_GUARD('ci')}
-${repRow('ci', `'Requirement'`, 'ci.namespace')}
+${repRow('ci', `'Requirement'`, 'namespace(ci)')}
 UNION ALL
 ${SN_DOCUMENT_ROWS(' AND doc.node_id = $elementNodeId')}`,
 });
@@ -548,11 +555,11 @@ add({
   description: 'Resolves a list of Sphinx-Needs documents and needs to their CommonModel representatives, without loading the rest of the namespace.',
   sourceMetamodel: '',
   mode: 'elements',
-  parameters: ['elementNodeIds', 'sourceNamespaces'],
+  parameters: ['elementNodeIds', 'sourceEngineNamespaces'],
   cypher: `UNWIND $elementNodeIds AS nid
-MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.node_id = nid AND ci.namespace IN $sourceNamespaces
+MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.node_id = nid AND namespace(ci) IN $sourceEngineNamespaces
 ${SN_NEED_GUARD('ci')}
-${repRow('ci', `'Requirement'`, 'ci.namespace')}
+${repRow('ci', `'Requirement'`, 'namespace(ci)')}
 UNION ALL
 ${SN_DOCUMENT_ROWS(' AND doc.node_id IN $elementNodeIds')}`,
 });
@@ -571,8 +578,8 @@ WITH CAST(ridStr AS INT64) AS rid
 WHERE $relationship = 'Refinement' AND $direction = '${dir}' AND $depth >= ${d}
 MATCH (a:RIA_UNIV_ConceptInstance) WHERE a.node_id = rid
 ${snHop(d, dir === 'outgoing')}
-WHERE b.namespace IN $sourceNamespaces
-${repRow('b', `'Requirement'`, 'b.namespace')}
+WHERE namespace(b) IN $sourceEngineNamespaces
+${repRow('b', `'Requirement'`, 'namespace(b)')}
 LIMIT $maxResults`);
   }
   add({
@@ -580,7 +587,7 @@ LIMIT $maxResults`);
     description: `Walks Refinement ${dir} between Sphinx-Needs needs, bounded by depth and result size. A dynamic relationship name cannot be used inside a recursive relationship pattern, so each hop is unrolled explicitly and the maximum depth is ${SN_MAX_DEPTH}. 'both' is served by evaluation running this entry and its counterpart. Edges between the returned representatives come from sphinx_needs.common_model.edges.`,
     sourceMetamodel: '',
     mode: 'traversal',
-    parameters: ['representativeIds', 'relationship', 'direction', 'depth', 'maxResults', 'sourceNamespaces'],
+    parameters: ['representativeIds', 'relationship', 'direction', 'depth', 'maxResults', 'sourceEngineNamespaces'],
     cypher: branches.join('\nUNION ALL\n'),
   });
 }
@@ -594,20 +601,20 @@ for (const dir of ['outgoing', 'incoming']) {
     description: `Walks document containment ${dir} in a Sphinx-Needs namespace, bounded to one hop and the requested result limit.`,
     sourceMetamodel: '',
     mode: 'traversal',
-    parameters: ['representativeIds', 'relationship', 'direction', 'depth', 'maxResults', 'sourceNamespaces'],
+    parameters: ['representativeIds', 'relationship', 'direction', 'depth', 'maxResults', 'sourceEngineNamespaces'],
     cypher: `UNWIND $representativeIds AS ridStr
 WITH CAST(ridStr AS INT64) AS rid
 WHERE $relationship = 'Ownership' AND $direction = '${dir}' AND $depth >= 1
 MATCH (contains:RIA_UNIV_RelationshipInstance)
 WHERE contains.${outgoing ? 'source' : 'target'}_node_id = rid
-  AND contains.relationship = 'contains_need' AND contains.namespace IN $sourceNamespaces
+  AND contains.relationship = 'contains_need' AND namespace(contains) IN $sourceEngineNamespaces
 MATCH (doc:RIA_UNIV_ConceptInstance)
-WHERE doc.node_id = contains.source_node_id AND doc.concept = 'need_document' AND doc.namespace = contains.namespace
+WHERE doc.node_id = contains.source_node_id AND doc.concept = 'need_document' AND namespace(doc) = namespace(contains)
 MATCH (need:RIA_UNIV_ConceptInstance)
-WHERE need.node_id = contains.target_node_id AND need.namespace = contains.namespace
+WHERE need.node_id = contains.target_node_id AND namespace(need) = namespace(contains)
 ${SN_NEED_GUARD('need')}
 WITH DISTINCT ${outgoing ? 'need' : 'doc'} AS b
-${repRow('b', outgoing ? `'Requirement'` : `'StructuralElement'`, 'b.namespace')}
+${repRow('b', outgoing ? `'Requirement'` : `'StructuralElement'`, 'namespace(b)')}
 LIMIT $maxResults`,
   });
 }
@@ -617,9 +624,9 @@ add({
   description: 'Returns Refinement and document Ownership relationships whose source and target are both in $nodeIds. Completes element/elements/traversal results with their edges.',
   sourceMetamodel: '',
   mode: 'edges',
-  parameters: ['nodeIds', 'sourceNamespaces'],
+  parameters: ['nodeIds', 'sourceEngineNamespaces'],
   cypher: `MATCH (ri:RIA_UNIV_RelationshipInstance)
-WHERE ri.namespace IN $sourceNamespaces AND ri.source_node_id IN $nodeIds AND ri.target_node_id IN $nodeIds
+WHERE namespace(ri) IN $sourceEngineNamespaces AND ri.source_node_id IN $nodeIds AND ri.target_node_id IN $nodeIds
 ${SN_LINK_GUARD('rel', 'ri')}
 ${relRow(`'Refinement'`, 'CAST(ri.source_node_id AS STRING)', 'CAST(ri.target_node_id AS STRING)')}
 UNION ALL

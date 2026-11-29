@@ -26,18 +26,15 @@ export interface DbStatus {
   readOnly?: boolean;
   migrationNeeded?: boolean;
   warning?: string;
-  /** The graph engine(s) the open database runs on (state `open`). */
+  /** The graph engine the open database runs on (state `open`). */
   engine?: DbEngineInfo;
 }
 
-/** Graph engine of an open database, from the workspace's graph-engine.json. */
+/** Graph engine of an open database (RiaGraph, the only engine). */
 export interface DbEngineInfo {
-  /** The master: its results are what the application sees. */
-  master: 'ladybug' | 'riagraph';
-  /** Engines running alongside the master for comparison (shadow mode); usually none. */
-  shadows: Array<'ladybug' | 'riagraph'>;
-  /** Engine version(s), e.g. `riagraph 0.22.0` or `ladybug 0.19.1 + riagraph 0.22.0`. */
+  name: 'riagraph';
+  /** Version of the loaded RiaGraph binding, e.g. `0.36.0`. */
   version: string;
-  /** The graph-engine.json the selection came from; absent for the default engine. */
+  /** The graph-engine.json the binding came from; absent for the default. */
   config?: string;
 }

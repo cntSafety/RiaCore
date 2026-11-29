@@ -36,6 +36,7 @@ import type { NamespaceDiffResult, ThreeWayDiffResult, CheckAttributeEntry, Chec
 import type { IGitService } from '@riacore/git-service';
 import type { LlmSettingsStore } from '../llm/llm-settings-store.js';
 import type { CrossNsLinkSettingsStore } from '../settings/cross-ns-link-settings-store.js';
+import type { ImporterEnablementService } from '../importers/importer-enablement.js';
 import type { ExportSettingsStore } from '../settings/export-settings-store.js';
 import type { WebContentsLike, ReviewRunRegistry } from '../llm/review-run-registry.js';
 import type { LanguageModel } from 'ai';
@@ -109,6 +110,8 @@ export interface ServiceDependencies {
    * @see packages/app-core/src/persistor/auto-save-coordinator.ts
    */
   autoSave?: IAutoSaveCoordinator;
+  /** Short-lived CLI sessions acknowledge a mutation only after its scoped store. */
+  awaitAutoSave?: boolean;
   /**
    * Persistent store for {@link LlmSettings} and the encrypted
    * Bedrock_Credentials blob. Injected by the host process so that
@@ -145,6 +148,17 @@ export interface ServiceDependencies {
    * `DEFAULT_EXPORT_SETTINGS` and `exportSettings.saveSettings` throws.
    */
   exportSettingsStore?: ExportSettingsStore;
+  /**
+   * Importer enablement (plan WP13): the per-user disable store under the
+   * host's settings directory, the default rule and the effective state of
+   * every installed importer version. Hosts pass the same service to the
+   * orchestration (`ImporterOrchestrationOptions.enablement`), so the
+   * settings shown and the spawn checks agree.
+   *
+   * Optional: when absent, `importers.listSettings` reports every version as
+   * enabled and `importers.setEnabled` throws.
+   */
+  importerEnablement?: ImporterEnablementService;
   /**
    * Test seam: a pre-built Vercel AI SDK `LanguageModel` to use instead of
    * constructing one from stored credentials. When set, the `llm.startReview`

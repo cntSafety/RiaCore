@@ -1,0 +1,59 @@
+{
+  "configVersion": 1,
+  "groups": [
+    {
+      "id": "source",
+      "title": "Needs Source",
+      "description": "Configure direct or pattern-based discovery for Sphinx Needs data."
+    }
+  ],
+  "properties": [
+    {
+      "key": "needs_file",
+      "label": "Needs File",
+      "type": "path",
+      "kind": "file",
+      "description": "Path to needs.json (absolute, or relative to the workspace root). Leave blank to discover via glob patterns below.",
+      "group": "source",
+      "order": 5,
+      "placeholder": "../docs/_build/needs.json"
+    },
+    {
+      "key": "project_dir",
+      "label": "Source Directory",
+      "type": "path",
+      "kind": "directory",
+      "description": "Base folder for glob-based needs.json discovery (used when Needs File is blank). Absolute, or relative to the workspace root.",
+      "group": "source",
+      "order": 10,
+      "placeholder": "../docs/_build or an absolute path"
+    },
+    {
+      "key": "files_include",
+      "label": "Include Patterns",
+      "type": "globList",
+      "group": "source",
+      "order": 20,
+      "placeholder": "**/needs.json",
+      "matchUnder": "project_dir"
+    },
+    {
+      "key": "files_exclude",
+      "label": "Exclude Patterns",
+      "type": "globList",
+      "group": "source",
+      "order": 30,
+      "placeholder": "**/node_modules/**",
+      "matchUnder": "project_dir"
+    }
+  ],
+  "constraints": [
+    {
+      "oneOf": [
+        "needs_file",
+        "project_dir"
+      ],
+      "message": "Select a needs file or a folder"
+    }
+  ]
+}

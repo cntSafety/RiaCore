@@ -25,6 +25,14 @@
  * before executing (e.g. a namespace name or element id).
  *
  * To add a new template, just append an entry to `QUERY_TEMPLATES`.
+ *
+ * Concept instances, relationship records, intra-namespace edges and category
+ * links have no `namespace` property: they are members of their namespace's
+ * RiaGraph engine namespace (docs/knowledge/persistence/native-namespaces.md).
+ * Select a namespace's content by joining its `RIA_UNIV_Namespace` row:
+ * `MATCH (nsr:RIA_UNIV_Namespace {name: "X"}) MATCH (ci:RIA_UNIV_ConceptInstance)
+ * WHERE namespace(ci) = nsr.engine_namespace`. The graph view shows each
+ * element's namespace name in its properties. `USE` statements are refused.
  */
 
 export interface QueryTemplate {
@@ -78,13 +86,13 @@ export const QUERY_TEMPLATES: QueryTemplate[] = [
   {
     label: 'Instances + rels by namespace',
     category: 'universe',
-    cypher: 'MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance) WHERE a.namespace = "$param" RETURN a, r, b LIMIT 500',
+    cypher: 'MATCH (nsr:RIA_UNIV_Namespace {name: "$param"}) MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance) WHERE namespace(a) = nsr.engine_namespace RETURN a, r, b LIMIT 500',
     paramHint: { placeholder: 'e.g. MyNamespace', label: 'Namespace' },
   },
   {
     label: 'Instances (nodes only) by namespace',
     category: 'universe',
-    cypher: 'MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = "$param" RETURN ci LIMIT 200',
+    cypher: 'MATCH (nsr:RIA_UNIV_Namespace {name: "$param"}) MATCH (ci:RIA_UNIV_ConceptInstance) WHERE namespace(ci) = nsr.engine_namespace RETURN ci LIMIT 200',
     paramHint: { placeholder: 'e.g. MyNamespace', label: 'Namespace' },
   },
   {

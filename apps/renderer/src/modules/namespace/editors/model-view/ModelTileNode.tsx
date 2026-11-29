@@ -254,8 +254,11 @@ function ModelTileNodeImpl({ data }: NodeProps) {
           refCb={() => { /* the SVG overlay this existed for is gone — React Flow routes edges */ }}
           hovered={hoveredPortId}
           onHover={setHoveredPortId}
-          portTarget={{ nodeId: port.nodeId, namespace: tile.namespace, concept: port.sourceConcept }}
-          portUsageContext={tile.sourceConcept === 'part_usage' && port.sourceConcept === 'port_usage'
+          // A folded port stands for several source ports, so it has no single
+          // tree target; its tooltip names the ports instead.
+          portTarget={port.folded ? undefined : { nodeId: port.nodeId, namespace: tile.namespace, concept: port.sourceConcept }}
+          tooltip={port.folded ? foldedPortTooltip(port.folded.members) : undefined}
+          portUsageContext={!port.folded && tile.sourceConcept === 'part_usage' && port.sourceConcept === 'port_usage'
             ? { nodeId: tile.nodeId, namespace: tile.namespace, concept: tile.sourceConcept, name: tile.name }
             : undefined}
           malfunctions={port.malfunctions}
@@ -502,6 +505,16 @@ function rowJustify(dir: 'in' | 'out', placement: PortPlacement): 'flex-start' |
   if (placement === 'outside-east') return 'flex-start';
   if (placement === 'boundary-stub') return dir === 'in' ? 'flex-end' : 'flex-start';
   return dir === 'in' ? 'flex-start' : 'flex-end';
+}
+
+/** The tooltip on a folded port: the ports it stands for, and how to see them. */
+export function foldedPortTooltip(members: Array<{ name: string }>): string {
+  return [
+    'Folded ports:',
+    ...members.map((member) => `• ${member.name}`),
+    '',
+    'Double-click the connection, or right-click it, to unfold.',
+  ].join('\n');
 }
 
 /**

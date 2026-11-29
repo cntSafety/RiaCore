@@ -24,8 +24,32 @@ export * from './workspace.js';
 export * from './ipc.js';
 export * from './worker-protocol.js';
 export * from './import-types.js';
+export * from './importer-properties.js';
+export * from './importer-config-envelope.js';
+export * from './importer-enablement-types.js';
 export * from './persistor-types.js';
 export * from './provisioning-types.js';
+export {
+  metamodelRegistrationBase,
+  writesMetamodel,
+  importerForMetamodel,
+  importerForSourceType,
+  importerConceptPresentations,
+  conceptPresentationFor,
+} from './importer-presentation.js';
+export * from './reserved-namespaces.js';
+export {
+  RESERVED_NAMESPACE_PREFIX,
+  RESERVED_NAMESPACE_ROLES,
+  isReservedNamespaceName,
+  isReservedNamespaceRole,
+  reservedNamespaceName,
+  parseReservedNamespaceName,
+  isReservedSourceId,
+  reservedNamespaceMessage,
+  assertUserNamespaceName,
+  findReservedNamespaceInPayload,
+} from './reserved-namespaces.js';
 export * from './profile-types.js';
 export * from './graph-types.js';
 export * from './metamodel-types.js';
@@ -81,8 +105,32 @@ export {
 // is very likely a workaround for exactly that.)
 export { countDiffSummaryChanges, describeDiffSummaryCounts } from './diff-types.js';
 export { shouldBroadcast, broadcastPolicy } from './cache-invalidation.js';
-export { resolveAttributeKey, resolveAttributeLabel } from './check-types.js';
+export { resolveAttributeKey, resolveAttributeLabel, isSysmlPortAsilEvaluator } from './check-types.js';
 export { IPC_CHANNELS } from './ipc.js';
+export {
+  isPropertySet,
+  evaluatePropertyCondition,
+  visibleProperties,
+  orderedProperties,
+  propertySchemaProblems,
+  validateImporterProperties,
+  withPropertyDefaults,
+  pathPropertyKeys,
+  multiEnumSelection,
+  propertyValuesForValidation,
+} from './importer-properties.js';
+export {
+  LEGACY_CONFIG_VERSION,
+  LEGACY_ROUTING_KEYS,
+  importerConfigEnvelopeProblems,
+  isImporterConfigEnvelope,
+  looksLikeImporterConfigEnvelope,
+  canonicalImporterConfigEnvelope,
+  envelopeFromLegacyConfigData,
+  envelopeFromLegacyYaml,
+  readImporterConfigDocument,
+  migrateImporterConfigEnvelope,
+} from './importer-config-envelope.js';
 export { WorkspaceConfigSchema, SNAPSHOT_DRIFT_CODE, isSnapshotDriftError } from './workspace.js';
 export type {
   GitSemanticDiffParams,
@@ -109,3 +157,7 @@ export type {
   GitError,
   GitErrorKind,
 } from './git-types.js';
+
+export type { SafetyChannel, SafetyPayload } from './safety-payloads.js';
+export { importedRequirementConcepts, isImportedRequirementConcept } from './safety-types.js';
+export { isSafetyChannel, safetyNeedsExportChannel, validateSafetyPayload } from './safety-payloads.js';

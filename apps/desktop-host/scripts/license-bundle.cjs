@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
+const { bundlesOpenSsl } = require('./runtime-notices.cjs');
 
 const desktopDir = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(desktopDir, '../..');
@@ -83,7 +84,14 @@ function licenseFiles(dir) {
   return files.sort();
 }
 
-function createInventory(directory) {
+/**
+ * A license inventory written to `directory`. `options.fields` replaces the
+ * release version in `inventory.json`, and `options.title` and
+ * `options.preamble` the head of `THIRD-PARTY-LICENSES.txt`: an importer
+ * package's own notices (importer plug-in plan WP18) name the package, not the
+ * release, so one importer version keeps the same bytes across releases.
+ */
+function createInventory(directory, options = {}) {
   fs.mkdirSync(directory, { recursive: true });
   const records = new Map();
   function addFile(relative, data) {
@@ -142,9 +150,13 @@ function createInventory(directory) {
   }
   function save() {
     const components = [...records.values()].sort((a, b) => a.id.localeCompare(b.id, 'en'));
-    const manifest = { schemaVersion: 1, releaseVersion: readJson(path.join(repoRoot, 'package.json')).version, components };
+    const fields = options.fields ?? { releaseVersion: readJson(path.join(repoRoot, 'package.json')).version };
+    const manifest = { schemaVersion: 1, ...fields, components };
     fs.writeFileSync(path.join(directory, 'inventory.json'), JSON.stringify(manifest, null, 2) + '\n');
-    const index = ['RiaCore release: third-party license inventory', '', 'RiaCore is GPL-3.0-or-later. Dependencies retain their own licenses.', 'Frontend entries conservatively include the renderer runtime dependency graph.', 'Original texts and publisher attribution are supplied in the referenced files.', 'Native runtimes also include their upstream aggregate third-party notices.', '', ...components.flatMap(c => [
+    const preamble = options.title
+      ? [options.title, '', ...(options.preamble ?? [])]
+      : ['RiaCore release: third-party license inventory', '', 'RiaCore is GPL-3.0-or-later. Dependencies retain their own licenses.', 'Frontend entries conservatively include the renderer runtime dependency graph.', 'Importer entries are the packages bundled into the built-in importers, which ship as signed .riaimporter files in plugins/importers/, each with its own LICENSES/.', 'Original texts and publisher attribution are supplied in the referenced files.', 'Native runtimes also include their upstream aggregate third-party notices.'];
+    const index = [...preamble, '', ...components.flatMap(c => [
       `${c.id} — ${c.license} (${c.origins.join(', ')})`,
       ...c.files.map(f => `  ${f.path}`), '',
     ])].join('\n');
@@ -168,7 +180,7 @@ function ensureElectronDistributionNotices(electronDir, run = execFileSync) {
   }
 }
 
-function stageReleaseLicenses() {
+function stageReleaseLicenses({ importerComponentDirs = [] } = {}) {
   const legalDir = path.join(desktopDir, '.release', 'licenses');
   const inventory = createInventory(legalDir);
   const gpl = fs.readFileSync(publicLicenseSource());
@@ -182,6 +194,11 @@ function stageReleaseLicenses() {
   // Bundling can incorporate a different nested version than the final staged
   // dependency tree. Inventory the source runtime graph before builder collects it.
   for (const dir of collectRuntimeGraph(desktopDir)) inventory.addPackage(dir, 'worker');
+  // Built-in importers (plan WP18) ship as bundles inside .riaimporter files,
+  // not as staged node_modules, so the packages their bundles contain are
+  // inventoried here; finalizeReleaseLicenses keeps these records as it keeps
+  // the frontend ones.
+  for (const dir of importerComponentDirs) inventory.addPackage(dir, 'importer');
   inventory.save();
   // Keep frontend evidence before packaging strips node_modules and minifies JS.
   fs.copyFileSync(path.join(legalDir, 'inventory.json'), path.join(legalDir, 'frontend-inventory.json'));
@@ -220,8 +237,6 @@ function finalizeReleaseLicenses(resourcesDir, platform) {
   const electronDir = resolvePackageDirectory('electron', desktopDir);
   localComponent(`Electron@${readJson(path.join(electronDir, 'package.json')).version}`, 'MIT AND bundled third-party licenses', [path.join(legalDir, 'Electron-LICENSE.txt'), path.join(legalDir, 'LICENSES.chromium.html')]);
   const nativeManifest = readJson(path.join(supplementsDir, 'native-manifest.json'));
-  const ladybugVersion = readJson(path.join(resourcesDir, 'app/node_modules/@ladybugdb/core/package.json')).version;
-  if (ladybugVersion !== nativeManifest.ladybugVersion) throw new Error('LadybugDB changed; refresh its upstream native dependency license texts before releasing.');
   const dugite = resolvePackageDirectory('dugite', path.join(repoRoot, 'packages/git-service'));
   const embedded = readJson(path.join(dugite, 'script', 'embedded-git.json'))[`${process.platform}-${process.arch}`];
   if (!embedded || !embedded.url.includes(`/download/${nativeManifest.dugiteTag}/`)) throw new Error('Portable Git changed; review and refresh its native license inventory before releasing.');
@@ -264,13 +279,14 @@ function finalizeReleaseLicenses(resourcesDir, platform) {
   // including platform-specific MinGit notices and Credential Manager's NOTICE.
   const gitDocuments = licenseFiles(path.join(resourcesDir, 'git'));
   if (gitDocuments.length) localComponent('Portable-Git-payload-notices', 'See upstream component licenses', gitDocuments);
-  // LadybugDB's macOS native module links @rpath/libssl.3 and @rpath/libcrypto.3,
-  // so OpenSSL 3 ships inside native-libs/. Its version comes from the build
-  // machine's Homebrew rather than pnpm-lock, so the exact version is read back
-  // out of the shipped binary instead of being assumed.
+  // When a macOS native module links Homebrew's libssl/libcrypto, the after-pack
+  // step copies OpenSSL 3 into native-libs/ (mac-native-libraries.cjs). Its
+  // version comes from the build machine's Homebrew rather than pnpm-lock, so
+  // the exact version is read back out of the shipped binary instead of being
+  // assumed. RiaGraph links OpenSSL statically and is handled below.
   let opensslSource = null;
-  if (platform === 'mac') {
-    const nativeDir = path.join(resourcesDir, 'native-libs');
+  const nativeDir = path.join(resourcesDir, 'native-libs');
+  if (platform === 'mac' && bundlesOpenSsl(nativeDir)) {
     const versionFile = path.join(nativeDir, 'OpenSSL-VERSION.txt');
     if (!fs.existsSync(versionFile)) throw new Error(`Bundled OpenSSL version was not recorded: ${versionFile}`);
     const version = fs.readFileSync(versionFile, 'utf8').trim();
@@ -311,6 +327,7 @@ function finalizeReleaseLicenses(resourcesDir, platform) {
     'Public release source and build instructions: https://github.com/cntSafety/RiaCore',
     'Use the source tag matching this release; pnpm-lock.yaml pins npm dependencies.',
     'Backend JavaScript and package manifests are also present in resources/app/.',
+    'Built-in importers ship as signed .riaimporter archives in resources/plugins/importers/; their source is packages/importers/ in the public release source.',
     'Third-party repositories, versions and license texts: inventory.json.',
     `Portable Git build recipe: https://github.com/desktop/dugite-native/tree/${nativeManifest.dugiteTag}`,
     ...(opensslSource ? [opensslSource] : []),
@@ -367,4 +384,4 @@ function validateReleaseLicenses(resourcesDir) {
   return manifest.components.length;
 }
 
-module.exports = { stageReleaseLicenses, finalizeReleaseLicenses, validateReleaseLicenses, createInventory, collectRuntimeGraph, packagedPackages, ensureElectronDistributionNotices };
+module.exports = { stageReleaseLicenses, finalizeReleaseLicenses, validateReleaseLicenses, createInventory, collectRuntimeGraph, packagedPackages, ensureElectronDistributionNotices, publicLicenseSource };

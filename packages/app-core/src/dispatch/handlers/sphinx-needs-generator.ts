@@ -301,6 +301,11 @@ function renderMalfunctionDirective(
   lines.push('');
   lines.push(...renderDirectiveField('Description', description));
 
+  if (mf.riskReductionReqIds?.length) {
+    const refs = mf.riskReductionReqIds.map(id => `:need:\`${id}\``).join(', ');
+    lines.push('', ...renderDirectiveField('Risk reduction requirements', refs));
+  }
+
   const risk = formatRiskRating(mf.riskRating, options);
   if (risk) {
     lines.push('');

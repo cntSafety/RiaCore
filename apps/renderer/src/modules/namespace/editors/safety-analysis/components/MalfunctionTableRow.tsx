@@ -46,6 +46,7 @@ import { MoreOutlined, PlusOutlined, SnippetsOutlined, WarningOutlined } from '@
 import { useUpdateMalfunction } from '../hooks/useSafetyMutations';
 import { AsilTag } from './AsilTag';
 import { getNodeDecoration } from '../config/nodeTypeConfig';
+import { useImporterConceptDecorations } from '../hooks/useTreeDecorations';
 import type { MalfunctionRow } from '../utils/malfunctionTableHelpers';
 import type { SelectedTreeElement } from '../types';
 import { ShowInTreeTrigger } from '../../../../../components/ShowInTreeTrigger';
@@ -233,6 +234,7 @@ export function MalfunctionTableRow({
   );
 
   // ── Derived owner display values ──────────────────────────────────────────
+  const conceptDecorations = useImporterConceptDecorations();
   const owner = row.owner;
   const ownerName = owner?.name ?? '—';
   const ownerConcept = owner?.concept ?? '';
@@ -244,7 +246,7 @@ export function MalfunctionTableRow({
   const portLineName = ownerName; // The port name itself
 
   // Concept icon for port types
-  const portDecoration = showPortLine ? getNodeDecoration(ownerConcept) : null;
+  const portDecoration = showPortLine ? getNodeDecoration(ownerConcept, conceptDecorations) : null;
   const PortIcon = portDecoration?.icon as ComponentType<{ style?: React.CSSProperties }> | null;
 
   // ── Row styles ─────────────────────────────────────────────────────────────
@@ -256,7 +258,7 @@ export function MalfunctionTableRow({
     // below is the fallback for standalone usage / tests.
     gridTemplateColumns:
       gridTemplateColumns ??
-      'minmax(200px, 240px) minmax(180px, 220px) minmax(200px, 1fr) minmax(80px, 100px) auto',
+      'minmax(200px, 240px) minmax(180px, 220px) minmax(200px, 1fr) 78px auto',
     alignItems: 'flex-start',  // rows grow with content; align tops
     gap: 0,
     borderBottom: `1px solid ${token.colorBorderSecondary}`,
@@ -494,14 +496,14 @@ export function MalfunctionTableRow({
       </div>
 
       {/* ── Column 4: ASIL ───────────────────────────────────────────────── */}
-      <div style={cellStyle}>
+      <div style={{ ...cellStyle, paddingInline: 4 }}>
         {row.isEmptyPort ? null : asilEditing ? (
           <AsilSelect
             autoFocus
             open
             size="small"
             value={asilValue || undefined}
-            style={{ width: 78, fontSize: 12 }}
+            style={{ fontSize: 12 }}
             onChange={(value: string | undefined) =>
               void handleAsilCommit(value ?? '')
             }

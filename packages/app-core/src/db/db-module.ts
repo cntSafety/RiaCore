@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { DbEngineInfo, DbStatus } from '@riacore/app-contracts';
@@ -26,17 +27,101 @@ import {
   type GraphDatabase as Database,
   type GraphEngineBinding,
   type GraphRow,
+  type GraphQueryResult,
   GraphEngineProcessSwitchError,
   isWriteStatement,
 } from './graph-engine.js';
 import { selectGraphEngine } from './graph-engine-select.js';
 import {
+  DB_LAYOUT_VERSION,
   DB_SCHEMA_VERSION_NODE_ID,
   DB_SCHEMA_VERSION_TABLE,
-  SCHEMA_VERSION,
   ensureDbSchemaVersionSeed,
   initializeSchema,
 } from './schema.js';
+import { needsNamespaceLayoutUpgrade, upgradeNamespaceLayout } from './namespace-layout-upgrade.js';
+import type { NamespaceQueryRunner } from '../namespaces/engine-namespaces.js';
+
+/**
+ * A statement that changes connection session state: `USE NAMESPACE`, `USE GRAPH`
+ * or `USE <database>`. Refused everywhere (native namespaces, decision D7): a
+ * transaction or exclusive scope reuses one connection, and a session
+ * selection would silently scope every later statement on it.
+ */
+/** String literals, quoted identifiers and comments: their text never starts a statement. */
+const LITERALS_AND_COMMENTS = /'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`]|``)*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+/** `USE` at the start of the text or of any `;`-separated statement. */
+const SESSION_STATE_STATEMENT = /(?:^|;)\s*USE\b/i;
+
+export class SessionStateStatementError extends Error {
+  readonly code = 'SESSION_STATE_STATEMENT';
+  constructor() {
+    super('USE statements are not allowed: RiaCore keeps every connection unrestricted; select namespaces per pattern with IN instead');
+    this.name = 'SessionStateStatementError';
+  }
+}
+
+/** Throws {@link SessionStateStatementError} for a `USE …` statement. */
+export function assertNoSessionStateStatement(statement: string): void {
+  // Blank out literals and comments first, so `'a; use b'` in a value is not a
+  // statement, while `MATCH …; USE NAMESPACE x` still is.
+  const code = statement.replace(LITERALS_AND_COMMENTS, ' ');
+  if (SESSION_STATE_STATEMENT.test(code)) throw new SessionStateStatementError();
+}
+
+/** Materialize a freshly opened, trusted query cursor while its read lock is held.
+ * The pinned binding's getAll() schedules a native callback for every row.
+ * Yield between batches, including for smaller batches of expensive rows.
+ */
+export async function readQueryRows(result: GraphQueryResult): Promise<GraphRow[]> {
+  if (!result.getNextSync || !result.hasNext) return result.getAll();
+  const rows: GraphRow[] = [];
+  while (result.hasNext()) {
+    const deadline = performance.now() + 4;
+    for (let i = 0; i < 256; i++) {
+      const row = result.getNextSync();
+      if (row === null) throw new Error('Graph result cursor ended before its advertised next row');
+      rows.push(row);
+      if (!result.hasNext()) return rows;
+      if (performance.now() >= deadline) break;
+    }
+    await yieldToEventLoop();
+  }
+  return rows;
+}
+
+/** A statement runner over one raw connection (open/upgrade only, under the open lock). */
+function connectionRunner(conn: Connection): NamespaceQueryRunner {
+  return {
+    async runQuery(statement, params) {
+      const raw = params && Object.keys(params).length > 0
+        ? await conn.execute(await conn.prepare(statement), params)
+        : await conn.query(statement);
+      const result = Array.isArray(raw) ? raw[raw.length - 1] : raw;
+      try {
+        return await result.getAll();
+      } finally {
+        if (typeof result.close === 'function') await result.close();
+      }
+    },
+  };
+}
+
+/**
+ * Refuse a RiaGraph binding without engine namespaces (RiaGraphDev eb7c57c and
+ * later have them): every RiaCore content row needs one.
+ */
+async function assertNamespaceSupport(runner: NamespaceQueryRunner, version: string | undefined): Promise<void> {
+  try {
+    await runner.runQuery('CALL show_namespaces() RETURN name');
+  } catch (err) {
+    throw new Error(
+      `The RiaGraph binding${version ? ` ${version}` : ''} has no namespace support, which RiaCore requires ` +
+      `(docs/knowledge/persistence/native-namespaces.md); use a binding built from RiaGraphDev eb7c57c or later. ` +
+      `Engine error: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
 
 export class DbGenerationChangedError extends Error {
   /** Stable, serialization-safe discriminant (survives structured-clone / IPC). */
@@ -79,6 +164,27 @@ export interface DbTransaction {
   rollback(): Promise<void>;
 }
 
+/**
+ * Statements run while the DB module's exclusive lock is held across them,
+ * without a transaction (importer plug-in plan WP12). Every statement of the
+ * scope runs on one connection; nothing else (no read, write, checkpoint or
+ * close) can interleave until the scope ends.
+ */
+export interface DbExclusiveScope {
+  runQuery(statement: string, params?: Record<string, unknown>): Promise<Record<string, unknown>[]>;
+  checkpoint(): Promise<void>;
+}
+
+/** What a read-only scope sees (importer plug-in plan WP19). */
+export interface DbReadOnlyContext {
+  /** The graph engine of the open database. */
+  engine: DbEngineInfo | null;
+  /** The handle generation the scope runs in. */
+  generation: number;
+  /** Aborted before close waits for native readers; never reused for another database generation. */
+  signal: AbortSignal;
+}
+
 export interface IDbModule {
   open(dbPath: string): Promise<DbStatus>;
   close(): Promise<void>;
@@ -90,6 +196,29 @@ export interface IDbModule {
   ): Promise<Record<string, unknown>[]>;
   checkpoint(): Promise<void>;
   beginTransaction?(): Promise<DbTransaction>;
+  /**
+   * The handle generation: bumped by every successful `open()` and every
+   * `close()`. The workspace epoch (plan WP11) changes with it. Optional so
+   * that test doubles need not implement it.
+   */
+  getGeneration?(): number;
+  /** Capture before gate admission so queued work cannot cross a workspace/handle transition. */
+  getReadOnlyLifecycle?(): { generation: number; signal: AbortSignal };
+  /**
+   * Run `fn` holding the exclusive lock across all its statements, without a
+   * transaction. Statements inside must use the scope, never this module
+   * (the lock is not re-entrant). Optional so that test doubles need not
+   * implement it.
+   */
+  runExclusive?<T>(fn: (scope: DbExclusiveScope) => Promise<T>): Promise<T>;
+  /**
+   * Run `fn` with a fresh connection, holding the shared read lock and a
+   * read slot like any read; the connection is closed afterwards.
+   * The read-only query gate (`read-only-query.ts`, plan WP19) is its only
+   * user: it opens a read-only transaction on the connection. Optional so
+   * that test doubles need not implement it.
+   */
+  runReadOnly?<T>(fn: (conn: Connection, context: DbReadOnlyContext) => Promise<T>): Promise<T>;
 }
 
 /**
@@ -154,9 +283,9 @@ export interface DbModuleOptions {
   /** Override {@link MAX_CONCURRENT_READS}. Intended for tests. */
   maxConcurrentReads?: number;
   /**
-   * Buffer pool size in bytes, passed to every engine that opens the database
-   * (both in dual mode). Default: each engine's own default. Intended for
-   * tests that must turn a memory regression into an allocation error.
+   * Buffer pool size in bytes, passed to the engine that opens the database.
+   * Default: the engine's own default. Intended for tests that must turn a
+   * memory regression into an allocation error.
    */
   bufferManagerSize?: number;
 }
@@ -194,13 +323,14 @@ function createSemaphore(limit: number) {
 export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions): IDbModule {
   const closeLockTimeoutMs = options?.closeLockTimeoutMs ?? CLOSE_LOCK_TIMEOUT_MS;
   let database: Database | null = null;
-  // The binding `database` was opened with: ladybug, RiaGraph, or the dual
-  // ladybug+RiaGraph binding, per the workspace's graph-engine.json.
+  // The RiaGraph binding `database` was opened with (graph-engine-select.ts).
   let engine: GraphEngineBinding | null = null;
   let engineInfo: DbEngineInfo | null = null;
   let currentPath: string | null = null;
   let currentStatus: DbStatus = { state: 'closed' };
   let generation = 0; // Generation counter, bumped on every open() success and close()
+  let readOnlyLifetime = new AbortController();
+  readOnlyLifetime.abort(); // No query belongs to a database before the first successful open.
 
   // Serialises access to the single native handle: shared for reads, exclusive
   // for writes / CHECKPOINT / transactions. See db-lock.ts for the rationale
@@ -301,25 +431,20 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
             fs.mkdirSync(dbDir, { recursive: true });
           }
 
-          // Which engine (and so which physical file) is decided per workspace;
-          // without a graph-engine.json this is ladybug at `dbPath`, as always.
-          const selected = selectGraphEngine(dbPath, logger);
-          const [master, ...shadows] = selected.engines;
+          // The RiaGraph binding (and the physical file `<dbPath>.riag`); a
+          // retired engine configuration is refused here, nothing touched.
+          const selected = selectGraphEngine(dbPath);
           engineInfo = {
-            master,
-            shadows,
+            name: selected.binding.name,
             version: selected.binding.version,
             ...(selected.configSource ? { config: selected.configSource } : {}),
           };
-          logger?.info?.('DB graph engine selected', { dbPath, ...engineInfo });
-          await selected.prepare();
+          logger?.info?.('DB graph engine selected', { dbPath, ...engineInfo, modulePath: selected.modulePath });
           database = options?.bufferManagerSize === undefined
             ? new selected.binding.Database(selected.databasePath)
             : new selected.binding.Database(selected.databasePath, options.bufferManagerSize);
           engine = selected.binding;
           currentPath = dbPath;
-          // Multi-engine databases finish their set-up here (e.g. seeding a shadow from the master).
-          await database.afterOpen?.();
 
           logger?.info?.('DB schema initialization started', { dbPath });
           await initializeSchema(database, engine);
@@ -329,19 +454,49 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
           await ensureDbSchemaVersionSeed(database, engine);
           logger?.info?.('DB schema initialization completed', { dbPath });
 
-          const dbSchemaVersion = await readDbSchemaVersion(database, engine);
-          const schemaMismatch = dbSchemaVersion !== SCHEMA_VERSION;
+          let dbSchemaVersion = await readDbSchemaVersion(database, engine);
+          let upgradeWarning: string | undefined;
+          {
+            const conn = new engine.Connection(database);
+            const runner = connectionRunner(conn);
+            try {
+              await assertNamespaceSupport(runner, selected.binding.version);
+              if (await needsNamespaceLayoutUpgrade(runner, dbSchemaVersion)) {
+                logger?.info?.('DB namespace layout upgrade started', { dbPath, from: dbSchemaVersion, to: DB_LAYOUT_VERSION });
+                try {
+                  const upgraded = await upgradeNamespaceLayout(runner);
+                  await runner.runQuery('CHECKPOINT');
+                  dbSchemaVersion = DB_LAYOUT_VERSION;
+                  logger?.info?.('DB namespace layout upgrade completed', { dbPath, ...upgraded });
+                  if (upgraded.droppedLinks > 0) {
+                    logger?.warn?.('DB namespace layout upgrade deleted category links whose element no longer exists', { dbPath, count: upgraded.droppedLinks });
+                  }
+                  if (upgraded.createdRows.length > 0) {
+                    logger?.warn?.('DB namespace layout upgrade created namespace rows for content without one', { dbPath, names: upgraded.createdRows });
+                  }
+                } catch (err) {
+                  // Rolled back: the database is as it was, and the version
+                  // mismatch below hands it to the rebuild/recovery path.
+                  upgradeWarning = `DB namespace layout upgrade failed and was rolled back: ${err instanceof Error ? err.message : String(err)}`;
+                  logger?.error?.(upgradeWarning, { dbPath });
+                }
+              }
+            } finally {
+              await conn.close();
+            }
+          }
+          const schemaMismatch = dbSchemaVersion !== DB_LAYOUT_VERSION;
           const warning = schemaMismatch
-            ? `DB schema version mismatch: db=${dbSchemaVersion ?? 'missing'}, expected=${SCHEMA_VERSION}`
+            ? `DB schema version mismatch: db=${dbSchemaVersion ?? 'missing'}, expected=${DB_LAYOUT_VERSION}${upgradeWarning ? ` (${upgradeWarning})` : ''}`
             : undefined;
           if (warning) {
-            logger?.warn?.(warning, { dbPath, dbSchemaVersion: dbSchemaVersion ?? null, expectedSchemaVersion: SCHEMA_VERSION });
+            logger?.warn?.(warning, { dbPath, dbSchemaVersion: dbSchemaVersion ?? null, expectedSchemaVersion: DB_LAYOUT_VERSION });
           }
 
           currentStatus = {
             state: 'open',
             path: dbPath,
-            expectedSchemaVersion: SCHEMA_VERSION,
+            expectedSchemaVersion: DB_LAYOUT_VERSION,
             migrationNeeded: schemaMismatch,
             readOnly: schemaMismatch,
             schemaVersion: dbSchemaVersion,
@@ -349,10 +504,12 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
             ...(engineInfo ? { engine: engineInfo } : {}),
           };
           generation += 1; // Req 5.1
+          readOnlyLifetime.abort();
+          readOnlyLifetime = new AbortController();
           logger?.info?.('DB open completed', { dbPath });
           return currentStatus;
         } catch (err) {
-          // Release what the failed open already holds (a shadow's process among it).
+          // Release what the failed open already holds.
           const failed = database;
           database = null;
           engine = null;
@@ -376,6 +533,9 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
     },
 
     async close(): Promise<void> {
+      // Native read cancellation must happen before waiting for their shared
+      // lock. Keep the handle alive until every interrupted operation settles.
+      readOnlyLifetime.abort();
       // Free the native handle under the exclusive lock, so nothing — read,
       // write, CHECKPOINT or open transaction — can be mid-statement against it.
       // Waiting for "no operation looks in flight" and then freeing outside the
@@ -444,6 +604,14 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
       return currentStatus;
     },
 
+    getGeneration(): number {
+      return generation;
+    },
+
+    getReadOnlyLifecycle() {
+      return { generation, signal: readOnlyLifetime.signal };
+    },
+
     getConnection(): Connection {
       // Capture the generation at hand-out. A `null` handle means a concurrent
       // close() already superseded this database, so fail fast (Req 5.5). Callers
@@ -473,6 +641,7 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
       params?: Record<string, unknown>
     ): Promise<Record<string, unknown>[]> {
       const captured = generation; // Req 5.3
+      assertNoSessionStateStatement(statement);
       const isWrite = isWriteStatement(statement);
       if (currentStatus.readOnly && isWrite) {
         throw new Error(currentStatus.warning ?? 'Database is read-only until schema migration is completed');
@@ -485,24 +654,15 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
         assertGeneration(captured); // before acquiring the connection (Req 5.4)
         const conn = this.getConnection();
         const startedAt = Date.now();
-        let result: { getAll(): Promise<GraphRow[]>; close?: () => Promise<void> | void } | null = null;
+        let result: GraphQueryResult | undefined;
         try {
-          if (params && Object.keys(params).length > 0) {
-            const stmt = await conn.prepare(statement);
-            const raw = await conn.execute(stmt, params);
-            const queryResult = Array.isArray(raw) ? raw[0] : raw;
-            result = queryResult;
-            const rows = await queryResult.getAll();
-            assertGeneration(captured); // after the await, before returning rows (Req 5.4)
-            return rows;
-          } else {
-            const raw = await conn.query(statement);
-            const queryResult = Array.isArray(raw) ? raw[0] : raw;
-            result = queryResult;
-            const rows = await queryResult.getAll();
-            assertGeneration(captured); // after the await, before returning rows (Req 5.4)
-            return rows;
-          }
+          const raw = params && Object.keys(params).length > 0
+            ? await conn.execute(await conn.prepare(statement), params)
+            : await conn.query(statement);
+          result = Array.isArray(raw) ? raw[0] : raw;
+          const rows = await readQueryRows(result);
+          assertGeneration(captured);
+          return rows;
         } catch (error) {
           // If a concurrent open/close bumped the generation mid-flight, any native
           // error is noise — surface the benign DbGenerationChangedError instead.
@@ -540,6 +700,27 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
       return isWrite ? lock.write(run) : lock.read(() => readSlots.run(run));
     },
 
+    async runReadOnly<T>(fn: (conn: Connection, context: DbReadOnlyContext) => Promise<T>): Promise<T> {
+      const captured = generation;
+      const signal = readOnlyLifetime.signal;
+      return lock.read(() => readSlots.run(async () => {
+        assertGeneration(captured);
+        if (signal.aborted) throw new DbGenerationChangedError(captured, generation, 'Read-only database lifetime ended');
+        if (!database || !engine) throw new DbGenerationChangedError(captured, generation);
+        const conn = new engine.Connection(database);
+        try {
+          const value = await fn(conn, { engine: engineInfo, generation: captured, signal });
+          assertGeneration(captured);
+          return value;
+        } catch (error) {
+          if (captured !== generation) throw new DbGenerationChangedError(captured, generation);
+          throw error;
+        } finally {
+          try { await conn.close(); } catch { /* handle superseded — ignore */ }
+        }
+      }));
+    },
+
     async checkpoint(): Promise<void> {
       if (currentStatus.readOnly) {
         throw new Error(currentStatus.warning ?? 'Database is read-only until schema migration is completed');
@@ -561,6 +742,56 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
           logger?.info?.('DB checkpoint completed');
         }
       });
+    },
+
+    async runExclusive<T>(fn: (scope: DbExclusiveScope) => Promise<T>): Promise<T> {
+      if (currentStatus.readOnly) {
+        throw new Error(currentStatus.warning ?? 'Database is read-only until schema migration is completed');
+      }
+      const scopeGeneration = generation;
+      const release = await lock.acquireWrite();
+      let conn: Connection;
+      try {
+        assertGeneration(scopeGeneration);
+        conn = this.getConnection();
+      } catch (error) {
+        release();
+        throw error;
+      }
+      const run = async (statement: string, params?: Record<string, unknown>): Promise<Record<string, unknown>[]> => {
+        assertNoSessionStateStatement(statement);
+        assertGeneration(scopeGeneration);
+        let result: { getAll(): Promise<GraphRow[]>; close?: () => Promise<void> | void } | null = null;
+        try {
+          if (params && Object.keys(params).length > 0) {
+            const prepared = await conn.prepare(statement);
+            const raw = await conn.execute(prepared, params);
+            result = Array.isArray(raw) ? raw[0] : raw;
+          } else {
+            const raw = await conn.query(statement);
+            result = Array.isArray(raw) ? raw[0] : raw;
+          }
+          const rows = await result!.getAll();
+          assertGeneration(scopeGeneration);
+          return rows;
+        } catch (error) {
+          if (scopeGeneration !== generation) throw new DbGenerationChangedError(scopeGeneration, generation);
+          throw error;
+        } finally {
+          try {
+            if (result && typeof result.close === 'function') await result.close();
+          } catch { /* handle superseded — ignore */ }
+        }
+      };
+      try {
+        return await fn({
+          runQuery: run,
+          async checkpoint() { await run('CHECKPOINT'); },
+        });
+      } finally {
+        try { await conn.close(); } catch { /* handle superseded — ignore */ }
+        release();
+      }
     },
 
     async beginTransaction(): Promise<DbTransaction> {
@@ -594,6 +825,7 @@ export function createDbModule(logger?: AppCoreLogger, options?: DbModuleOptions
       };
       return {
         async runQuery(statement: string, params?: Record<string, unknown>): Promise<Record<string, unknown>[]> {
+          assertNoSessionStateStatement(statement);
           guard();
           let result: { getAll(): Promise<GraphRow[]>; close?: () => Promise<void> | void } | null = null;
           try {

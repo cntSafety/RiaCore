@@ -17,12 +17,13 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import type { SafetyPayload, SafetyRequirementRole } from '@riacore/app-contracts';
 import { contextBridge, ipcRenderer } from 'electron';
 import type { WorkspaceConfig, RunImportParams, PersistorLoadParams, PersistorStoreParams, PersistorRepairParams, ProvisionConfigParams, SaveImportConfigParams, RunFromSourceParams, ExportConfigParams, ImportConfigParams, CreateAuthoredNamespaceParams, CreateMalfunctionParams, CreateRiskRatingParams, CreateTagParams, RendererLogEntry, GetPortConnectorsInput, GetNamespacePortConnectorsInput, GetComponentPortConnectorsInput, DiffOptions, DiffResultSection, ConflictResolution, WorkspaceGitConfig, GitSemanticDiffParams, SupervisedMergePrepareResult } from '@riacore/app-contracts';
 import type { ShowInTreePayload, NavigationRequest, CacheInvalidationOutbound, CacheInvalidationMessage, LoadProgressPushEvent, SnapshotDriftInfo } from '@riacore/app-contracts';
 import type { LlmSaveSettingsInput, LlmStartReviewInput, LlmStartReviewResult, LlmCancelReviewInput, LlmStreamEvent, LlmSettings } from '@riacore/app-contracts';
-import type { LayoutRecord, ViewLayoutSourceRef } from '@riacore/app-contracts';
-import type { CrossNsLinkSettings, ExportSettings } from '@riacore/app-contracts';
+import type { LayoutRecord, ViewLayoutSourceRef, DescribeImporterParams, SetImporterEnabledParams, ConfirmImportPublicationParams, ApproveImporterParams, SetDeveloperModeParams, AddImporterUserKeyParams, RemoveImporterUserKeyParams, SetImporterVersionParams } from '@riacore/app-contracts';
+import type { CrossNsLinkSettings, ExportSettings, CategoryLinkPolicyMode, CategoryLinkPolicyReport } from '@riacore/app-contracts';
 import type { CreateViewParams, UpdateViewParams, EvaluateViewParams, MaterializeViewParams, GetPresentationInput } from '@riacore/app-contracts';
 import type { CommitParams, FetchParams, PullParams, PushParams, LogParams } from '@riacore/git-service';
 import type { IpcRendererEvent } from 'electron';
@@ -59,7 +60,11 @@ contextBridge.exposeInMainWorld('riacore', {
     listSources:   ()                        => ipcRenderer.invoke('imports.listSources'),
     getConfig:     (sourceId: string)        => ipcRenderer.invoke('imports.getConfig', { sourceId }),
     saveConfig:    (params: SaveImportConfigParams) => ipcRenderer.invoke('imports.saveConfig', params),
+    previewVersionChange: (params: SetImporterVersionParams) => ipcRenderer.invoke('imports.previewVersionChange', params),
+    setVersion: (params: SetImporterVersionParams) => ipcRenderer.invoke('imports.setVersion', params),
     runFromSource: (params: RunFromSourceParams)    => ipcRenderer.invoke('imports.runFromSource', params),
+    confirmPublication: (params: ConfirmImportPublicationParams) => ipcRenderer.invoke('imports.confirmPublication', params),
+    listPendingPublications: () => ipcRenderer.invoke('imports.listPendingPublications'),
     exportConfig:  (params: ExportConfigParams)     => ipcRenderer.invoke('imports.exportConfig', params),
     importConfig:  (params: ImportConfigParams)      => ipcRenderer.invoke('imports.importConfig', params),
     getArxmlTree:  (sourceId: string)               => ipcRenderer.invoke('imports.getArxmlTree', { sourceId }),
@@ -97,6 +102,14 @@ contextBridge.exposeInMainWorld('riacore', {
   importers: {
     provisionConfig: (params: ProvisionConfigParams) => ipcRenderer.invoke('importers.provisionConfig', params) as Promise<string>,
     listAvailable:   ()                               => ipcRenderer.invoke('importers.listAvailable'),
+    describe:        (params: DescribeImporterParams)  => ipcRenderer.invoke('importers.describe', params),
+    listSettings:    ()                               => ipcRenderer.invoke('importers.listSettings'),
+    setEnabled:      (params: SetImporterEnabledParams) => ipcRenderer.invoke('importers.setEnabled', params),
+    approve:         (params: ApproveImporterParams) => ipcRenderer.invoke('importers.approve', params),
+    revokeApproval:  (params: ApproveImporterParams) => ipcRenderer.invoke('importers.revokeApproval', params),
+    setDeveloperMode: (params: SetDeveloperModeParams) => ipcRenderer.invoke('importers.setDeveloperMode', params),
+    addUserKey:      (params: AddImporterUserKeyParams) => ipcRenderer.invoke('importers.addUserKey', params),
+    removeUserKey:   (params: RemoveImporterUserKeyParams) => ipcRenderer.invoke('importers.removeUserKey', params),
   },
   profiles: {
     listAvailable: () => ipcRenderer.invoke('profiles.listAvailable'),
@@ -114,6 +127,11 @@ contextBridge.exposeInMainWorld('riacore', {
   crossNsLinkSettings: {
     getSettings: () => ipcRenderer.invoke('crossNsLinkSettings.getSettings') as Promise<CrossNsLinkSettings>,
     saveSettings: (settings: CrossNsLinkSettings) => ipcRenderer.invoke('crossNsLinkSettings.saveSettings', settings) as Promise<void>,
+  },
+  linkPolicy: {
+    getMode: () => ipcRenderer.invoke('linkPolicy.getMode') as Promise<CategoryLinkPolicyMode>,
+    setMode: (params: { mode: CategoryLinkPolicyMode }) => ipcRenderer.invoke('linkPolicy.setMode', params) as Promise<void>,
+    check: (params: { namespace?: string }) => ipcRenderer.invoke('linkPolicy.check', params) as Promise<CategoryLinkPolicyReport>,
   },
   exportSettings: {
     getSettings: () => ipcRenderer.invoke('exportSettings.getSettings') as Promise<ExportSettings>,
@@ -133,7 +151,7 @@ contextBridge.exposeInMainWorld('riacore', {
     getChildren: (params: { namespace: string; parentNodeId?: number; offset?: number; limit?: number; showAll?: boolean; scopeNamespace?: string; includeDefinitionMembers?: boolean }) => ipcRenderer.invoke('namespaces.getChildren', params),
     getAncestorPath: (params: { namespace: string; nodeId: number }) => ipcRenderer.invoke('namespaces.getAncestorPath', params),
     getNodeLocation: (params: { namespace: string; nodeId: number; showAll?: boolean; includeDefinitionMembers?: boolean }) => ipcRenderer.invoke('namespaces.getNodeLocation', params),
-    search: (params: { query: string; offset?: number; limit?: number }) => ipcRenderer.invoke('namespaces.search', params),
+    search: (params: import('@riacore/app-contracts').IpcChannelMap['namespaces.search']['input']) => ipcRenderer.invoke('namespaces.search', params),
     previewDeleteImpact: (namespace: string) => ipcRenderer.invoke('namespaces.previewDeleteImpact', { namespace }),
     delete: (namespace: string) => ipcRenderer.invoke('namespaces.delete', { namespace }),
     getSyncStatus: (params: { namespace: string; workingDir: string }) => ipcRenderer.invoke('namespace.getSyncStatus', params),
@@ -157,7 +175,7 @@ contextBridge.exposeInMainWorld('riacore', {
     getPropagationsForComponent: (params: { structuralNodeId: number; safetyNamespace?: string }) => ipcRenderer.invoke('safety.getPropagationsForComponent', params),
     createRiskRating: (params: CreateRiskRatingParams) => ipcRenderer.invoke('safety.createRiskRating', params),
     getRiskRating: (params: { failureModeNodeId: number }) => ipcRenderer.invoke('safety.getRiskRating', params),
-    updateRiskRating: (params: { nodeId: number; updates: Record<string, unknown> }) => ipcRenderer.invoke('safety.updateRiskRating', params),
+    updateRiskRating: (params: import('@riacore/app-contracts').SafetyPayload<'safety.updateRiskRating'>) => ipcRenderer.invoke('safety.updateRiskRating', params),
     deleteRiskRating: (params: { nodeId: number }) => ipcRenderer.invoke('safety.deleteRiskRating', params),
     createSafetyTask: (params: { namespace: string; name: string; description: string; status: string; type: string; responsible?: string; reference?: string }) => ipcRenderer.invoke('safety.createSafetyTask', params),
     linkSafetyTaskToFm: (params: { failureModeNodeId: number; safetyTaskNodeId: number }) => ipcRenderer.invoke('safety.linkSafetyTaskToFm', params),
@@ -185,10 +203,10 @@ contextBridge.exposeInMainWorld('riacore', {
     getMalfunctionsForTriggeringCondition: (params: { triggeringConditionNodeId: number }) => ipcRenderer.invoke('safety.getMalfunctionsForTriggeringCondition', params),
     updateTriggeringCondition: (params: { nodeId: number; updates: Record<string, unknown> }) => ipcRenderer.invoke('safety.updateTriggeringCondition', params),
     deleteTriggeringCondition: (params: { nodeId: number }) => ipcRenderer.invoke('safety.deleteTriggeringCondition', params),
-    createRequirement: (params: { namespace: string; name: string; reqId: string; reqText: string; asil?: string; linkedToUrl?: string }) => ipcRenderer.invoke('safety.createRequirement', params),
+    createRequirement: (params: { namespace: string; name: string; reqId: string; reqText: string; asil?: string; linkedToUrl?: string; failureModeNodeId?: number; role?: SafetyRequirementRole }) => ipcRenderer.invoke('safety.createRequirement', params),
     getRequirement: (params: { nodeId: number }) => ipcRenderer.invoke('safety.getRequirement', params),
     getRequirements: (params: { namespace: string }) => ipcRenderer.invoke('safety.getRequirements', params),
-    unlinkRequirementFromFm: (params: { failureModeNodeId: number; requirementNodeId: number }) => ipcRenderer.invoke('safety.unlinkRequirementFromFm', params),
+    unlinkRequirementFromFm: (params: { failureModeNodeId: number; requirementNodeId: number; role?: SafetyRequirementRole }) => ipcRenderer.invoke('safety.unlinkRequirementFromFm', params),
     updateRequirement: (params: { nodeId: number; updates: Record<string, unknown> }) => ipcRenderer.invoke('safety.updateRequirement', params),
     deleteRequirement: (params: { nodeId: number }) => ipcRenderer.invoke('safety.deleteRequirement', params),
     createSafetyNote: (params: { namespace: string; noteText: string; targetNodeId: number }) => ipcRenderer.invoke('safety.createSafetyNote', params),
@@ -205,9 +223,9 @@ contextBridge.exposeInMainWorld('riacore', {
     deleteReviewItem: (params: { nodeId: number }) => ipcRenderer.invoke('safety.deleteReviewItem', params),
     getMalfunctionsForElement: (params: { targetNodeId: number }) => ipcRenderer.invoke('safety.getMalfunctionsForElement', params),
     getMalfunctionsForElements: (params: { targetNodeIds: number[]; safetyNamespace?: string }) => ipcRenderer.invoke('safety.getMalfunctionsForElements', params),
-    getMalfunctionsForRequirement: (params: { requirementNodeId: number }) => ipcRenderer.invoke('safety.getMalfunctionsForRequirement', params),
-    getRequirementsForFm: (params: { failureModeNodeId: number }) => ipcRenderer.invoke('safety.getRequirementsForFm', params),
-    linkRequirementToFm: (params: { failureModeNodeId: number; requirementNodeId: number }) => ipcRenderer.invoke('safety.linkRequirementToFm', params),
+    getMalfunctionsForRequirement: (params: { requirementNodeId: number; role?: SafetyRequirementRole }) => ipcRenderer.invoke('safety.getMalfunctionsForRequirement', params),
+    getRequirementsForFm: (params: { failureModeNodeId: number; role?: SafetyRequirementRole }) => ipcRenderer.invoke('safety.getRequirementsForFm', params),
+    linkRequirementToFm: (params: { failureModeNodeId: number; requirementNodeId: number; role?: SafetyRequirementRole }) => ipcRenderer.invoke('safety.linkRequirementToFm', params),
     getNotesForFm: (params: { failureModeNodeId: number }) => ipcRenderer.invoke('safety.getNotesForFm', params),
     getNotesForElement: (params: { elementNodeId: number }) => ipcRenderer.invoke('safety.getNotesForElement', params),
     createNoteForFm: (params: { failureModeNodeId: number; namespace: string; noteText: string }) => ipcRenderer.invoke('safety.createNoteForFm', params),
@@ -228,10 +246,15 @@ contextBridge.exposeInMainWorld('riacore', {
     linkTagCrossNs: (params: { tagNodeId: number; importedElementNodeId: number }) => ipcRenderer.invoke('safety.linkTagCrossNs', params),
     unlinkTagCrossNs: (params: { tagNodeId: number; importedElementNodeId: number }) => ipcRenderer.invoke('safety.unlinkTagCrossNs', params),
     getTagsForImportedElement: (params: { importedElementNodeId: number }) => ipcRenderer.invoke('safety.getTagsForImportedElement', params),
-    linkDirectRequirementToFm: (params: { failureModeNodeId: number; requirementNodeId: number }) => ipcRenderer.invoke('safety.linkDirectRequirementToFm', params),
-    unlinkDirectRequirementFromFm: (params: { failureModeNodeId: number; requirementNodeId: number }) => ipcRenderer.invoke('safety.unlinkDirectRequirementFromFm', params),
-    getDirectRequirementsForFm: (params: { failureModeNodeId: number }) => ipcRenderer.invoke('safety.getDirectRequirementsForFm', params),
-    searchRequirementsAcrossNamespaces: (params: { query: string }) => ipcRenderer.invoke('safety.searchRequirementsAcrossNamespaces', params),
+    linkDirectRequirementToFm: (params: { failureModeNodeId: number; requirementNodeId: number; role?: SafetyRequirementRole }) => ipcRenderer.invoke('safety.linkDirectRequirementToFm', params),
+    unlinkDirectRequirementFromFm: (params: { failureModeNodeId: number; requirementNodeId: number; role?: SafetyRequirementRole }) => ipcRenderer.invoke('safety.unlinkDirectRequirementFromFm', params),
+    getDirectRequirementsForFm: (params: { failureModeNodeId: number; role?: SafetyRequirementRole }) => ipcRenderer.invoke('safety.getDirectRequirementsForFm', params),
+    listImportedRequirementSources: (
+      params: SafetyPayload<'safety.listImportedRequirementSources'>,
+    ) => ipcRenderer.invoke('safety.listImportedRequirementSources', params),
+    searchRequirementsAcrossNamespaces: (
+      params: SafetyPayload<'safety.searchRequirementsAcrossNamespaces'>,
+    ) => ipcRenderer.invoke('safety.searchRequirementsAcrossNamespaces', params),
     exportSphinxNeeds: (params: { namespace: string; outputDir: string; includeRiskRatings?: boolean }) => ipcRenderer.invoke('safety.exportSphinxNeeds', params),
     exportOkf: (params: { namespace: string; outputDir: string; includeRiskRatings?: boolean }) => ipcRenderer.invoke('safety.exportOkf', params),
     exportXlsx: (params: { namespace: string; outputPath: string }) => ipcRenderer.invoke('safety.exportXlsx', params),

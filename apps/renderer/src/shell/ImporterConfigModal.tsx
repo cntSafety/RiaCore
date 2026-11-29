@@ -17,7 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import { Modal, Form, Input, Switch, Space, Button, Spin, Alert, Typography, Tooltip, theme, App } from 'antd';
+import { Modal, Form, Input, Space, Button, Spin, Alert, Typography, Tooltip, theme, App } from 'antd';
 import {
   SaveOutlined,
   SyncOutlined,
@@ -25,14 +25,15 @@ import {
   ExclamationCircleFilled,
   InfoCircleOutlined,
   CheckCircleFilled,
-  FolderOpenOutlined,
   RightOutlined,
   DownOutlined,
 } from '@ant-design/icons';
 import { useQuery } from '@tanstack/react-query';
 import { useState, useEffect, useRef } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
-import type { ImportConfigView, ImportSourceInfo } from '@riacore/app-contracts';
+import type { ImportConfigView, ImportSourceInfo, ImporterDescription } from '@riacore/app-contracts';
+import { ImporterConfigForm } from './ImporterConfigForm';
+import { ImporterVersionSection } from './ImporterVersionSection';
 import { api } from '../api/riacore';
 import { useSaveImportConfigMutation } from '../hooks/useRiacoreMutations';
 import { useActiveImport } from '../hooks/useActiveImport';
@@ -40,73 +41,30 @@ import { useActiveImport } from '../hooks/useActiveImport';
 const { Text } = Typography;
 const { useToken } = theme;
 
-const ELEMENT_LABELS: Record<string, string> = {
-  swc_types:       'SW-Component Types',
-  ports:           'Ports',
-  port_interfaces: 'Port Interfaces',
-  data_types:      'Data Types',
-  swc_behavior:    'SWC Behavior',
-  bsw_modules:     'BSW Modules',
-  connectors:      'Connectors',
-  communication:   'Communication',
-  system:          'System',
-  ecuc:            'ECU Configuration',
-};
-
-const isArxmlSource = (sourceType?: string) => sourceType === 'arxml_file' || sourceType === 'arxml';
-const isSysmlSource = (sourceType?: string) => sourceType === 'sysml_v2_json' || sourceType === 'sysml_v2';
-const isSphinxNeedsSource = (sourceType?: string) => sourceType === 'sphinx_needs_json' || sourceType === 'sphinx_needs';
-const isSysmlTextualSource = (sourceType?: string) => sourceType === 'sysml_v2_textual';
-const isCgraphSource = (sourceType?: string) => sourceType === 'cgraph_graph' || sourceType === 'cgraph';
+/** A canonical JSON value: object keys sorted at every depth. */
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort()
+      .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
+      .map((key) => [key, canonical((value as Record<string, unknown>)[key])]));
+  }
+  return value;
+}
 
 /**
- * CGraph element groups, ordered so each builds on the one above: structure,
- * then the symbols inside it, then the facts about those symbols.
- *
- * The hints say why a group would be turned off, because they are not equally
- * cheap. On a real corpus the named-type layer dominates the graph, and
- * parameters add a node per declared parameter for signature detail most
- * questions do not need. Turning a group off also removes the relationships
- * that depend on it.
+ * The editable part of a configuration, for dirty detection: the core fields
+ * and the properties by key. `resolvedPaths` and the importer identity are
+ * derived and never edited.
  */
-const CGRAPH_ELEMENT_FIELDS: Array<[string, string, string]> = [
-  ['structure',    'Components & Files',    'Directory groupings, files and their include graph.'],
-  ['symbols',      'Functions & Variables', 'Definitions, declarations, and symbols defined outside the analysed corpus.'],
-  ['call_graph',   'Call Graph',            'Calls, out-of-corpus calls, function addresses taken without calling, and argument bindings.'],
-  ['data_access',  'Data Access',           'Reads, writes and read-modify-writes of the objects an expression names.'],
-  ['types',        'Named Types',           'Records, enums, typedefs and builtins. The change-impact layer, and the bulk of the graph.'],
-  ['parameters',   'Parameters & Returns',  'Function ports: one node per parameter and return value. Endpoints of argument bindings and data flow.'],
-  ['members',      'Record Members',        'One node per struct or union field. Needs Named Types. What a dereference through a field is attributed to.'],
-  ['registration', 'Registration',          'Callback addresses and object references stored in initialisers.'],
-  ['asm_sites',    'Inline Assembly',       'Statements whose effects static analysis cannot see.'],
-  ['indirect_calls', 'Indirect Call Sites', 'One node per call through a function pointer, and where the pointer is read from.'],
-  ['value_analysis', 'Value Analysis',      'May-read, may-write, dispatch targets, data flow and hardware regions from the value analysis. Off gives an AST-only graph.'],
-];
-
-// `projectDirAbsolute` is derived from `projectDir` by the backend and is not
-// editable, so it must stay out of the dirty comparison.
-type ComparableImportConfig = Omit<ImportConfigView, 'sourceId' | 'projectDirAbsolute'>;
-
-function normalizeConfigForCompare(values: Partial<ImportConfigView> | undefined): ComparableImportConfig {
-  const elements = values?.elements && typeof values.elements === 'object' ? values.elements : {};
-  const sortedElements = Object.fromEntries(
-    Object.keys(elements)
-      .sort()
-      .map((key) => [key, Boolean(elements[key])]),
-  );
-
-  return {
+function normalizeConfigForCompare(values: Partial<ImportConfigView> | undefined): unknown {
+  return canonical({
     sourceType: values?.sourceType ?? '',
     namespace: values?.namespace ?? '',
     sourceName: values?.sourceName ?? '',
-    projectDir: values?.projectDir ?? '',
-    scanResultDir: values?.scanResultDir,
-    needsFile: values?.needsFile,
-    filesInclude: Array.isArray(values?.filesInclude) ? values.filesInclude.map(String) : [],
-    filesExclude: Array.isArray(values?.filesExclude) ? values.filesExclude.map(String) : [],
-    elements: sortedElements,
     configPath: values?.configPath,
-  };
+    properties: values?.properties ?? {},
+  });
 }
 
 function configsMatch(
@@ -147,6 +105,7 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [persistedConfigDirty, setPersistedConfigDirty] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [versionChanging, setVersionChanging] = useState(false);
   // Path fields whose backslashes were just auto-converted to forward slashes.
   // Drives a per-field info notice so the user knows their pasted Windows path
   // was rewritten. Cleared on reset and on Browse (which yields a clean value).
@@ -157,11 +116,7 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
   const sourceId = source?.sourceId ?? null;
   const anyRunning = activeImport !== null && activeImport !== undefined;
   const watchedSourceType = Form.useWatch('sourceType', form) ?? source?.sourceType ?? '';
-  const showArxmlConfig = isArxmlSource(watchedSourceType);
-  const showSysmlConfig = isSysmlSource(watchedSourceType);
-  const showSphinxNeedsConfig = isSphinxNeedsSource(watchedSourceType);
-  const showSysmlTextualConfig = isSysmlTextualSource(watchedSourceType);
-  const showCgraphConfig = isCgraphSource(watchedSourceType);
+  const watchedValues = (Form.useWatch([], form) ?? {}) as unknown as Record<string, unknown>;
 
   const { data: config, isLoading, error: loadError } = useQuery<ImportConfigView>({
     queryKey: ['imports.getConfig', workingDir || 'no-workspace', sourceId],
@@ -170,6 +125,17 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
       return api.imports.getConfig(sourceId);
     },
     enabled: !!sourceId,
+  });
+
+  // Fetch the saved binding first: a newer installed schema must not add
+  // required fields or defaults to an older bound source's edit form.
+  const describedImporter = config?.importerId ?? config?.sourceType;
+  const { data: importerDescription, error: describeError } = useQuery<ImporterDescription>({
+    queryKey: ['importers.describe', workingDir || 'no-workspace', describedImporter, config?.importerVersion ?? null],
+    queryFn: () => api.importers.describe(describedImporter!, config?.importerVersion),
+    enabled: !!config && !!describedImporter && !config.readOnlyReason,
+    staleTime: Infinity,
+    gcTime: Infinity,
   });
 
   useEffect(() => {
@@ -189,12 +155,7 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
 
   useEffect(() => {
     if (config) {
-      const normalizedConfig = {
-        ...config,
-        filesInclude: config.filesInclude ?? [],
-        filesExclude: config.filesExclude ?? [],
-        elements: config.elements ?? {},
-      };
+      const normalizedConfig = { ...config, properties: config.properties ?? {} };
       savedConfigBaseline.current = normalizedConfig;
       form.setFieldsValue(normalizedConfig);
       setLocalDirty(false);
@@ -279,7 +240,7 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
       </Text>
     ) : null;
 
-  const browseForDirectory = async (field: 'projectDir' | 'scanResultDir') => {
+  const browseForDirectory = async (field: string) => {
     if (anyRunning || saveMutation.isPending) return;
     // Start in the workspace, and anchor there so the dialog returns a relative
     // path. The field then shows exactly what will be stored.
@@ -288,13 +249,15 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
       ...(workingDir ? { defaultPath: workingDir, relativeTo: workingDir } : {}),
     });
     if (dir) {
-      form.setFieldValue(field, dir);
+      form.setFieldValue(['properties', field], dir);
       setConvertedPathFields((prev) => (prev[field] ? { ...prev, [field]: false } : prev));
-      markUnsaved(undefined, { ...form.getFieldsValue(true), [field]: dir } as ImportConfigView);
+      const current = form.getFieldsValue(true) as ImportConfigView;
+      markUnsaved(undefined, { ...current, properties: { ...(current.properties ?? {}), [field]: dir } });
     }
   };
 
   const handleSaveConfig = async () => {
+    if (versionChanging || config?.readOnlyReason) return false;
     if (!sourceId) {
       setSaveError('No import source selected. Please reopen the importer configuration.');
       return false;
@@ -302,7 +265,11 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
 
     setSaveError(null);
     try {
-      const values = await form.validateFields();
+      // Validate the rendered fields, then save the whole store: properties a
+      // `visibleWhen` hides are not rendered but keep their loaded values.
+      const validated = await form.validateFields();
+      const all = form.getFieldsValue(true) as ImportConfigView;
+      const values: ImportConfigView = { ...all, ...validated, properties: { ...(all.properties ?? {}), ...(validated.properties ?? {}) } };
       await saveMutation.mutateAsync({ values, sourceId });
       savedConfigBaseline.current = values;
       setLocalDirty(false);
@@ -327,6 +294,7 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
   };
 
   const handleCloseRequest = () => {
+    if (versionChanging) return;
     // A brand-new source has already been provisioned (DB row + config YAML) at
     // "Add" time but is not yet placed on the canvas. Closing it via X / cancel
     // is a cancellation: warn the user, then let the caller roll it back.
@@ -365,7 +333,9 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
   const showSyncedNotice = !saveError && !localDirty && hasCompletedImport && !showDirtyNotice;
 
   const title = source ? `Configure — ${source.name}` : 'Configure Importer';
-  const formDisabled = anyRunning || saveMutation.isPending;
+  const operationDisabled = anyRunning || saveMutation.isPending || versionChanging;
+  const formDisabled = operationDisabled || !!config?.readOnlyReason;
+  const formSchema = config?.readOnlyReason ? config.propertySchema : importerDescription?.schema ?? config?.propertySchema;
 
   const sectionStyle: CSSProperties = {
     margin: '16px 0 10px',
@@ -453,58 +423,14 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
         ? token.colorWarning
         : token.colorInfo;
 
-  const fieldGroupStyle: CSSProperties = {
-    display: 'grid',
-    gap: 10,
-  };
-
   const twoColumnGridStyle: CSSProperties = {
     display: 'grid',
     gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
     gap: '10px 16px',
   };
 
-  const categoryGridStyle: CSSProperties = {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-    gap: '0 18px',
-  };
-
-  const categoryRowStyle: CSSProperties = {
-    minHeight: 30,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    padding: '4px 0',
-    borderBottom: `1px solid ${token.colorBorderSecondary}`,
-    borderRadius: 0,
-    background: 'transparent',
-  };
-
-  const browseIconStyle: CSSProperties = {
-    color: token.colorTextSecondary,
-    cursor: formDisabled ? 'not-allowed' : 'pointer',
-    fontSize: 15,
-  };
-
-  /**
-   * Paths and glob patterns are code, not prose. In the proportional UI font
-   * `.`, `/` and `*` are the narrowest glyphs in the set, so the characters that
-   * carry the most meaning — the `../` walk-up in a path, the double-star
-   * recursion in a glob — render as faint specks. A monospace font gives every
-   * separator a full cell, which makes the anchor and the segment boundaries
-   * readable at a glance.
-   *
-   * Both target a semantic slot rather than the `style` prop: Ant Design applies
-   * `style` to the outermost element — the group wrapper for a field with an
-   * `addonAfter`, the count wrapper for a TextArea — and `.ant-input` sets its
-   * own `font-family`, so the inner control never inherits it. The slot is
-   * named `input` on Input and `textarea` on Input.TextArea.
-   */
-  const codeFontStyle: CSSProperties = { fontFamily: token.fontFamilyCode };
-  const pathInputStyles: { input: CSSProperties } = { input: codeFontStyle };
-  const patternTextAreaStyles: { textarea: CSSProperties } = { textarea: codeFontStyle };
+  // Field styles (code font for paths and patterns, browse icon, option grids)
+  // live in ImporterConfigForm, which renders every importer-declared field.
 
   const renderSection = (titleText: string, description?: ReactNode) => (
     <div style={sectionStyle}>
@@ -537,7 +463,7 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
             type="default"
             icon={saveMutation.isPending ? <SyncOutlined spin /> : <SaveOutlined />}
             onClick={() => void handleSaveConfig()}
-            disabled={anyRunning || saveMutation.isPending || !config || !localDirty}
+            disabled={formDisabled || !config || !localDirty}
           >
             {saveMutation.isPending ? 'Saving...' : 'Save Config'}
           </Button>
@@ -546,12 +472,12 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
           <Button
             size="small"
             onClick={() => void handleSaveAndPlace()}
-            disabled={anyRunning || saveMutation.isPending || !config}
+            disabled={formDisabled || !config}
           >
             {saveMutation.isPending ? 'Saving…' : 'Save — Place on Canvas'}
           </Button>
         ) : (
-          <Button size="small" onClick={handleCloseRequest}>
+          <Button size="small" disabled={versionChanging} onClick={handleCloseRequest}>
             Close
           </Button>
         )}
@@ -600,6 +526,16 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
       )}
       {config && (
         <>
+        {!isNewSource && <ImporterVersionSection
+          key={JSON.stringify([workingDir, sourceId, config.importerVersion ?? null])}
+          config={config}
+          workingDir={workingDir}
+          disabled={operationDisabled}
+          unsaved={localDirty}
+          onChanging={setVersionChanging}
+          onApplied={() => { setSaveSuccess(false); setPersistedConfigDirty(true); }}
+        />}
+        {config.readOnlyReason && <Alert type="warning" showIcon title="Configuration is read-only" description={config.readOnlyReason} style={noticeStyle} />}
         <Form
           form={form}
           layout="vertical"
@@ -629,276 +565,31 @@ export function ImporterConfigModal({ source, workingDir, isNewSource = false, o
             <Form.Item label="Display Name" name="sourceName"><Input autoFocus /></Form.Item>
           </div>
 
-          {showArxmlConfig && (
-            <>
-              {renderSection('Source Files', 'Choose the folder holding the ARXML files and control which of them are scanned.')}
-              <div style={fieldGroupStyle}>
-                <Form.Item label={pathFieldLabel('Source Directory')} name="projectDir" getValueFromEvent={normalizePathValue('projectDir')} rules={[{ required: true, message: 'Select the directory holding the ARXML source files' }]} extra={pathConversionNotice('projectDir')}>
-                  <Input placeholder="../sources/arxml or an absolute path"
-                    styles={pathInputStyles}
-                    addonAfter={
-                      <Tooltip title="Browse for folder">
-                        <FolderOpenOutlined style={browseIconStyle} onClick={() => void browseForDirectory('projectDir')} />
-                      </Tooltip>
-                    }
-                  />
-                </Form.Item>
-                <Form.Item
-                  label="Include Patterns"
-                  name="filesInclude"
-                  getValueFromEvent={(e: React.ChangeEvent<HTMLTextAreaElement>) => e.target.value.split('\n').filter(Boolean)}
-                  getValueProps={(v: string[]) => ({ value: Array.isArray(v) ? v.join('\n') : '' })}
-                >
-                  <Input.TextArea rows={2} placeholder="**/*.arxml" styles={patternTextAreaStyles} />
-                </Form.Item>
-                <Form.Item
-                  label="Exclude Patterns"
-                  name="filesExclude"
-                  getValueFromEvent={(e: React.ChangeEvent<HTMLTextAreaElement>) => e.target.value.split('\n').filter(Boolean)}
-                  getValueProps={(v: string[]) => ({ value: Array.isArray(v) ? v.join('\n') : '' })}
-                >
-                  <Input.TextArea rows={2} placeholder="ECUC/**" styles={patternTextAreaStyles} />
-                </Form.Item>
-              </div>
-              {renderSection('Element Categories', 'Select the model content included in this import.')}
-              <Form.Item name="elements" noStyle>
-                <div style={categoryGridStyle}>
-                  {Object.keys(ELEMENT_LABELS).map((key) => (
-                    <div key={key} style={categoryRowStyle}>
-                      <Text style={{ fontSize: 12 }}>{ELEMENT_LABELS[key]}</Text>
-                      <Form.Item name={['elements', key]} valuePropName="checked" noStyle>
-                        <Switch size="small" />
-                      </Form.Item>
-                    </div>
-                  ))}
-                </div>
-              </Form.Item>
-            </>
-          )}
-
-          {showSysmlConfig && (
-            <>
-              {renderSection('Source Files', 'Choose the SysML JSON export folder and scan patterns.')}
-              <Form.Item
-                label={pathFieldLabel('Source Directory')}
-                name="projectDir"
-                getValueFromEvent={normalizePathValue('projectDir')}
-                rules={[{ required: true, message: 'Select the folder containing SysML JSON files' }]}
-                extra={<>
-                  <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>Folder containing exported SysML v2 JSON files. Absolute, or relative to the workspace root.</Text>
-                  {pathConversionNotice('projectDir') && <><br />{pathConversionNotice('projectDir')}</>}
-                </>}
-              >
-                <Input
-                  placeholder="../sources/sysml or an absolute path"
-                  styles={pathInputStyles}
-                  addonAfter={
-                    <Tooltip title="Browse for folder">
-                      <FolderOpenOutlined style={browseIconStyle} onClick={() => void browseForDirectory('projectDir')} />
-                    </Tooltip>
-                  }
-                />
-              </Form.Item>
-              <Form.Item
-                label="Include Patterns"
-                name="filesInclude"
-                getValueFromEvent={(e: React.ChangeEvent<HTMLTextAreaElement>) => e.target.value.split('\n').filter(Boolean)}
-                getValueProps={(v: string[]) => ({ value: Array.isArray(v) ? v.join('\n') : '' })}
-              >
-                <Input.TextArea rows={2} placeholder="**/*.json" styles={patternTextAreaStyles} />
-              </Form.Item>
-              <Form.Item
-                label="Exclude Patterns"
-                name="filesExclude"
-                getValueFromEvent={(e: React.ChangeEvent<HTMLTextAreaElement>) => e.target.value.split('\n').filter(Boolean)}
-                getValueProps={(v: string[]) => ({ value: Array.isArray(v) ? v.join('\n') : '' })}
-              >
-                <Input.TextArea rows={2} placeholder="**/node_modules/**" styles={patternTextAreaStyles} />
-              </Form.Item>
-            </>
-          )}
-
-          {showSphinxNeedsConfig && (
-            <>
-              {renderSection('Needs Source', 'Configure direct or pattern-based discovery for Sphinx Needs data.')}
-              <Form.Item
-                label={pathFieldLabel('Needs File')}
-                name="needsFile"
-                getValueFromEvent={normalizePathValue('needsFile')}
-                extra={<>
-                  <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>Path to <code>needs.json</code> (absolute, or relative to the workspace root). Leave blank to discover via glob patterns below.</Text>
-                  {pathConversionNotice('needsFile') && <><br />{pathConversionNotice('needsFile')}</>}
-                </>}
-              >
-                <Input placeholder="../docs/_build/needs.json" styles={pathInputStyles} />
-              </Form.Item>
-              <Form.Item
-                label={pathFieldLabel('Source Directory')}
-                name="projectDir"
-                getValueFromEvent={normalizePathValue('projectDir')}
-                extra={<>
-                  <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>Base folder for glob-based <code>needs.json</code> discovery (used when Needs File is blank). Absolute, or relative to the workspace root.</Text>
-                  {pathConversionNotice('projectDir') && <><br />{pathConversionNotice('projectDir')}</>}
-                </>}
-              >
-                <Input
-                  placeholder="../docs/_build or an absolute path"
-                  styles={pathInputStyles}
-                  addonAfter={
-                    <Tooltip title="Browse for folder">
-                      <FolderOpenOutlined style={browseIconStyle} onClick={() => void browseForDirectory('projectDir')} />
-                    </Tooltip>
-                  }
-                />
-              </Form.Item>
-              <Form.Item
-                label="Include Patterns"
-                name="filesInclude"
-                getValueFromEvent={(e: React.ChangeEvent<HTMLTextAreaElement>) => e.target.value.split('\n').filter(Boolean)}
-                getValueProps={(v: string[]) => ({ value: Array.isArray(v) ? v.join('\n') : '' })}
-              >
-                <Input.TextArea rows={2} placeholder="**/needs.json" styles={patternTextAreaStyles} />
-              </Form.Item>
-              <Form.Item
-                label="Exclude Patterns"
-                name="filesExclude"
-                getValueFromEvent={(e: React.ChangeEvent<HTMLTextAreaElement>) => e.target.value.split('\n').filter(Boolean)}
-                getValueProps={(v: string[]) => ({ value: Array.isArray(v) ? v.join('\n') : '' })}
-              >
-                <Input.TextArea rows={2} placeholder="**/node_modules/**" styles={patternTextAreaStyles} />
-              </Form.Item>
-            </>
-          )}
-
-          {showSysmlTextualConfig && (
-            <>
-              {renderSection('Source Files', 'Choose the folder holding the .sysml files and control the recursive scan.')}
-              <Form.Item
-                label={pathFieldLabel('Source Directory')}
-                name="projectDir"
-                getValueFromEvent={normalizePathValue('projectDir')}
-                rules={[{ required: true, message: 'Select the folder containing .sysml files' }]}
-                extra={<>
-                  <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>Folder scanned recursively for <code>*.sysml</code> files. Absolute, or relative to the workspace root.</Text>
-                  {pathConversionNotice('projectDir') && <><br />{pathConversionNotice('projectDir')}</>}
-                </>}
-              >
-                <Input
-                  placeholder="../sources/sysml or an absolute path"
-                  styles={pathInputStyles}
-                  addonAfter={
-                    <Tooltip title="Browse for folder">
-                      <FolderOpenOutlined style={browseIconStyle} onClick={() => void browseForDirectory('projectDir')} />
-                    </Tooltip>
-                  }
-                />
-              </Form.Item>
-              <Form.Item
-                label="Include Patterns"
-                name="filesInclude"
-                getValueFromEvent={(e: React.ChangeEvent<HTMLTextAreaElement>) => e.target.value.split('\n').filter(Boolean)}
-                getValueProps={(v: string[]) => ({ value: Array.isArray(v) ? v.join('\n') : '' })}
-              >
-                <Input.TextArea rows={2} placeholder="**/*.sysml" styles={patternTextAreaStyles} />
-              </Form.Item>
-              <Form.Item
-                label="Exclude Patterns"
-                name="filesExclude"
-                getValueFromEvent={(e: React.ChangeEvent<HTMLTextAreaElement>) => e.target.value.split('\n').filter(Boolean)}
-                getValueProps={(v: string[]) => ({ value: Array.isArray(v) ? v.join('\n') : '' })}
-              >
-                <Input.TextArea rows={2} placeholder="**/node_modules/**" styles={patternTextAreaStyles} />
-              </Form.Item>
-              {renderSection('Element Categories', 'Select the SysML element groups included in this import.')}
-              <Form.Item name="elements" noStyle>
-                <div style={categoryGridStyle}>
-                  {([
-                    ['structure',   'Structural Elements'],
-                    ['behavior',    'Behavior / Actions'],
-                    ['features',    'Features'],
-                    ['memberships', 'Memberships'],
-                    ['imports',     'Imports'],
-                  ] as [string, string][]).map(([key, label]) => (
-                    <div key={key} style={categoryRowStyle}>
-                      <Text style={{ fontSize: 12 }}>{label}</Text>
-                      <Form.Item name={['elements', key]} valuePropName="checked" noStyle>
-                        <Switch size="small" />
-                      </Form.Item>
-                    </div>
-                  ))}
-                </div>
-              </Form.Item>
-            </>
-          )}
-
-          {showCgraphConfig && (
-            <>
-              {renderSection('Generator Output', 'Point at a directory the CGraph generator has already produced. The generator is a separate clang-based tool; this importer only reads its output.')}
-              <Form.Item
-                label={pathFieldLabel('CGraph Output Directory')}
-                name="scanResultDir"
-                getValueFromEvent={normalizePathValue('scanResultDir')}
-                rules={[{ required: true, message: 'Select the CGraph generator output directory' }]}
-                extra={<>
-                  <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>Folder holding <code>manifest.json</code>, <code>nodes/</code> and <code>edges/</code>. Absolute, or relative to the workspace root.</Text>
-                  {pathConversionNotice('scanResultDir') && <><br />{pathConversionNotice('scanResultDir')}</>}
-                </>}
-              >
-                <Input
-                  placeholder="../out/cgraph or an absolute path"
-                  styles={pathInputStyles}
-                  addonAfter={
-                    <Tooltip title="Browse for folder">
-                      <FolderOpenOutlined style={browseIconStyle} onClick={() => void browseForDirectory('scanResultDir')} />
-                    </Tooltip>
-                  }
-                />
-              </Form.Item>
-              <Form.Item
-                label={pathFieldLabel('Repository Root')}
-                name="projectDir"
-                getValueFromEvent={normalizePathValue('projectDir')}
-                extra={<>
-                  <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>Optional. The root the generator&apos;s stable paths are relative to — used to open a file from a node, not to find the input.</Text>
-                  {pathConversionNotice('projectDir') && <><br />{pathConversionNotice('projectDir')}</>}
-                </>}
-              >
-                <Input
-                  placeholder="../src or an absolute path"
-                  styles={pathInputStyles}
-                  addonAfter={
-                    <Tooltip title="Browse for folder">
-                      <FolderOpenOutlined style={browseIconStyle} onClick={() => void browseForDirectory('projectDir')} />
-                    </Tooltip>
-                  }
-                />
-              </Form.Item>
-              {renderSection('Element Groups', 'Select which parts of the code graph to import. A relationship is imported only when both of its endpoint concepts are selected.')}
-              <Form.Item name="elements" noStyle>
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {CGRAPH_ELEMENT_FIELDS.map(([key, label, hint]) => (
-                    <div key={key} style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
-                      <div style={{ minWidth: 0 }}>
-                        <Text style={{ fontSize: 12, display: 'block' }}>{label}</Text>
-                        <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>{hint}</Text>
-                      </div>
-                      <Form.Item name={['elements', key]} valuePropName="checked" noStyle>
-                        <Switch size="small" />
-                      </Form.Item>
-                    </div>
-                  ))}
-                </div>
-              </Form.Item>
-            </>
-          )}
-
-          {!showArxmlConfig && !showSysmlConfig && !showSphinxNeedsConfig && !showSysmlTextualConfig && !showCgraphConfig && (
-            <Alert
-              type="info"
-              showIcon
-              message="Generic importer configuration"
-              description="This importer exposes only the shared identity fields in the current UI."
+          {formSchema ? (
+            <ImporterConfigForm
+              schema={formSchema}
+              values={watchedValues}
+              formDisabled={formDisabled}
+              renderSection={renderSection}
+              pathFieldLabel={pathFieldLabel}
+              normalizePathValue={normalizePathValue}
+              pathConversionNotice={pathConversionNotice}
+              onBrowseDirectory={(field) => void browseForDirectory(field)}
             />
+          ) : config.readOnlyReason ? (
+            <div>
+              <Text type="secondary">Saved properties (no saved configuration schema is available)</Text>
+              <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(config.properties, null, 2)}</pre>
+            </div>
+          ) : describeError ? (
+            <Alert
+              type="warning"
+              showIcon
+              message="Importer not available"
+              description={`No configuration schema for source type "${watchedSourceType || 'unknown'}": ${String(describeError)}`}
+            />
+          ) : (
+            <Spin size="small" style={{ display: 'block', margin: '16px auto' }} />
           )}
         </Form>
 

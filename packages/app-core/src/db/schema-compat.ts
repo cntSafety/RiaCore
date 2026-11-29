@@ -74,16 +74,10 @@ import { SCHEMA_VERSION } from './schema.js';
 /**
  * The oldest `manifest.schema_version` the current loader can read.
  *
- * `1.5.0` because that is the release that made `manifest.namespaces[]` the sole
- * authority for namespace identity. `assertManifestNamespaceIdentity` requires
- * those fields on every entry and has no fallback, so a 1.4.x or older manifest
- * cannot complete a load regardless of what this constant says. Claiming a lower
- * floor would be a promise no code keeps.
- *
- * Raise this when a format change makes an older layout genuinely unreadable;
- * lower it only together with loader support and a fixture at that version.
+ * 2.0.0 is the first version of this generation. The floor can stay here as
+ * later 2.x versions are added if they can still read 2.0.0 snapshots.
  */
-export const MIN_READABLE_SCHEMA_VERSION = '1.5.0';
+export const MIN_READABLE_SCHEMA_VERSION = '2.0.0';
 
 /** Why a snapshot's declared schema version is refused. */
 export type SchemaIncompatibilityReason =
@@ -160,7 +154,7 @@ function majorOf(version: string): number {
  *
  * The order of the four tests is load-bearing. `malformed` comes first because
  * every later test needs a parsed version. `different_major` comes before
- * `newer`/`below_floor` so that a `2.0.0` or a `0.9.0` is reported as a
+ * `newer`/`below_floor` so that a `3.0.0` or a `1.8.0` is reported as a
  * generation difference — the thing a user can act on — rather than as a
  * near-miss on a bound.
  */
@@ -182,14 +176,12 @@ export function classifySchemaCompatibility(version: unknown): SchemaCompatibili
   const declared = parsed.join('.');
 
   if (parsed[0] !== majorOf(SCHEMA_VERSION)) {
-    const direction = parsed[0] > majorOf(SCHEMA_VERSION) ? 'newer' : 'older';
     return {
       kind: 'incompatible',
       reason: 'different_major',
       version: declared,
       summary:
-        `this workspace was written at schema ${declared}, a ${direction} generation than ` +
-        `this RiaCore supports (${SCHEMA_VERSION})`,
+        `This workspace uses schema ${declared}. This RiaCore supports workspace schema ${SCHEMA_VERSION}`,
     };
   }
 
@@ -215,16 +207,14 @@ export function classifySchemaCompatibility(version: unknown): SchemaCompatibili
     };
   }
 
-  return { kind: 'supported', exact: declared === SCHEMA_VERSION, version: declared };
+  return { kind: 'supported', exact: compareSchemaVersions(declared, SCHEMA_VERSION) === 0, version: declared };
 }
 
 /**
  * The user-facing text for a refused schema version.
  *
- * Exported so the wording lives in one place: the workspace service puts it on
- * `lifecycleWarning`, the persistor puts it in the thrown error, and the tests
- * assert the two claims it has to make — the cause, and the recovery that
- * actually applies to that cause.
+ * Shared by workspace open, synchronization diagnostics, and direct snapshot
+ * load. State the two versions and how to access an incompatible workspace.
  *
  * The recovery differs by reason and that distinction is the point. "Update
  * RiaCore" is useless advice for a snapshot that is too OLD, and "restore from
@@ -241,11 +231,11 @@ export function describeIncompatibleSchema(
           `this workspace.`
         );
       case 'different_major':
-        return (
-          `Schema ${incompatibility.version} belongs to a different generation of RiaCore, whose ` +
-          `queries, views and exporters this build does not implement. Use a RiaCore built for ` +
-          `schema ${incompatibility.version} to open this workspace.`
-        );
+        if (compareSchemaVersions(incompatibility.version, SCHEMA_VERSION) < 0) {
+          return `This workspace requires migration before it can open in this version. ` +
+            `Use a RiaCore version that supports schema ${incompatibility.version} to access the original.`;
+        }
+        return `Use a newer RiaCore version that supports schema ${incompatibility.version} to open this workspace.`;
       case 'below_floor':
         return (
           `Open it with a RiaCore that still supports schema ${incompatibility.version} and save ` +
@@ -259,9 +249,5 @@ export function describeIncompatibleSchema(
     }
   })();
 
-  return (
-    `${incompatibility.summary}. Nothing has been read from or written to ria-data/, so the ` +
-    `snapshot on disk is untouched. ${recovery} Saves are refused while this workspace is open, ` +
-    `so an incompatible snapshot cannot be overwritten by accident.`
-  );
+  return `${incompatibility.summary}. The snapshot was left unchanged. ${recovery}`;
 }

@@ -1,0 +1,82 @@
+{
+  "configVersion": 1,
+  "groups": [
+    {
+      "id": "source",
+      "title": "Source Files",
+      "description": "Choose the folder holding the .sysml files and control the recursive scan."
+    },
+    {
+      "id": "elements",
+      "title": "Element Categories",
+      "description": "Select the SysML element groups included in this import."
+    }
+  ],
+  "properties": [
+    {
+      "key": "project_dir",
+      "label": "Source Directory",
+      "type": "path",
+      "kind": "directory",
+      "required": true,
+      "requiredMessage": "Select the folder containing .sysml files",
+      "description": "Folder scanned recursively for *.sysml files. Absolute, or relative to the workspace root.",
+      "group": "source",
+      "order": 10,
+      "placeholder": "../sources/sysml or an absolute path",
+      "mustExist": true
+    },
+    {
+      "key": "files_include",
+      "label": "Include Patterns",
+      "type": "globList",
+      "group": "source",
+      "order": 20,
+      "placeholder": "**/*.sysml",
+      "matchUnder": "project_dir",
+      "mustMatch": true,
+      "extensions": [
+        ".sysml"
+      ],
+      "excludedBy": "files_exclude"
+    },
+    {
+      "key": "files_exclude",
+      "label": "Exclude Patterns",
+      "type": "globList",
+      "group": "source",
+      "order": 30,
+      "placeholder": "**/node_modules/**",
+      "matchUnder": "project_dir"
+    },
+    {
+      "key": "elements",
+      "label": "Element Categories",
+      "type": "multiEnum",
+      "group": "elements",
+      "order": 10,
+      "options": [
+        {
+          "value": "structure",
+          "label": "Structural Elements"
+        },
+        {
+          "value": "behavior",
+          "label": "Behavior / Actions"
+        },
+        {
+          "value": "features",
+          "label": "Features"
+        },
+        {
+          "value": "memberships",
+          "label": "Memberships"
+        },
+        {
+          "value": "imports",
+          "label": "Imports"
+        }
+      ]
+    }
+  ]
+}

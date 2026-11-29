@@ -17,6 +17,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { SafetyInputError } from './safety-input-error.js';
+import { isSafetyChannel, validateSafetyPayload } from '@riacore/app-contracts';
 import type { ServiceDependencies } from '../dispatch/types.js';
 import { createCommandDispatcher } from '../dispatch/command-dispatcher.js';
 import { createInstanceService } from '../namespaces/instance-service.js';
@@ -27,6 +29,7 @@ import { verifySafetySnapshot } from '../persistor/verify-safety-snapshot.js';
 import { assertNoSnapshotDrift, clearBaseline, stampBaseline } from '../workspace/snapshot-baseline.js';
 import { readSafetyRequestReceipt, requestDigest, requestKey } from './request-receipts.js';
 import type { IDbModule } from '../db/db-module.js';
+import { REVISION_OWNER, dbModuleOwner } from '../db/exclusive-scope.js';
 
 export interface SafetyOperation { id?: string; channel: string; payload?: Record<string, unknown> }
 export interface SafetyOperationResult { index: number; id?: string; channel: string; result: unknown }
@@ -36,6 +39,8 @@ export interface SafetyRequestResult {
   changesCommitted?: boolean;
   results?: SafetyOperationResult[];
   error?: { code: string; message: string; operationId?: string; index?: number };
+  /** Problems after the commit point. They never change the saved outcome. */
+  warnings?: { code: string; message: string }[];
 }
 // All current safety graph handlers use only dbModule, instanceService and
 // safetyCommands. Filesystem report exports are deliberately outside this scope.
@@ -107,6 +112,7 @@ export const atomicSafetyChannels: readonly string[] = [
   'safety.linkDirectRequirementToFm',
   'safety.unlinkDirectRequirementFromFm',
   'safety.getDirectRequirementsForFm',
+  'safety.listImportedRequirementSources',
   'safety.searchRequirementsAcrossNamespaces',
   'safety.getNotesForFm',
   'safety.createNoteForFm',
@@ -151,15 +157,19 @@ export function resolveSafetyRefs(value: unknown, captured: Map<string, unknown>
   }
   return Object.fromEntries(Object.entries(object).map(([key, item]) => [key, resolveSafetyRefs(item, captured)]));
 }
-function validateNodeIds(payload: Record<string, unknown>, allowRefs: boolean): void {
-  for (const [field, value] of Object.entries(payload)) {
-    if (value === undefined) continue;
-    if (field === 'nodeId' || field.endsWith('NodeId')) {
-      if (allowRefs && value && typeof value === 'object' && Object.hasOwn(value, '$ref')) continue;
-      if (!Number.isSafeInteger(value) || Number(value) < 0) throw new Error(`${field} must be a nonnegative integer resolved in this workspace`);
-    }
+class InvalidOperation extends Error {
+  constructor(readonly index: number, readonly operationId: string | undefined, message: string) {
+    super(message);
   }
 }
+
+export function invalidSafetyRequest(error: unknown): SafetyRequestResult {
+  return { schemaVersion: 1, ok: false, changesCommitted: false, error: {
+    code: 'INVALID_REQUEST', message: error instanceof Error ? error.message : String(error),
+    ...(error instanceof InvalidOperation ? { index: error.index, operationId: error.operationId } : {}),
+  } };
+}
+
 export function validateSafetyOperations(operations: SafetyOperation[]): void {
   if (!Array.isArray(operations)) throw new Error('Batch must be an array of operations');
   const ids = new Set<string>();
@@ -168,18 +178,38 @@ export function validateSafetyOperations(operations: SafetyOperation[]): void {
     if (Array.isArray(value)) { value.forEach(refs); return; }
     const item = value as Record<string, unknown>;
     if (Object.hasOwn(item, '$ref')) {
+      const extra = Object.keys(item).find(key => key !== '$ref' && key !== 'path');
+      if (extra !== undefined) throw new Error(`Unknown reference field: ${extra}`);
       if (typeof item.$ref !== 'string' || !ids.has(item.$ref)) throw new Error(`Unknown or forward $ref: ${String(item.$ref)}`);
       if (item.path !== undefined && (typeof item.path !== 'string' || !item.path)) throw new Error('Reference path must be a nonempty string');
     } else Object.values(item).forEach(refs);
   }
-  for (const op of operations) {
-    if (!op || !supported.has(op.channel)) throw new Error(`Unsupported atomic safety channel: ${op?.channel}`);
-    if (op.payload !== undefined && (!op.payload || typeof op.payload !== 'object' || Array.isArray(op.payload))) throw new Error('Operation payload must be an object');
-    if (op.id !== undefined && (typeof op.id !== 'string' || !op.id.trim() || ids.has(op.id))) throw new Error(`Invalid or duplicate operation id: ${String(op.id)}`);
-    validateNodeIds(op.payload ?? {}, true);
-    refs(op.payload);
-    if (op.id) ids.add(op.id);
+  for (const [index, op] of operations.entries()) {
+    try {
+      if (!op || !isSafetyChannel(op.channel) || !supported.has(op.channel)) throw new Error(`Unsupported atomic safety channel: ${op?.channel}`);
+      if (op.payload !== undefined && (!op.payload || typeof op.payload !== 'object' || Array.isArray(op.payload))) throw new Error('Operation payload must be an object');
+      if (op.id !== undefined && (typeof op.id !== 'string' || !op.id.trim() || ids.has(op.id))) throw new Error(`Invalid or duplicate operation id: ${String(op.id)}`);
+      const extra = Object.keys(op).find(key => !['id', 'channel', 'payload'].includes(key));
+      if (extra !== undefined) throw new Error(`Unknown operation field: ${extra}`);
+      validateSafetyPayload(op.channel, op.payload ?? {}, true);
+      refs(op.payload);
+      if (op.id) ids.add(op.id);
+    } catch (error) {
+      throw new InvalidOperation(index, op?.id, error instanceof Error ? error.message : String(error));
+    }
   }
+}
+
+/** Existing receipts describe an already committed request, including requests from older versions. */
+export function preflightSafetyRequest(workingDir: string, operations: SafetyOperation[], requestId?: string): SafetyRequestResult | undefined {
+  if (requestId !== undefined) {
+    const receipt = readSafetyRequestReceipt(workingDir, requestId);
+    if (receipt) {
+      if (receipt.digest !== requestDigest(operations)) throw new Error('Request ID was already used with different operations');
+      return receipt.result;
+    }
+  }
+  validateSafetyOperations(operations);
 }
 
 /** Caller owns readiness and final close. No auto-save is scheduled in this scope.
@@ -188,16 +218,10 @@ export async function runSafetyRequest(
   deps: ServiceDependencies, workingDir: string, operations: SafetyOperation[], options: { requestId?: string } = {},
 ): Promise<SafetyRequestResult> {
   try {
-    validateSafetyOperations(operations);
-    if (options.requestId !== undefined) {
-      const receipt = readSafetyRequestReceipt(workingDir, options.requestId);
-      if (receipt) {
-        if (receipt.digest !== requestDigest(operations)) throw new Error('Request ID was already used with different operations');
-        return receipt.result;
-      }
-    }
+    const replay = preflightSafetyRequest(workingDir, operations, options.requestId);
+    if (replay) return replay;
   }
-  catch (err) { return { schemaVersion: 1, ok: false, changesCommitted: false, error: { code: 'INVALID_REQUEST', message: String(err instanceof Error ? err.message : err) } }; }
+  catch (err) { return invalidSafetyRequest(err); }
   const dispatcher = createCommandDispatcher();
   const mutates = operations.some(op => !!dispatcher.getChannelMeta(op.channel)?.mutates);
   const results: SafetyOperationResult[] = [];
@@ -220,14 +244,17 @@ export async function runSafetyRequest(
       publication = beginAtomicPublication(workingDir);
       tx = await deps.dbModule.beginTransaction();
     }
-    const db: IDbModule = tx ? { ...deps.dbModule, runQuery: (query, params) => tx!.runQuery(query, params), beginTransaction: undefined } : deps.dbModule;
+    // The transaction facade stands for its DB module (REVISION_OWNER): the
+    // category link policy mode and the workspace revision are keyed by it.
+    const db: IDbModule = tx
+      ? { ...deps.dbModule, [REVISION_OWNER]: dbModuleOwner(deps.dbModule), runQuery: (query, params) => tx!.runQuery(query, params), beginTransaction: undefined, runExclusive: undefined } as IDbModule
+      : deps.dbModule;
     const instances = createInstanceService(db);
     const scoped: ServiceDependencies = { ...deps, dbModule: db, autoSave: undefined, instanceService: instances,
       safetyCommands: createSafetyCommands(instances, db, { transactionBound: !!tx }) };
     for (; index < operations.length; index++) {
       const op = operations[index];
       const payload = resolveSafetyRefs(op.payload ?? {}, captured) as Record<string, unknown>;
-      validateNodeIds(payload, false);
       let result: unknown = await dispatcher.dispatch(op.channel as never, payload as never, scoped);
       // Create outputs retain node_id for in-session references, and expose the
       // durable UUID for subsequent processes. A create without identity fails.
@@ -256,9 +283,28 @@ export async function runSafetyRequest(
         version: 1, key: requestKey(options.requestId), digest: requestDigest(operations),
         result: { schemaVersion: 1, ok: true, changesCommitted: true, results },
       }); committed = true;
-      stampBaseline(workingDir, undefined, { reason: 'store' });
-      deps.workspaceService.notifyStoreCompleted();
-      publication.finish();
+      // The outcome is settled: DB committed, snapshot published, receipt
+      // journaled. Cleanup failures below must not reach the recovery path,
+      // which would close the session and quarantine a consistent cache.
+      const warnings: NonNullable<SafetyRequestResult['warnings']> = [];
+      const settle = (code: string, step: () => void) => {
+        try { step(); }
+        catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          warnings.push({ code, message });
+          logger.warn(`[safety-request] post-commit ${code}: ${message}`, { workingDir, requestId: options.requestId });
+        }
+      };
+      settle('BASELINE_FAILED', () => stampBaseline(workingDir, undefined, { reason: 'store' }));
+      settle('NOTIFY_FAILED', () => deps.workspaceService.notifyStoreCompleted());
+      const committedPublication = publication;
+      settle('CLEANUP_INCOMPLETE', () => {
+        try { committedPublication.finish(); }
+        catch (err) {
+          throw new Error(`${err instanceof Error ? err.message : String(err)}; the changes are saved; the next workspace open completes the cleanup and may rebuild the graph cache from the snapshot`);
+        }
+      });
+      if (warnings.length) return { schemaVersion: 1, ok: true, changesCommitted: true, results, warnings };
     }
     return { schemaVersion: 1, ok: true, changesCommitted: mutates, results };
   } catch (err) {
@@ -277,8 +323,9 @@ export async function runSafetyRequest(
       changesCommitted = committed ? true : undefined;
       message += `; recovery required: ${String(recoveryError instanceof Error ? recoveryError.message : recoveryError)}`;
     }
+    const code = err instanceof SafetyInputError ? err.code : `${phase.toUpperCase()}_FAILED`;
     return { schemaVersion: 1, ok: false, changesCommitted, error: {
-      code: changesCommitted === undefined ? 'OUTCOME_UNKNOWN' : `${phase.toUpperCase()}_FAILED`, message,
+      code: changesCommitted === undefined ? 'OUTCOME_UNKNOWN' : code, message,
       ...(phase === 'execute' ? { index, operationId: operations[index]?.id } : {}),
     } };
   } finally {

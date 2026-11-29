@@ -25,7 +25,7 @@
 
 import { importerAssetPath } from '@riacore/importer-sdk';
 import type { ImporterDescriptor } from '@riacore/importer-sdk';
-import { createSnRuntime } from './sn-runtime.js';
+import { snImporter } from './sn-runtime.js';
 import type { SnImportConfig } from './config-loader.js';
 import { resolveNeedsFile } from './config-loader.js';
 import { parseNeedsFile } from './sn-parser.js';
@@ -41,15 +41,16 @@ export const snImporterDescriptor: ImporterDescriptor = {
   sourceType: 'sphinx_needs_json',
   metamodelPath,
   configTemplatePath,
-  createRuntime: () => createSnRuntime(),
 };
 
 export function buildDynamicSchemaForConfig(
   config: SnImportConfig,
   projectDir: string,
   workspaceRoot: string,
+  /** `needs_file`, already resolved to an absolute path by the core. */
+  needsFile?: string,
 ): ReturnType<typeof buildSchemaFromModel> {
-  const needsFilePath = resolveNeedsFile(config, projectDir, workspaceRoot);
+  const needsFilePath = resolveNeedsFile(config, projectDir, needsFile);
   const model = parseNeedsFile(needsFilePath, config.version);
   // workspaceRoot is forwarded so the generated schema description names the
   // needs file relative to the workspace. The description is persisted into
@@ -60,7 +61,10 @@ export function buildDynamicSchemaForConfig(
 
 export { computeDynamicMetamodelName };
 
-export type { ImporterDescriptor, ImporterRuntime, ImporterContext, ImporterResult } from '@riacore/importer-sdk';
+export type { ImporterDescriptor } from '@riacore/importer-sdk';
+
+/** The importer definition (`ria-importer/1`), served by the SDK harness. */
+export { snImporter };
 export { loadSchema, registerMetamodelFromSchema } from './metamodel-loader.js';
 export type { LinkMLSchema, LinkMLClass, LinkMLSlot, RegisterMetamodelFn } from './metamodel-loader.js';
 export { loadImportConfig, resolveFiles, resolveNeedsFile } from './config-loader.js';

@@ -30,9 +30,10 @@ You do not need to build anything to try RiaCore. Prebuilt applications are publ
 [Releases section](https://github.com/cntSafety/RiaCore/releases) of the main repository:
 
 - **Windows 10 or 11 (x64)** — installer, plus a portable version that runs without installing. Windows 7, 8, 8.1 and 32-bit Windows are unsupported; there is no native Windows ARM64 build.
-- **macOS Tahoe 26.0 or later (Apple Silicon)** — `.dmg`. The bundled LadybugDB native module requires macOS 26.0; Intel Macs are unsupported.
+- **macOS Tahoe 26.0 or later (Apple Silicon)** — `.dmg`
 - **Linux** — `.AppImage`
 
+Each desktop package includes the RiaGraph Node.js binding for its platform.
 The Windows installer and portable app bundle the Microsoft Visual C++ runtime used by the database module. No separate Visual C++ Redistributable installation is required.
 
 Grab the package for your platform, start the app, and continue with
@@ -85,15 +86,14 @@ responsibility of the using project.
 
 For a given working directory:
 
-- `db/` — the embedded KuzuDB graph database, created automatically on first use
+- `db.riag` and `db.riag.wal` — the embedded RiaGraph database and its write-ahead log
 - `ria-config/` — importer configuration
 - `ria-data/` — git-friendly JSON export of the graph, written when you store the database
 - `logs/` — log output
 
 > **⚠️ Keep the database and logs out of git.** `ria-data/` is the versioned artifact — the full graph
-> state lives in those JSON files and can be restored into a fresh database at any time. The `db/`
-> directory is a regenerable binary cache, and logs are runtime noise; committing either bloats the
-> repository and produces meaningless diffs. Add this to the `.gitignore` of your workspace repository:
+> state lives in those JSON files and can be restored into a fresh database. Add the
+> local database and logs to the `.gitignore` of your workspace repository:
 >
 > ```gitignore
 > # Logs
@@ -101,6 +101,8 @@ For a given working directory:
 > logs/
 >
 > # Database files
+> db.riag
+> db.riag.wal
 > db
 > db.wal
 > *.db
@@ -149,11 +151,20 @@ prebuilt application from the [Releases section](https://github.com/cntSafety/Ri
 
 ### Setup
 
+From the repository root or the extracted source directory, run:
+
 ```bash
-cd RiaCoreDev
-pnpm install
+pnpm install --frozen-lockfile
+pnpm riagraph:fetch
 pnpm build
 ```
+
+`pnpm install --frozen-lockfile` installs the workspace dependencies pinned in
+`pnpm-lock.yaml`. The separate `pnpm riagraph:fetch` step downloads the
+platform-specific Node.js binding pinned in
+[`apps/desktop-host/riagraph.lock.json`](apps/desktop-host/riagraph.lock.json)
+from GitHub Releases and verifies its SHA-256 checksum. The download works
+without GitHub credentials.
 
 > **⚠️ Git binary for packaging:** The `pnpm install` step downloads a bundled git binary via the `dugite` package (used by `@riacore/git-service`). If the download fails (e.g. due to a corporate proxy or TLS certificate issue with error `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`), the app will not work — both in packaged builds and during local development. To fix this, either set `NODE_EXTRA_CA_CERTS` to your corporate CA certificate before running `pnpm install`, or manually download the dugite-native release from [GitHub](https://github.com/desktop/dugite-native/releases) and extract it into `node_modules/.pnpm/dugite@2.7.1/node_modules/dugite/git/`.
 
@@ -179,7 +190,7 @@ Current release target matrix:
 - macOS arm64
 - Linux x64
 
-The packaged desktop app bundles a platform-specific Node sidecar because the LadybugDB-backed worker must run under standard Node.js rather than Electron's ABI-modified runtime.
+The packaged desktop app bundles a platform-specific Node sidecar. Its worker loads the RiaGraph binding in that Node.js process.
 
 On macOS, an `afterPack` hook copies non-system native library dependencies into the app and rewrites their load paths before signing. Package validation checks native dependency paths and signatures, enforces the macOS 26.0 minimum, and runs an in-memory database query using the bundled Node runtime on every platform. A clean-machine smoke test is still needed to verify feature-specific dependencies loaded dynamically.
 
@@ -189,15 +200,7 @@ Windows distributors must use a validly licensed Visual Studio or Build Tools in
 
 License collection runs during staging and again after electron-builder assembles the final package. Release validation rejects missing license entries, altered or missing license texts, unreviewed npm license declarations, and native component versions outside the reviewed inventory in `apps/desktop-host/build/third-party/`. Update version-specific upstream evidence when these dependencies change. Archives that declare MIT but omit a separate license file retain the publisher's declaration and author metadata alongside canonical license terms; the collector never invents copyright years or assumes a license for undeclared packages. The spreadsheet ZIP reader's legacy `buffers` dependency is therefore mapped to the explicitly MIT-licensed `node-buffers` fork.
 
-From the extracted source or repository root, fetch the pinned RiaGraph binding
-for your platform. This downloads a public release and verifies its checksums;
-no private repository access or token is required:
-
-```bash
-pnpm riagraph:fetch
-```
-
-Then run the package command for your platform:
+After completing [Setup](#setup), run the package command for your platform:
 
 ```bash
 pnpm package:desktop:win

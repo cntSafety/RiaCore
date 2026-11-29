@@ -17,11 +17,13 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { useTreeElementSearch } from '../hooks/useScopedElementSearch';
 import { Tree, Empty, Spin, AutoComplete, Input } from 'antd';
 import { useState, useCallback, createElement, useEffect, useReducer, useMemo, useRef, useImperativeHandle, forwardRef } from 'react';
 import type { DataNode, EventDataNode } from 'antd/es/tree';
 import { useImportedNamespaces } from '../hooks/useTreeQueries';
-import { getNodeDecoration } from '../config/nodeTypeConfig';
+import { getNodeDecoration, type NodeDecoration } from '../config/nodeTypeConfig';
+import { useImporterConceptDecorations } from '../hooks/useTreeDecorations';
 import { api } from '../../../../../api/riacore';
 import type { SelectedTreeElement } from '../types';
 import type { ConceptInstanceData, TreeChildNode, SearchResultNode } from '@riacore/app-contracts';
@@ -123,9 +125,9 @@ function toMalfunctionRecord(fm: ConceptInstanceData, parentKey: string): TreeNo
   };
 }
 
-/** Build an icon ReactNode for a concept string. */
-function buildIcon(concept: string): React.ReactNode {
-  const decoration = getNodeDecoration(concept);
+/** Build an icon ReactNode for a concept string, decorated from importer package data. */
+function buildIcon(concept: string, overlay?: Record<string, NodeDecoration>): React.ReactNode {
+  const decoration = getNodeDecoration(concept, overlay);
   return createElement(decoration.icon, { style: { color: decoration.color } } as Record<string, unknown>);
 }
 
@@ -245,10 +247,11 @@ export const ImportedTreePanel = forwardRef<ImportedTreePanelHandle, ImportedTre
   }, [safetyNamespace, setSafetyTreeState, state.expandedKeys, state.selectedKey, state.nodesByKey]);
 
   // Derive the nested Ant Design tree data from the normalized store
+  const conceptDecorations = useImporterConceptDecorations();
   const treeData = useMemo(
     () => {
       const stopTimer = treeDebug.startTimer('deriveAntTreeData');
-      const { nodes, anomalyCount } = deriveAntTreeData(state, buildIcon);
+      const { nodes, anomalyCount } = deriveAntTreeData(state, (concept) => buildIcon(concept, conceptDecorations));
       const data = nodes as unknown as SafetyTreeNode[];
       treeDebug.debug('deriveAntTreeData complete', {
         rootNodes: data.length,
@@ -260,7 +263,7 @@ export const ImportedTreePanel = forwardRef<ImportedTreePanelHandle, ImportedTre
       stopTimer();
       return data;
     },
-    [state],
+    [state, conceptDecorations],
   );
 
   // Derive arrays for Ant Design controlled props
@@ -407,10 +410,7 @@ export const ImportedTreePanel = forwardRef<ImportedTreePanelHandle, ImportedTre
   }, []);
 
   // Search state and handlers (declared after refreshNode to avoid forward reference)
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<SearchResultNode[]>([]);
-  const [searchLoading, setSearchLoading] = useState(false);
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { searchQuery, setSearchQuery, searchResults, searchLoading } = useTreeElementSearch(safetyNamespace || undefined, targetNamespace);
 
   // ---------------------------------------------------------------------------
   // Shared navigation helper — used by both search and navigateToNode
@@ -649,30 +649,9 @@ export const ImportedTreePanel = forwardRef<ImportedTreePanelHandle, ImportedTre
     },
   }), [state.nodesByKey, navigateToTreeNode]);
 
-  const handleSearchChange = useCallback((value: string) => {
-    setSearchQuery(value);
-    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
-    if (value.length < 2) {
-      setSearchResults([]);
-      return;
-    }
-    searchTimerRef.current = setTimeout(async () => {
-      setSearchLoading(true);
-      try {
-        const result = await api.namespaces.search(value, 0, 50);
-        setSearchResults(result.results);
-      } catch {
-        setSearchResults([]);
-      } finally {
-        setSearchLoading(false);
-      }
-    }, 300);
-  }, []);
-
   const handleSearchResultSelect = useCallback(async (_value: string, option: { result: SearchResultNode }) => {
     const result = option.result;
     setSearchQuery('');
-    setSearchResults([]);
 
     // Delegate to the shared navigation helper, passing the pre-resolved
     // ancestorPath and crossNsTarget from the search result.
@@ -939,7 +918,7 @@ export const ImportedTreePanel = forwardRef<ImportedTreePanelHandle, ImportedTre
       <div style={{ padding: '4px 8px 4px' }}>
         <AutoComplete
           value={searchQuery}
-          onChange={handleSearchChange}
+          onChange={setSearchQuery}
           options={searchResults.map((r) => {
             const AUTHORED_TYPES = new Set(['malfunction', 'safety-note', 'safety-task', 'requirement', 'review-item']);
             const isOrphan = AUTHORED_TYPES.has(r.nodeType)

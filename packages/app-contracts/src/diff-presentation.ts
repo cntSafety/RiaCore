@@ -171,8 +171,10 @@ export const attributeKeyLabels: Record<string, string> = {
 
 export const relationshipTypeLabels: Record<string, string> = {
   has_safety_tasks:               'Linked Safety Task',
-  has_safety_requirements:        'Linked Requirement',
-  has_direct_requirements:        'Direct Requirement Link',
+  has_safety_requirements:        'Potentially Violated Requirement',
+  has_direct_requirements:        'Imported Potentially Violated Requirement',
+  has_risk_reduction_requirement_internal: 'Risk Reduction Requirement',
+  has_risk_reduction_requirement_external: 'Imported Risk Reduction Requirement',
   propagates_to:                  'Propagates To',
   has_notes:                      'Note Attached',
   has_tag:                        'Tag Attached / Removed',

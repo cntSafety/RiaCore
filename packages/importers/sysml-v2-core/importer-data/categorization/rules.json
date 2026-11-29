@@ -1,0 +1,982 @@
+{
+  "ucm": ">=0.1.0 <0.2.0",
+  "metamodel": {
+    "name": "SysMLv2",
+    "versions": [
+      1
+    ]
+  },
+  "concepts": [
+    {
+      "id": "package",
+      "match": {
+        "concept": "package",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Container"
+      ]
+    },
+    {
+      "id": "namespace",
+      "match": {
+        "concept": "namespace"
+      },
+      "assign": [
+        "ucm:Container"
+      ]
+    },
+    {
+      "id": "part-definition",
+      "match": {
+        "concept": "part_definition"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "part-usage",
+      "match": {
+        "concept": "part_usage"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "port-definition",
+      "match": {
+        "concept": "port_definition"
+      },
+      "assign": [
+        "ucm:Port"
+      ]
+    },
+    {
+      "id": "port-usage",
+      "match": {
+        "concept": "port_usage"
+      },
+      "assign": [
+        "ucm:Port"
+      ]
+    },
+    {
+      "id": "interface-definition",
+      "match": {
+        "concept": "interface_definition",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Interface"
+      ],
+      "final": true
+    },
+    {
+      "id": "interface-usage",
+      "match": {
+        "concept": "interface_usage",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Interface"
+      ],
+      "final": true
+    },
+    {
+      "id": "connection-definition",
+      "match": {
+        "concept": "connection_definition",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Connection"
+      ],
+      "final": false
+    },
+    {
+      "id": "connection-usage",
+      "match": {
+        "concept": "connection_usage",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Connection"
+      ],
+      "final": false
+    },
+    {
+      "id": "attribute-definition",
+      "match": {
+        "concept": "attribute_definition"
+      },
+      "assign": [
+        "ucm:DataType"
+      ]
+    },
+    {
+      "id": "enumeration-definition",
+      "match": {
+        "concept": "enumeration_definition"
+      },
+      "assign": [
+        "ucm:DataType"
+      ]
+    },
+    {
+      "id": "attribute-usage",
+      "match": {
+        "concept": "attribute_usage"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "item-definition",
+      "match": {
+        "concept": "item_definition"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "item-usage",
+      "match": {
+        "concept": "item_usage"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "action-definition",
+      "match": {
+        "concept": "action_definition",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "action-usage",
+      "match": {
+        "concept": "action_usage",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Function"
+      ],
+      "final": false,
+      "exclude": [
+        "ucm:State"
+      ]
+    },
+    {
+      "id": "state-definition",
+      "match": {
+        "concept": "state_definition"
+      },
+      "assign": [
+        "ucm:State"
+      ]
+    },
+    {
+      "id": "state-usage",
+      "match": {
+        "concept": "state_usage"
+      },
+      "assign": [
+        "ucm:State"
+      ],
+      "exclude": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "exhibit-state-usage",
+      "match": {
+        "concept": "exhibit_state_usage"
+      },
+      "assign": [
+        "ucm:State"
+      ],
+      "exclude": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "requirement-definition",
+      "match": {
+        "concept": "requirement_definition",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Requirement"
+      ],
+      "final": true
+    },
+    {
+      "id": "requirement-usage",
+      "match": {
+        "concept": "requirement_usage",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Requirement"
+      ],
+      "final": true
+    },
+    {
+      "id": "constraint-definition",
+      "match": {
+        "concept": "constraint_definition",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Specification"
+      ],
+      "final": false,
+      "exclude": [
+        "ucm:Requirement"
+      ]
+    },
+    {
+      "id": "constraint-usage",
+      "match": {
+        "concept": "constraint_usage",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Specification"
+      ],
+      "final": false,
+      "exclude": [
+        "ucm:Requirement"
+      ]
+    },
+    {
+      "id": "comment",
+      "match": {
+        "concept": "comment"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "documentation",
+      "match": {
+        "concept": "documentation"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "data-type",
+      "match": {
+        "concept": "data_type",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:DataType"
+      ]
+    },
+    {
+      "id": "enumeration-usage",
+      "match": {
+        "concept": "enumeration_usage",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "payload-feature",
+      "match": {
+        "concept": "payload_feature",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "flow-end",
+      "match": {
+        "concept": "flow_end",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "association-structure",
+      "match": {
+        "concept": "association_structure"
+      },
+      "assign": [
+        "ucm:Connection"
+      ]
+    },
+    {
+      "id": "succession-as-usage",
+      "match": {
+        "concept": "succession_as_usage"
+      },
+      "assign": [
+        "ucm:Connection"
+      ]
+    },
+    {
+      "id": "occurrence-definition",
+      "match": {
+        "concept": "occurrence_definition"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "occurrence-usage",
+      "match": {
+        "concept": "occurrence_usage"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "individual-definition",
+      "match": {
+        "concept": "individual_definition"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "individual-usage",
+      "match": {
+        "concept": "individual_usage"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "event-occurrence-usage",
+      "match": {
+        "concept": "event_occurrence_usage"
+      },
+      "assign": [
+        "ucm:State"
+      ]
+    },
+    {
+      "id": "calculation-definition",
+      "match": {
+        "concept": "calculation_definition"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "calculation-usage",
+      "match": {
+        "concept": "calculation_usage"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "case-definition",
+      "match": {
+        "concept": "case_definition"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "case-usage",
+      "match": {
+        "concept": "case_usage"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "analysis-case-definition",
+      "match": {
+        "concept": "analysis_case_definition"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "analysis-case-usage",
+      "match": {
+        "concept": "analysis_case_usage"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "verification-case-definition",
+      "match": {
+        "concept": "verification_case_definition"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "verification-case-usage",
+      "match": {
+        "concept": "verification_case_usage"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "use-case-definition",
+      "match": {
+        "concept": "use_case_definition"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "use-case-usage",
+      "match": {
+        "concept": "use_case_usage"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "metadata-definition",
+      "match": {
+        "concept": "metadata_definition"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "metadata-usage",
+      "match": {
+        "concept": "metadata_usage"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "feature",
+      "match": {
+        "concept": "feature"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "reference-usage",
+      "match": {
+        "concept": "reference_usage"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "multiplicity",
+      "match": {
+        "concept": "multiplicity"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "multiplicity-range",
+      "match": {
+        "concept": "multiplicity_range"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "feature-reference-expression",
+      "match": {
+        "concept": "feature_reference_expression"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "feature-chain-expression",
+      "match": {
+        "concept": "feature_chain_expression"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "operator-expression",
+      "match": {
+        "concept": "operator_expression"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "invocation-expression",
+      "match": {
+        "concept": "invocation_expression"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "literal-boolean",
+      "match": {
+        "concept": "literal_boolean"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "literal-integer",
+      "match": {
+        "concept": "literal_integer"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "literal-rational",
+      "match": {
+        "concept": "literal_rational"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "literal-string",
+      "match": {
+        "concept": "literal_string"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "literal-infinity",
+      "match": {
+        "concept": "literal_infinity"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "feature-value",
+      "match": {
+        "concept": "feature_value"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "view-definition",
+      "match": {
+        "concept": "view_definition"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "view-usage",
+      "match": {
+        "concept": "view_usage"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "rendering-definition",
+      "match": {
+        "concept": "rendering_definition"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "rendering-usage",
+      "match": {
+        "concept": "rendering_usage"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "subclassification",
+      "match": {
+        "concept": "subclassification"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "subsetting",
+      "match": {
+        "concept": "subsetting"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "redefinition",
+      "match": {
+        "concept": "redefinition"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "reference-subsetting",
+      "match": {
+        "concept": "reference_subsetting"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "feature-typing",
+      "match": {
+        "concept": "feature_typing"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "feature-inverting",
+      "match": {
+        "concept": "feature_inverting"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "conjugation",
+      "match": {
+        "concept": "conjugation"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "feature-chaining",
+      "match": {
+        "concept": "feature_chaining"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "namespace-import",
+      "match": {
+        "concept": "namespace_import"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "membership",
+      "match": {
+        "concept": "membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "membership-expose",
+      "match": {
+        "concept": "membership_expose"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "membership-import",
+      "match": {
+        "concept": "membership_import"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "owning-membership",
+      "match": {
+        "concept": "owning_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "feature-membership",
+      "match": {
+        "concept": "feature_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "parameter-membership",
+      "match": {
+        "concept": "parameter_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "return-parameter-membership",
+      "match": {
+        "concept": "return_parameter_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "subject-membership",
+      "match": {
+        "concept": "subject_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "end-feature-membership",
+      "match": {
+        "concept": "end_feature_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "objective-membership",
+      "match": {
+        "concept": "objective_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "result-expression-membership",
+      "match": {
+        "concept": "result_expression_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "element-filter-membership",
+      "match": {
+        "concept": "element_filter_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "requirement-constraint-membership",
+      "match": {
+        "concept": "requirement_constraint_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "requirement-verification-membership",
+      "match": {
+        "concept": "requirement_verification_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "transition-feature-membership",
+      "match": {
+        "concept": "transition_feature_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "state-subaction-membership",
+      "match": {
+        "concept": "state_subaction_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "view-rendering-membership",
+      "match": {
+        "concept": "view_rendering_membership"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "containment",
+      "match": {
+        "relationship": "*",
+        "containment": true
+      },
+      "assign": [
+        "ucm:rel.Contains"
+      ]
+    },
+    {
+      "id": "has-type",
+      "match": {
+        "relationship": "has_type"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "has-definition",
+      "match": {
+        "relationship": "has_definition"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "typed-by",
+      "match": {
+        "relationship": "typed_by"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "specializes",
+      "match": {
+        "relationship": "specializes"
+      },
+      "assign": [
+        "ucm:rel.Refines"
+      ]
+    },
+    {
+      "id": "connects",
+      "match": {
+        "relationship": "connects"
+      },
+      "assign": [
+        "ucm:rel.Connects"
+      ]
+    }
+  ],
+  "project": {
+    "name": {
+      "firstOf": [
+        {
+          "attr": "declared_name"
+        },
+        {
+          "attr": "name"
+        },
+        {
+          "concept": true
+        }
+      ]
+    },
+    "qualified_name": {
+      "firstOf": [
+        {
+          "attr": "qualified_name"
+        },
+        {
+          "attr": "stable_path"
+        }
+      ]
+    },
+    "kind": {
+      "concept": true
+    },
+    "identifier": {
+      "attr": "sysml_id"
+    },
+    "description": {
+      "attr": "body"
+    },
+    "direction": {
+      "attr": "direction"
+    }
+  },
+  "unmatched": "ucm:Uncategorized"
+}

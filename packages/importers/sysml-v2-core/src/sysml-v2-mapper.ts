@@ -17,7 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import type { ConceptBatch, RelationshipBatch } from '@riacore/app-contracts';
+import type { ConceptBatch, RelationshipBatch } from '@riacore/importer-sdk';
 import type { SysmlModel, SysmlElementInfo } from './sysml-v2-parser.js';
 
 function compactAttributes(attributes: Record<string, unknown>): Record<string, unknown> {

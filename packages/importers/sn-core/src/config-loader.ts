@@ -18,9 +18,8 @@
  *
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { extname, join, relative, resolve } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
-import { resolveWorkspacePath } from '@riacore/importer-sdk';
 
 export interface SnEnabledCategories {
   concepts: boolean;
@@ -71,8 +70,16 @@ export function loadImportConfig(configPath?: string): SnImportConfig {
     };
   }
 
-  const raw = readFileSync(resolvedPath, 'utf-8');
-  const parsed = parseYaml(raw) ?? {};
+  return configFromLegacyDocument(parseYaml(readFileSync(resolvedPath, 'utf-8')) ?? {});
+}
+
+/**
+ * The defaults `loadImportConfig` applies, for an already parsed flat legacy
+ * YAML document. The run applies them to `RunContext.legacyConfig`, so a
+ * legacy file keeps its former element and file defaults when the core, not
+ * this package, reads the file (plan WP7).
+ */
+export function configFromLegacyDocument(parsed: any): SnImportConfig {
 
   const elements: SnEnabledCategories = { ...DEFAULT_ENABLED_CATEGORIES };
   if (parsed.elements && typeof parsed.elements === 'object') {
@@ -180,26 +187,33 @@ export function resolveFiles(projectDir: string, selection: FileSelection): stri
 }
 
 /**
- * Resolve the needs.json to parse.
+ * Choose the needs.json to parse.
  *
- * `projectDir` must already be absolute. `needs_file` is absolute or relative
- * to the workspace root — never to the config file's location.
+ * Both paths arrive already absolute: `projectDir` and `needsFile` (the
+ * `needs_file` property) are resolved by the core against the workspace root
+ * before the importer runs. This importer does not resolve configuration
+ * paths itself (importer plug-in plan WP2).
  */
 export function resolveNeedsFile(
   config: SnImportConfig,
   projectDir: string,
-  workspaceRoot: string,
+  needsFile?: string,
 ): string {
-  if (config.needs_file && config.needs_file.trim().length > 0) {
-    const explicitPath = resolveWorkspacePath(workspaceRoot, config.needs_file);
-    if (!existsSync(explicitPath)) {
+  if (needsFile && needsFile.trim().length > 0) {
+    if (!isAbsolute(needsFile)) {
+      throw new Error(`The needs file path must be resolved by the host before the import runs: "${needsFile}"`);
+    }
+    if (!existsSync(needsFile)) {
       throw new Error(
-        `The configured needs file was not found at "${explicitPath}". ` +
-        `Check the "needs_file" setting in your import configuration and make sure the file exists. ` +
-        `Relative paths are resolved against the workspace root "${workspaceRoot}".`,
+        `The configured needs file was not found at "${needsFile}". ` +
+        'Check the "needs_file" setting in your import configuration and make sure the file exists. ' +
+        'Relative paths are resolved against the workspace root.',
       );
     }
-    return explicitPath;
+    return needsFile;
+  }
+  if (config.needs_file && config.needs_file.trim().length > 0) {
+    throw new Error('The needs_file setting was not resolved by the host before the import runs.');
   }
 
   const files = resolveFiles(projectDir, config.files).sort();

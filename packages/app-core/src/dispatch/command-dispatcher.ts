@@ -18,6 +18,8 @@
  *
  */
 import type { IpcChannelMap, NamespaceDiffResult, ThreeWayDiffResult } from '@riacore/app-contracts';
+import { findReservedNamespaceInPayload, isSafetyChannel, reservedNamespaceMessage, validateSafetyPayload } from '@riacore/app-contracts';
+import { advanceWorkspaceRevision } from '../workspace/workspace-revision.js';
 import type { IDbModule } from '../db/db-module.js';
 import type { ServiceDependencies, DispatchContext } from './types.js';
 import type { ChannelMeta, ChannelEntry } from './channel-registry.js';
@@ -32,6 +34,9 @@ import { registerNamespaceChannels } from './handlers/namespace-channels.js';
 import { registerMetamodelChannels } from './handlers/metamodel-channels.js';
 import { registerNamespaceConnectionChannels } from './handlers/namespace-connection-channels.js';
 import { registerCrossNsLinkSettingsChannels } from './handlers/cross-ns-link-settings-channels.js';
+import { registerLinkPolicyChannels } from './handlers/link-policy-channels.js';
+import { registerImporterSettingsChannels } from './handlers/importer-settings-channels.js';
+import { registerImporterVersionChannels } from './handlers/importer-version-channels.js';
 import { registerExportSettingsChannels } from './handlers/export-settings-channels.js';
 import { registerCanvasLayoutChannels } from './handlers/canvas-layout-channels.js';
 import { registerNamespaceMergeChannels } from './handlers/namespace-merge-channels.js';
@@ -83,6 +88,9 @@ export function createCommandDispatcher(): ICommandDispatcher {
   registerMetamodelChannels(reg);
   registerNamespaceConnectionChannels(reg);
   registerCrossNsLinkSettingsChannels(reg);
+  registerLinkPolicyChannels(reg);
+  registerImporterSettingsChannels(reg);
+  registerImporterVersionChannels(reg);
   registerExportSettingsChannels(reg);
   registerCanvasLayoutChannels(reg);
   registerNamespaceMergeChannels(reg);
@@ -236,7 +244,25 @@ export function createCommandDispatcher(): ICommandDispatcher {
         }
       }
 
-      const result = await entry.handler(payload, deps, ctx);
+      // No renderer or CLI request may address a reserved namespace (staging,
+      // retired or Git-update generation, plan WP10) by name. Internal flows
+      // call their services directly and never pass through here.
+      const reserved = findReservedNamespaceInPayload(payload);
+      if (reserved) {
+        throw new Error(`${channel as string}: ${reservedNamespaceMessage(reserved)}`);
+      }
+
+      // A channel with `mutates` metadata commits workspace content, so it
+      // advances the workspace revision (plan WP11). Also when it throws: a
+      // failed handler may have written before it failed, and a spurious
+      // advance only makes a later staleness check ask again.
+      let result: IpcChannelMap[C]['output'];
+      try {
+        if (isSafetyChannel(channel)) validateSafetyPayload(channel, payload);
+        result = await entry.handler(payload, deps, ctx);
+      } finally {
+        if (entry.meta.mutates) advanceWorkspaceRevision(deps.dbModule, channel as string);
+      }
 
       // Post-dispatch side effect: clear containment + hidden caches after state-changing operations
       if (CACHE_INVALIDATING_CHANNELS.has(channel as string)) {
@@ -250,11 +276,12 @@ export function createCommandDispatcher(): ICommandDispatcher {
       // renderer call sites that each had to remember to trigger a save, and it
       // covers the CLI, which has no renderer at all.
       //
-      // Deliberately after the handler resolved: a throwing handler must not
-      // schedule a save. Deliberately not awaited: `markDirty` only arms a timer,
-      // so the response is not delayed by the store.
-      if (entry.meta.mutates) {
-        deps.autoSave?.markDirty(entry.meta.mutates);
+      // Desktop coalesces saves. CLI commands wait for the store before printing a result.
+      if (entry.meta.mutates && deps.autoSave) {
+        deps.autoSave.markDirty(entry.meta.mutates);
+        if (deps.awaitAutoSave && entry.meta.mutates !== 'self') {
+          await deps.autoSave.flush({ requireSuccess: true });
+        }
       }
 
       return result;

@@ -1,0 +1,679 @@
+{
+  "ucm": ">=0.1.0 <0.2.0",
+  "metamodel": {
+    "name": "SW_ARXML",
+    "versions": [
+      1
+    ]
+  },
+  "concepts": [
+    {
+      "id": "swc-type",
+      "match": {
+        "concept": "swc_type",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "swc-prototype",
+      "match": {
+        "concept": "swc_prototype"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "root-swc-prototype",
+      "match": {
+        "concept": "root_swc_prototype"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "system",
+      "match": {
+        "concept": "system"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "ecu-instance",
+      "match": {
+        "concept": "ecu_instance"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "bsw-module-description",
+      "match": {
+        "concept": "bsw_module_description"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "ar-package",
+      "match": {
+        "concept": "ar_package"
+      },
+      "assign": [
+        "ucm:Container"
+      ]
+    },
+    {
+      "id": "swc-internal-behavior",
+      "match": {
+        "concept": "swc_internal_behavior"
+      },
+      "assign": [
+        "ucm:Container"
+      ]
+    },
+    {
+      "id": "bsw-internal-behavior",
+      "match": {
+        "concept": "bsw_internal_behavior"
+      },
+      "assign": [
+        "ucm:Container"
+      ]
+    },
+    {
+      "id": "port-prototype",
+      "match": {
+        "concept": "port_prototype",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Port"
+      ]
+    },
+    {
+      "id": "port-interface",
+      "match": {
+        "concept": "port_interface",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Interface"
+      ]
+    },
+    {
+      "id": "sw-connector",
+      "match": {
+        "concept": "sw_connector",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Connection"
+      ]
+    },
+    {
+      "id": "app-data-type",
+      "match": {
+        "concept": "app_data_type",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:DataType"
+      ]
+    },
+    {
+      "id": "impl-data-type",
+      "match": {
+        "concept": "impl_data_type"
+      },
+      "assign": [
+        "ucm:DataType"
+      ]
+    },
+    {
+      "id": "sw-base-type",
+      "match": {
+        "concept": "sw_base_type"
+      },
+      "assign": [
+        "ucm:DataType"
+      ]
+    },
+    {
+      "id": "variable-data-proto",
+      "match": {
+        "concept": "variable_data_proto"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "impl-data-type-element",
+      "match": {
+        "concept": "impl_data_type_element"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "constant-specification",
+      "match": {
+        "concept": "constant_specification"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "per-instance-memory",
+      "match": {
+        "concept": "per_instance_memory"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "i-signal",
+      "match": {
+        "concept": "i_signal"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "system-signal",
+      "match": {
+        "concept": "system_signal"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "comm-frame",
+      "match": {
+        "concept": "comm_frame",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "i-signal-i-pdu",
+      "match": {
+        "concept": "i_signal_i_pdu"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "cs-operation",
+      "match": {
+        "concept": "cs_operation"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "runnable-entity",
+      "match": {
+        "concept": "runnable_entity"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "bsw-module-entry",
+      "match": {
+        "concept": "bsw_module_entry"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "bsw-entity",
+      "match": {
+        "concept": "bsw_entity"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "mode-declaration-group",
+      "match": {
+        "concept": "mode_declaration_group"
+      },
+      "assign": [
+        "ucm:State"
+      ]
+    },
+    {
+      "id": "ecuc-value-collection",
+      "match": {
+        "concept": "ecuc_value_collection"
+      },
+      "assign": [
+        "ucm:Configuration"
+      ]
+    },
+    {
+      "id": "ecuc-module-config",
+      "match": {
+        "concept": "ecuc_module_config"
+      },
+      "assign": [
+        "ucm:Configuration"
+      ]
+    },
+    {
+      "id": "ecuc-container-value",
+      "match": {
+        "concept": "ecuc_container_value"
+      },
+      "assign": [
+        "ucm:Configuration"
+      ]
+    },
+    {
+      "id": "data-type-mapping-set",
+      "match": {
+        "concept": "data_type_mapping_set"
+      },
+      "assign": [
+        "ucm:Configuration"
+      ]
+    },
+    {
+      "id": "sw-addr-method",
+      "match": {
+        "concept": "sw_addr_method"
+      },
+      "assign": [
+        "ucm:Configuration"
+      ]
+    },
+    {
+      "id": "sr-to-signal-mapping",
+      "match": {
+        "concept": "sr_to_signal_mapping"
+      },
+      "assign": [
+        "ucm:Configuration"
+      ]
+    },
+    {
+      "id": "flat-map",
+      "match": {
+        "concept": "flat_map"
+      },
+      "assign": [
+        "ucm:Configuration"
+      ]
+    },
+    {
+      "id": "flat-instance-descriptor",
+      "match": {
+        "concept": "flat_instance_descriptor"
+      },
+      "assign": [
+        "ucm:Configuration"
+      ]
+    },
+    {
+      "id": "comm-cluster",
+      "match": {
+        "concept": "comm_cluster",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Container"
+      ]
+    },
+    {
+      "id": "i-pdu-group",
+      "match": {
+        "concept": "i_pdu_group"
+      },
+      "assign": [
+        "ucm:Container"
+      ]
+    },
+    {
+      "id": "system-signal-group",
+      "match": {
+        "concept": "system_signal_group"
+      },
+      "assign": [
+        "ucm:Container"
+      ]
+    },
+    {
+      "id": "i-signal-group",
+      "match": {
+        "concept": "i_signal_group"
+      },
+      "assign": [
+        "ucm:Container"
+      ]
+    },
+    {
+      "id": "swc-implementation",
+      "match": {
+        "concept": "swc_implementation"
+      },
+      "assign": [
+        "ucm:Specification"
+      ]
+    },
+    {
+      "id": "compu-method",
+      "match": {
+        "concept": "compu_method"
+      },
+      "assign": [
+        "ucm:Specification"
+      ]
+    },
+    {
+      "id": "data-constr",
+      "match": {
+        "concept": "data_constr"
+      },
+      "assign": [
+        "ucm:Specification"
+      ]
+    },
+    {
+      "id": "unit",
+      "match": {
+        "concept": "unit"
+      },
+      "assign": [
+        "ucm:Specification"
+      ]
+    },
+    {
+      "id": "exclusive-area",
+      "match": {
+        "concept": "exclusive_area"
+      },
+      "assign": [
+        "ucm:Specification"
+      ]
+    },
+    {
+      "id": "swc-event",
+      "match": {
+        "concept": "swc_event",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:Specification"
+      ]
+    },
+    {
+      "id": "lin-sporadic-frame",
+      "match": {
+        "concept": "lin_sporadic_frame"
+      },
+      "assign": [
+        "ucm:Specification"
+      ]
+    },
+    {
+      "id": "p-port-direction",
+      "match": {
+        "concept": "p_port"
+      },
+      "project": {
+        "direction": {
+          "value": "out"
+        }
+      }
+    },
+    {
+      "id": "r-port-direction",
+      "match": {
+        "concept": "r_port"
+      },
+      "project": {
+        "direction": {
+          "value": "in"
+        }
+      }
+    },
+    {
+      "id": "pr-port-direction",
+      "match": {
+        "concept": "pr_port"
+      },
+      "project": {
+        "direction": {
+          "value": "inout"
+        }
+      }
+    }
+  ],
+  "relationships": [
+    {
+      "id": "containment",
+      "match": {
+        "relationship": "*",
+        "containment": true
+      },
+      "assign": [
+        "ucm:rel.Contains"
+      ]
+    },
+    {
+      "id": "typed-by",
+      "match": {
+        "relationship": "typed_by"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "software-composition-tref",
+      "match": {
+        "relationship": "software_composition_tref"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "references-type",
+      "match": {
+        "relationship": "references_type"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "based-on",
+      "match": {
+        "relationship": "based_on"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "typed-by-impl",
+      "match": {
+        "relationship": "typed_by_impl"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "provider-port",
+      "match": {
+        "relationship": "provider_port"
+      },
+      "assign": [
+        "ucm:rel.Connects"
+      ]
+    },
+    {
+      "id": "requester-port",
+      "match": {
+        "relationship": "requester_port"
+      },
+      "assign": [
+        "ucm:rel.Connects"
+      ]
+    },
+    {
+      "id": "inner-port",
+      "match": {
+        "relationship": "inner_port"
+      },
+      "assign": [
+        "ucm:rel.Connects"
+      ]
+    },
+    {
+      "id": "outer-port",
+      "match": {
+        "relationship": "outer_port"
+      },
+      "assign": [
+        "ucm:rel.Connects"
+      ]
+    },
+    {
+      "id": "provides-interface",
+      "match": {
+        "relationship": "provides_interface"
+      },
+      "assign": [
+        "ucm:rel.Connects"
+      ]
+    },
+    {
+      "id": "requires-interface",
+      "match": {
+        "relationship": "requires_interface"
+      },
+      "assign": [
+        "ucm:rel.Connects"
+      ]
+    },
+    {
+      "id": "provides-requires-interface",
+      "match": {
+        "relationship": "provides_requires_interface"
+      },
+      "assign": [
+        "ucm:rel.Connects"
+      ]
+    },
+    {
+      "id": "implements-behavior",
+      "match": {
+        "relationship": "implements_behavior"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "implements-entry",
+      "match": {
+        "relationship": "implements_entry"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "has-compu-method",
+      "match": {
+        "relationship": "has_compu_method"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "has-data-constr",
+      "match": {
+        "relationship": "has_data_constr"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "has-mode-group",
+      "match": {
+        "relationship": "has_mode_group"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "triggers-runnable",
+      "match": {
+        "relationship": "triggers_runnable"
+      },
+      "assign": [
+        "ucm:rel.Call"
+      ]
+    },
+    {
+      "id": "maps-signal",
+      "match": {
+        "relationship": "maps_signal"
+      },
+      "assign": [
+        "ucm:rel.Traces"
+      ]
+    },
+    {
+      "id": "maps-to-system-signal",
+      "match": {
+        "relationship": "maps_to_system_signal"
+      },
+      "assign": [
+        "ucm:rel.Traces"
+      ]
+    }
+  ],
+  "project": {
+    "name": {
+      "attr": "stable_path"
+    },
+    "qualified_name": {
+      "attr": "stable_path"
+    },
+    "kind": {
+      "concept": true
+    }
+  },
+  "unmatched": "ucm:Uncategorized"
+}

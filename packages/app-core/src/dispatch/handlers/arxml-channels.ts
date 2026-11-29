@@ -46,6 +46,13 @@ export const SWC_CONCEPTS = [
 ];
 
 // ── Cypher query constants ───────────────────────────────────────────────────
+//
+// Concept instances carry no `namespace` property: they are members of their
+// namespace's engine namespace (docs/knowledge/persistence/native-namespaces.md).
+// Owner namespace names (`*_owner_namespace`) are joined from the
+// `RIA_UNIV_Namespace` row whose `engine_namespace` is `namespace(owner)`, and
+// the namespace batch queries select connectors of the `$namespace` row's
+// engine namespace, so every query keeps its parameters and column shape.
 
 /**
  * Query 1: Single port — assembly connectors (with nodeId filter)
@@ -76,6 +83,8 @@ MATCH (srcOwner:RIA_UNIV_ConceptInstance) WHERE srcOwner.node_id = sop.source_no
 MATCH (top_:RIA_UNIV_RelationshipInstance)
 WHERE top_.relationship IN ['has_p_port', 'has_r_port', 'has_pr_port'] AND top_.target_node_id = tgt.node_id
 MATCH (tgtOwner:RIA_UNIV_ConceptInstance) WHERE tgtOwner.node_id = top_.source_node_id
+OPTIONAL MATCH (srcOwnerNs:RIA_UNIV_Namespace) WHERE srcOwnerNs.engine_namespace = namespace(srcOwner)
+OPTIONAL MATCH (tgtOwnerNs:RIA_UNIV_Namespace) WHERE tgtOwnerNs.engine_namespace = namespace(tgtOwner)
 OPTIONAL MATCH (srcFm:RIA_UNIV_ConceptInstance)-[srcOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(src)
 WHERE srcOcc.relationship = 'occurs_at' AND srcFm.concept = 'malfunction'
 OPTIONAL MATCH (tgtFm:RIA_UNIV_ConceptInstance)-[tgtOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt)
@@ -90,14 +99,14 @@ RETURN conn.node_id AS connector_node_id,
        src.attributes AS src_port_attrs,
        srcOwner.node_id AS src_owner_node_id,
        srcOwner.concept AS src_owner_concept,
-       srcOwner.namespace AS src_owner_namespace,
+       srcOwnerNs.name AS src_owner_namespace,
        srcOwner.attributes AS src_owner_attrs,
        tgt.node_id AS tgt_port_node_id,
        tgt.concept AS tgt_port_concept,
        tgt.attributes AS tgt_port_attrs,
        tgtOwner.node_id AS tgt_owner_node_id,
        tgtOwner.concept AS tgt_owner_concept,
-       tgtOwner.namespace AS tgt_owner_namespace,
+       tgtOwnerNs.name AS tgt_owner_namespace,
        tgtOwner.attributes AS tgt_owner_attrs,
        srcFm.node_id AS src_fm_node_id,
        srcFm.attributes AS src_fm_attrs,
@@ -126,6 +135,8 @@ MATCH (srcOwner:RIA_UNIV_ConceptInstance) WHERE srcOwner.node_id = sop.source_no
 MATCH (top_:RIA_UNIV_RelationshipInstance)
 WHERE top_.relationship IN ['has_p_port', 'has_r_port', 'has_pr_port'] AND top_.target_node_id = tgt.node_id
 MATCH (tgtOwner:RIA_UNIV_ConceptInstance) WHERE tgtOwner.node_id = top_.source_node_id
+OPTIONAL MATCH (srcOwnerNs:RIA_UNIV_Namespace) WHERE srcOwnerNs.engine_namespace = namespace(srcOwner)
+OPTIONAL MATCH (tgtOwnerNs:RIA_UNIV_Namespace) WHERE tgtOwnerNs.engine_namespace = namespace(tgtOwner)
 OPTIONAL MATCH (srcFm:RIA_UNIV_ConceptInstance)-[srcOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(src)
 WHERE srcOcc.relationship = 'occurs_at' AND srcFm.concept = 'malfunction'
 OPTIONAL MATCH (tgtFm:RIA_UNIV_ConceptInstance)-[tgtOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt)
@@ -140,14 +151,14 @@ RETURN conn.node_id AS connector_node_id,
        src.attributes AS src_port_attrs,
        srcOwner.node_id AS src_owner_node_id,
        srcOwner.concept AS src_owner_concept,
-       srcOwner.namespace AS src_owner_namespace,
+       srcOwnerNs.name AS src_owner_namespace,
        srcOwner.attributes AS src_owner_attrs,
        tgt.node_id AS tgt_port_node_id,
        tgt.concept AS tgt_port_concept,
        tgt.attributes AS tgt_port_attrs,
        tgtOwner.node_id AS tgt_owner_node_id,
        tgtOwner.concept AS tgt_owner_concept,
-       tgtOwner.namespace AS tgt_owner_namespace,
+       tgtOwnerNs.name AS tgt_owner_namespace,
        tgtOwner.attributes AS tgt_owner_attrs,
        srcFm.node_id AS src_fm_node_id,
        srcFm.attributes AS src_fm_attrs,
@@ -157,8 +168,9 @@ RETURN conn.node_id AS connector_node_id,
 
 /** Query 3: Namespace batch — assembly connectors (with namespace filter) */
 export const NAMESPACE_ASSEMBLY_QUERY = `
+MATCH (scope:RIA_UNIV_Namespace {name: $namespace})
 MATCH (conn:RIA_UNIV_ConceptInstance)
-WHERE conn.concept = 'assembly_connector' AND conn.namespace = $namespace
+WHERE conn.concept = 'assembly_connector' AND namespace(conn) = scope.engine_namespace
 MATCH (hc:RIA_UNIV_RelationshipInstance)
 WHERE hc.relationship = 'has_connector' AND hc.target_node_id = conn.node_id
 MATCH (comp:RIA_UNIV_ConceptInstance) WHERE comp.node_id = hc.source_node_id
@@ -174,6 +186,8 @@ MATCH (srcOwner:RIA_UNIV_ConceptInstance) WHERE srcOwner.node_id = sop.source_no
 MATCH (top_:RIA_UNIV_RelationshipInstance)
 WHERE top_.relationship IN ['has_p_port', 'has_r_port', 'has_pr_port'] AND top_.target_node_id = tgt.node_id
 MATCH (tgtOwner:RIA_UNIV_ConceptInstance) WHERE tgtOwner.node_id = top_.source_node_id
+OPTIONAL MATCH (srcOwnerNs:RIA_UNIV_Namespace) WHERE srcOwnerNs.engine_namespace = namespace(srcOwner)
+OPTIONAL MATCH (tgtOwnerNs:RIA_UNIV_Namespace) WHERE tgtOwnerNs.engine_namespace = namespace(tgtOwner)
 OPTIONAL MATCH (srcFm:RIA_UNIV_ConceptInstance)-[srcOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(src)
 WHERE srcOcc.relationship = 'occurs_at' AND srcFm.concept = 'malfunction'
 OPTIONAL MATCH (tgtFm:RIA_UNIV_ConceptInstance)-[tgtOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt)
@@ -188,14 +202,14 @@ RETURN conn.node_id AS connector_node_id,
        src.attributes AS src_port_attrs,
        srcOwner.node_id AS src_owner_node_id,
        srcOwner.concept AS src_owner_concept,
-       srcOwner.namespace AS src_owner_namespace,
+       srcOwnerNs.name AS src_owner_namespace,
        srcOwner.attributes AS src_owner_attrs,
        tgt.node_id AS tgt_port_node_id,
        tgt.concept AS tgt_port_concept,
        tgt.attributes AS tgt_port_attrs,
        tgtOwner.node_id AS tgt_owner_node_id,
        tgtOwner.concept AS tgt_owner_concept,
-       tgtOwner.namespace AS tgt_owner_namespace,
+       tgtOwnerNs.name AS tgt_owner_namespace,
        tgtOwner.attributes AS tgt_owner_attrs,
        srcFm.node_id AS src_fm_node_id,
        srcFm.attributes AS src_fm_attrs,
@@ -205,8 +219,9 @@ RETURN conn.node_id AS connector_node_id,
 
 /** Query 4: Namespace batch — delegation connectors (with namespace filter) */
 export const NAMESPACE_DELEGATION_QUERY = `
+MATCH (scope:RIA_UNIV_Namespace {name: $namespace})
 MATCH (conn:RIA_UNIV_ConceptInstance)
-WHERE conn.concept = 'delegation_connector' AND conn.namespace = $namespace
+WHERE conn.concept = 'delegation_connector' AND namespace(conn) = scope.engine_namespace
 MATCH (hc:RIA_UNIV_RelationshipInstance)
 WHERE hc.relationship = 'has_connector' AND hc.target_node_id = conn.node_id
 MATCH (comp:RIA_UNIV_ConceptInstance) WHERE comp.node_id = hc.source_node_id
@@ -222,6 +237,8 @@ MATCH (srcOwner:RIA_UNIV_ConceptInstance) WHERE srcOwner.node_id = sop.source_no
 MATCH (top_:RIA_UNIV_RelationshipInstance)
 WHERE top_.relationship IN ['has_p_port', 'has_r_port', 'has_pr_port'] AND top_.target_node_id = tgt.node_id
 MATCH (tgtOwner:RIA_UNIV_ConceptInstance) WHERE tgtOwner.node_id = top_.source_node_id
+OPTIONAL MATCH (srcOwnerNs:RIA_UNIV_Namespace) WHERE srcOwnerNs.engine_namespace = namespace(srcOwner)
+OPTIONAL MATCH (tgtOwnerNs:RIA_UNIV_Namespace) WHERE tgtOwnerNs.engine_namespace = namespace(tgtOwner)
 OPTIONAL MATCH (srcFm:RIA_UNIV_ConceptInstance)-[srcOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(src)
 WHERE srcOcc.relationship = 'occurs_at' AND srcFm.concept = 'malfunction'
 OPTIONAL MATCH (tgtFm:RIA_UNIV_ConceptInstance)-[tgtOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt)
@@ -236,14 +253,14 @@ RETURN conn.node_id AS connector_node_id,
        src.attributes AS src_port_attrs,
        srcOwner.node_id AS src_owner_node_id,
        srcOwner.concept AS src_owner_concept,
-       srcOwner.namespace AS src_owner_namespace,
+       srcOwnerNs.name AS src_owner_namespace,
        srcOwner.attributes AS src_owner_attrs,
        tgt.node_id AS tgt_port_node_id,
        tgt.concept AS tgt_port_concept,
        tgt.attributes AS tgt_port_attrs,
        tgtOwner.node_id AS tgt_owner_node_id,
        tgtOwner.concept AS tgt_owner_concept,
-       tgtOwner.namespace AS tgt_owner_namespace,
+       tgtOwnerNs.name AS tgt_owner_namespace,
        tgtOwner.attributes AS tgt_owner_attrs,
        srcFm.node_id AS src_fm_node_id,
        srcFm.attributes AS src_fm_attrs,
@@ -265,6 +282,7 @@ WHERE op.source_node_id = $nodeId
   AND op.relationship IN ['has_p_port', 'has_r_port', 'has_pr_port']
 MATCH (owner:RIA_UNIV_ConceptInstance) WHERE owner.node_id = $nodeId
 MATCH (port:RIA_UNIV_ConceptInstance) WHERE port.node_id = op.target_node_id
+OPTIONAL MATCH (ownerNs:RIA_UNIV_Namespace) WHERE ownerNs.engine_namespace = namespace(owner)
 OPTIONAL MATCH (fm:RIA_UNIV_ConceptInstance)-[occ:RIA_UNIV_CROSSNS_INSTANCE_REL]->(port)
 WHERE occ.relationship = 'occurs_at' AND fm.concept = 'malfunction'
 RETURN port.node_id AS port_node_id,
@@ -272,7 +290,7 @@ RETURN port.node_id AS port_node_id,
        port.attributes AS port_attrs,
        owner.node_id AS owner_node_id,
        owner.concept AS owner_concept,
-       owner.namespace AS owner_namespace,
+       ownerNs.name AS owner_namespace,
        owner.attributes AS owner_attrs,
        fm.node_id AS fm_node_id,
        fm.attributes AS fm_attrs
@@ -306,6 +324,8 @@ MATCH (srcOwner:RIA_UNIV_ConceptInstance) WHERE srcOwner.node_id = sop.source_no
 MATCH (top_:RIA_UNIV_RelationshipInstance)
 WHERE top_.relationship IN ['has_p_port', 'has_r_port', 'has_pr_port'] AND top_.target_node_id = tgt.node_id
 MATCH (tgtOwner:RIA_UNIV_ConceptInstance) WHERE tgtOwner.node_id = top_.source_node_id
+OPTIONAL MATCH (srcOwnerNs:RIA_UNIV_Namespace) WHERE srcOwnerNs.engine_namespace = namespace(srcOwner)
+OPTIONAL MATCH (tgtOwnerNs:RIA_UNIV_Namespace) WHERE tgtOwnerNs.engine_namespace = namespace(tgtOwner)
 OPTIONAL MATCH (srcFm:RIA_UNIV_ConceptInstance)-[srcOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(src)
 WHERE srcOcc.relationship = 'occurs_at' AND srcFm.concept = 'malfunction'
 OPTIONAL MATCH (tgtFm:RIA_UNIV_ConceptInstance)-[tgtOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt)
@@ -320,14 +340,14 @@ RETURN conn.node_id AS connector_node_id,
        src.attributes AS src_port_attrs,
        srcOwner.node_id AS src_owner_node_id,
        srcOwner.concept AS src_owner_concept,
-       srcOwner.namespace AS src_owner_namespace,
+       srcOwnerNs.name AS src_owner_namespace,
        srcOwner.attributes AS src_owner_attrs,
        tgt.node_id AS tgt_port_node_id,
        tgt.concept AS tgt_port_concept,
        tgt.attributes AS tgt_port_attrs,
        tgtOwner.node_id AS tgt_owner_node_id,
        tgtOwner.concept AS tgt_owner_concept,
-       tgtOwner.namespace AS tgt_owner_namespace,
+       tgtOwnerNs.name AS tgt_owner_namespace,
        tgtOwner.attributes AS tgt_owner_attrs,
        srcFm.node_id AS src_fm_node_id,
        srcFm.attributes AS src_fm_attrs,
@@ -362,6 +382,8 @@ MATCH (srcOwner:RIA_UNIV_ConceptInstance) WHERE srcOwner.node_id = sop.source_no
 MATCH (top_:RIA_UNIV_RelationshipInstance)
 WHERE top_.relationship IN ['has_p_port', 'has_r_port', 'has_pr_port'] AND top_.target_node_id = tgt.node_id
 MATCH (tgtOwner:RIA_UNIV_ConceptInstance) WHERE tgtOwner.node_id = top_.source_node_id
+OPTIONAL MATCH (srcOwnerNs:RIA_UNIV_Namespace) WHERE srcOwnerNs.engine_namespace = namespace(srcOwner)
+OPTIONAL MATCH (tgtOwnerNs:RIA_UNIV_Namespace) WHERE tgtOwnerNs.engine_namespace = namespace(tgtOwner)
 OPTIONAL MATCH (srcFm:RIA_UNIV_ConceptInstance)-[srcOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(src)
 WHERE srcOcc.relationship = 'occurs_at' AND srcFm.concept = 'malfunction'
 OPTIONAL MATCH (tgtFm:RIA_UNIV_ConceptInstance)-[tgtOcc:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt)
@@ -376,14 +398,14 @@ RETURN conn.node_id AS connector_node_id,
        src.attributes AS src_port_attrs,
        srcOwner.node_id AS src_owner_node_id,
        srcOwner.concept AS src_owner_concept,
-       srcOwner.namespace AS src_owner_namespace,
+       srcOwnerNs.name AS src_owner_namespace,
        srcOwner.attributes AS src_owner_attrs,
        tgt.node_id AS tgt_port_node_id,
        tgt.concept AS tgt_port_concept,
        tgt.attributes AS tgt_port_attrs,
        tgtOwner.node_id AS tgt_owner_node_id,
        tgtOwner.concept AS tgt_owner_concept,
-       tgtOwner.namespace AS tgt_owner_namespace,
+       tgtOwnerNs.name AS tgt_owner_namespace,
        tgtOwner.attributes AS tgt_owner_attrs,
        srcFm.node_id AS src_fm_node_id,
        srcFm.attributes AS src_fm_attrs,
@@ -398,12 +420,13 @@ WHERE p.node_id = $nodeId
   AND p.concept IN ['p_port', 'r_port', 'pr_port']
 OPTIONAL MATCH (owner:RIA_UNIV_ConceptInstance)-[op:RIA_UNIV_INSTANCE_REL]->(p)
 WHERE op.relationship IN ['has_p_port', 'has_r_port', 'has_pr_port']
+OPTIONAL MATCH (ownerNs:RIA_UNIV_Namespace) WHERE ownerNs.engine_namespace = namespace(owner)
 RETURN p.node_id AS port_node_id,
        p.concept AS port_concept,
        p.attributes AS port_attrs,
        owner.node_id AS owner_node_id,
        owner.concept AS owner_concept,
-       owner.namespace AS owner_namespace,
+       ownerNs.name AS owner_namespace,
        owner.attributes AS owner_attrs
 `;
 

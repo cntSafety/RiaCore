@@ -42,6 +42,8 @@ import type {
   CrossNsEdgeSnapshot,
 } from '@riacore/app-contracts';
 import { createConnectionService } from './connection-service.js';
+import { advanceWorkspaceRevision } from '../workspace/workspace-revision.js';
+import { findEngineNamespace, inNamespace } from './engine-namespaces.js';
 
 // ── helpers ────────────────────────────────────────────────────────────────────
 
@@ -57,18 +59,19 @@ async function invalidateHash(dbModule: IDbModule, namespace: string): Promise<v
 }
 
 /**
- * Build a stableId → nodeId map for a single namespace.
+ * Build a stableId → nodeId map for a single namespace, given its engine
+ * namespace (null when the namespace does not exist: no content, empty index).
  * StableId is resolved from the first non-empty value of:
  *   stable_path, sysml_id, or uuid in the node's attributes.
  */
 async function buildStableIdIndex(
   dbModule: IDbModule,
-  namespace: string,
+  engineNamespace: string | null,
 ): Promise<Map<string, number>> {
+  if (engineNamespace === null) return new Map();
   const rows = await dbModule.runQuery(
-    `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $namespace
+    `MATCH (ci:RIA_UNIV_ConceptInstance ${inNamespace(engineNamespace)})
      RETURN ci.node_id AS node_id, ci.attributes AS attributes`,
-    { namespace },
   );
 
   const index = new Map<string, number>();
@@ -93,7 +96,7 @@ async function buildMultiNamespaceIndex(
 ): Promise<Map<string, number>> {
   const combined = new Map<string, number>();
   for (const ns of [...new Set(namespaces)]) {
-    const nsIndex = await buildStableIdIndex(dbModule, ns);
+    const nsIndex = await buildStableIdIndex(dbModule, await findEngineNamespace(dbModule, ns));
     for (const [stableId, nodeId] of nsIndex) {
       combined.set(`${ns}::${stableId}`, nodeId);
     }
@@ -104,22 +107,26 @@ async function buildMultiNamespaceIndex(
 type OpResult = { ok: true; nodeId: number } | { ok: false; error: string };
 type VoidOpResult = { ok: true } | { ok: false; error: string };
 
+/** `engineNamespace` is the target namespace's engine namespace, null when it does not exist. */
 async function createNode(
   dbModule: IDbModule,
   namespace: string,
+  engineNamespace: string | null,
   metamodel: string,
   node: NodeSnapshot,
 ): Promise<OpResult> {
+  if (engineNamespace === null) {
+    return { ok: false, error: `Failed to create node '${node.stableId}': Namespace '${namespace}' not found` };
+  }
   try {
     const attrsJson = JSON.stringify(node.attributes);
     const rows = await dbModule.runQuery(
       `CREATE (ci:RIA_UNIV_ConceptInstance {
-         namespace:  $namespace,
          concept:    $conceptType,
          metamodel:  $metamodel,
          attributes: $attrsJson
-       }) RETURN ci.node_id AS node_id`,
-      { namespace, conceptType: node.conceptType, metamodel, attrsJson },
+       } ${inNamespace(engineNamespace)}) RETURN ci.node_id AS node_id`,
+      { conceptType: node.conceptType, metamodel, attrsJson },
     );
     const nodeId = Number(rows[0]?.node_id);
     return { ok: true, nodeId };
@@ -170,28 +177,32 @@ async function edgeExists(
   return Number(rows[0]?.cnt ?? 0) > 0;
 }
 
+/**
+ * Create a within-namespace relationship: its record and its graph edge, both
+ * members of the target namespace's engine namespace.
+ */
 async function createEdge(
   dbModule: IDbModule,
   srcId: number,
   tgtId: number,
   relType: string,
-  namespace: string,
+  engineNamespace: string,
   metamodel: string,
   attrs: Record<string, unknown>,
 ): Promise<VoidOpResult> {
   try {
     const attrsJson = JSON.stringify(attrs);
+    const sel = inNamespace(engineNamespace);
     // Create the RIA_UNIV_RelationshipInstance node (the persistor queries this
     // table to serialize relationships to ria-data/ files).
     const riRows = await dbModule.runQuery(
       `CREATE (ri:RIA_UNIV_RelationshipInstance {
-        namespace: '${esc(namespace)}',
         relationship: '${esc(relType)}',
         metamodel: '${esc(metamodel)}',
         source_node_id: ${srcId},
         target_node_id: ${tgtId},
         attributes: '${esc(attrsJson)}'
-      }) RETURN ri.edge_id AS edgeId`,
+      } ${sel}) RETURN ri.edge_id AS edgeId`,
     );
     const edgeId = Number(riRows[0]?.edgeId);
 
@@ -203,7 +214,7 @@ async function createEdge(
          edge_instance_id: ${edgeId},
          relationship: '${esc(relType)}',
          metamodel: '${esc(metamodel)}'
-       }]->(tgt)`,
+       } ${sel}]->(tgt)`,
     );
     return { ok: true };
   } catch (err) {
@@ -401,7 +412,18 @@ export interface IUnionMergeService {
 
 // ── Factory ───────────────────────────────────────────────────────────────────
 
+/** Union merges advance the workspace revision, like every merge (plan WP11). */
 export function createUnionMergeService(dbModule: IDbModule): IUnionMergeService {
+  const inner = createUnionMergeServiceCore(dbModule);
+  return {
+    ...inner,
+    async applyUnionMerge(params) {
+      try { return await inner.applyUnionMerge(params); } finally { advanceWorkspaceRevision(dbModule, 'union-merge'); }
+    },
+  };
+}
+
+function createUnionMergeServiceCore(dbModule: IDbModule): IUnionMergeService {
   return {
     async applyUnionMerge({ diffResult, targetNamespace, source, sourceBranch }) {
       const warnings: string[] = [];
@@ -415,11 +437,12 @@ export function createUnionMergeService(dbModule: IDbModule): IUnionMergeService
       let crossNsEdgesSkipped = 0;
 
       const metamodel = diffResult.metamodel;
-      const index = await buildStableIdIndex(dbModule, targetNamespace);
+      const targetEngineNamespace = await findEngineNamespace(dbModule, targetNamespace);
+      const index = await buildStableIdIndex(dbModule, targetEngineNamespace);
 
       // ── Node additions: nodes in incoming but not in live ─────────────────
       for (const node of diffResult.addedNodes) {
-        const r = await createNode(dbModule, targetNamespace, metamodel, node);
+        const r = await createNode(dbModule, targetNamespace, targetEngineNamespace, metamodel, node);
         if (!r.ok) {
           warnings.push(r.error);
         } else {
@@ -456,7 +479,8 @@ export function createUnionMergeService(dbModule: IDbModule): IUnionMergeService
           );
           continue;
         }
-        const r = await createEdge(dbModule, srcId, tgtId, edge.relationshipType, targetNamespace, metamodel, edge.attributes);
+        // Both endpoints were found in the target namespace's index, so it exists.
+        const r = await createEdge(dbModule, srcId, tgtId, edge.relationshipType, targetEngineNamespace!, metamodel, edge.attributes);
         if (!r.ok) {
           warnings.push(r.error);
         } else {

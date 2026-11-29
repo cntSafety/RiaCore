@@ -108,6 +108,8 @@ export function registerNamespaceConnectionChannels(
       if (!result.ok) {
         throw new Error(result.error);
       }
+      // A forced disconnect also deletes records in the cross_namespace snapshot.
+      if (deleteDependents) deps.autoSave?.markDirty('full');
       return result.data satisfies DisconnectResult;
     } finally {
       diag?.close();

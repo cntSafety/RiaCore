@@ -53,6 +53,7 @@ function slotMetadata(slot: LinkMLSlot, order: number): ProfileSlotMetadata {
     identifier: slot.identifier ?? false,
     containment: slot.is_containment ?? false,
     ...(slot.default_value !== undefined ? { defaultValue: slot.default_value } : {}),
+    ...(slot.imported_endpoint ? { importedEndpoint: slot.imported_endpoint } : {}),
   };
 }
 

@@ -20,6 +20,8 @@
 import type { SafetyExportData } from '@riacore/app-contracts';
 import type { ServiceDependencies } from '../types.js';
 import { extractNodeName } from '../utils/node-name.js';
+import { inNamespace } from '../../namespaces/engine-namespaces.js';
+import { namespaceRowOf } from '../../safety/namespace-scope.js';
 
 /** Database keys are lookup handles only. The generator never serializes them. */
 export interface OkfSourceNode {
@@ -73,21 +75,24 @@ export async function loadSafetyOkfContext(
   const metadata = await db.runQuery(
     `MATCH (ns:RIA_UNIV_Namespace) WHERE ns.name = $namespace
      OPTIONAL MATCH (m:RIA_META_Metamodel) WHERE m.name = ns.metamodel
-     RETURN ns.namespace_owning_application AS application, ns.metamodel AS metamodel, m.version AS version`,
+     RETURN ns.namespace_owning_application AS application, ns.metamodel AS metamodel, m.version AS version,
+            ns.engine_namespace AS engine_namespace`,
     { namespace: data.namespace },
   );
   if (metadata.length !== 1 || metadata[0].application !== 'Safety-Analysis') {
     throw new Error('OKF export requires a Safety-Analysis namespace.');
   }
+  // The analysis' content, read from the namespace row resolved above.
+  const scope = inNamespace(String(metadata[0].engine_namespace ?? ''));
   const context: SafetyOkfContext = {
     metamodel: String(metadata[0].metamodel), metamodelVersion: String(metadata[0].version || ''),
     nodes: new Map(), parents: new Map(), occursAt: new Map(), recordHosts: new Map(),
   };
   const ids = collectOkfNodeIds(data);
   const occurrences = await db.runQuery(
-    `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(target:RIA_UNIV_ConceptInstance)
-     WHERE fm.namespace = $namespace AND fm.concept = 'malfunction' AND r.relationship = 'occurs_at'
-     RETURN fm.node_id AS malfunction, target.node_id AS target`, { namespace: data.namespace },
+    `MATCH (fm:RIA_UNIV_ConceptInstance ${scope})-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(target:RIA_UNIV_ConceptInstance)
+     WHERE fm.concept = 'malfunction' AND r.relationship = 'occurs_at'
+     RETURN fm.node_id AS malfunction, target.node_id AS target`,
   );
   for (const row of occurrences) {
     const fm = Number(row.malfunction), target = Number(row.target);
@@ -101,10 +106,10 @@ export async function loadSafetyOkfContext(
   // guessing from the collector's display-only appliesTo field.
   for (const table of ['RIA_UNIV_CROSSNS_INSTANCE_REL', 'RIA_UNIV_INSTANCE_REL']) {
     const hosts = await db.runQuery(
-      `MATCH (host:RIA_UNIV_ConceptInstance)-[r:${table}]->(record:RIA_UNIV_ConceptInstance)
-       WHERE record.namespace = $namespace AND record.concept IN ['safety_note', 'tag']
+      `MATCH (host:RIA_UNIV_ConceptInstance)-[r:${table}]->(record:RIA_UNIV_ConceptInstance ${scope})
+       WHERE record.concept IN ['safety_note', 'tag']
          AND r.relationship IN ['has_notes', 'has_tag']
-       RETURN host.node_id AS host, record.node_id AS record`, { namespace: data.namespace },
+       RETURN host.node_id AS host, record.node_id AS record`,
     );
     for (const row of hosts) {
       const record = Number(row.record), host = Number(row.host);
@@ -124,7 +129,8 @@ export async function loadSafetyOkfContext(
     if (depth > 64) throw new Error('Structural ancestry is cyclic or exceeds 64 levels; cannot export OKF.');
     const rows = await db.runQuery(
       `MATCH (n:RIA_UNIV_ConceptInstance) WHERE n.node_id IN $ids
-       RETURN n.node_id AS node_id, n.namespace AS namespace, n.concept AS concept,
+       ${namespaceRowOf('n', 'nns')}
+       RETURN n.node_id AS node_id, nns.name AS namespace, n.concept AS concept,
               n.metamodel AS metamodel, n.attributes AS attributes`, { ids: pending },
     );
     for (const row of rows) {
@@ -147,7 +153,8 @@ export async function loadSafetyOkfContext(
     const parents = relationships.length ? await db.runQuery(
       `MATCH (parent:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(child:RIA_UNIV_ConceptInstance)
        WHERE child.node_id IN $ids AND r.relationship IN $relationships
-       RETURN parent.node_id AS parent, parent.namespace AS namespace, child.node_id AS child,
+       ${namespaceRowOf('parent', 'pns')}
+       RETURN parent.node_id AS parent, pns.name AS namespace, child.node_id AS child,
               child.metamodel AS metamodel, r.relationship AS relationship`, { ids: pending, relationships },
     ) : [];
     const next = new Set<number>();

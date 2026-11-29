@@ -18,31 +18,20 @@
  *
  */
 /**
- * Importer SDK — contract between importers and the orchestration layer.
+ * Importer SDK — the contract between importers and the RiaCore host.
  *
- * Importers depend on this package for types, interfaces, and helpers.
- * All shared import types are re-exported from @riacore/app-contracts
- * so SDK consumers get everything from a single import.
+ * An importer is a `defineImporter({ preflight, run, options, migrate, view })`
+ * definition that speaks `ria-importer/1` (plan WP6). It receives validated
+ * configuration and resolved paths, and sends batches addressed by stable
+ * path; it never receives a database handle or node IDs. Shared batch types
+ * are re-exported from @riacore/app-contracts (type-only), so importers need
+ * only this package.
  */
 
 // Re-export shared types so consumers only need @riacore/importer-sdk
 export type {
-  ImportSession,
-  BeginSessionParams,
   ConceptBatch,
   RelationshipBatch,
-  NodeIdMap,
-  ImportStats,
-  ImportProgress,
-  ImportDiagnostic,
-} from '@riacore/app-contracts';
-
-import type {
-  ImportSession,
-  BeginSessionParams,
-  ConceptBatch,
-  RelationshipBatch,
-  NodeIdMap,
   ImportStats,
   ImportProgress,
   ImportDiagnostic,
@@ -53,109 +42,38 @@ export {
   resolveWorkspacePath,
   toWorkspaceRelative,
   normalizeStoredPath,
+  resolvePathProperties,
 } from './config-paths.js';
 
 export { packagedAssetPath, importerAssetPath } from './runtime-assets.js';
 
-// ---------------------------------------------------------------------------
-// IImportWriteService — the key contract importers use to write to the DB
-// ---------------------------------------------------------------------------
+// The importer package manifest (riaimporter.json) and its validation.
+export {
+  IMPORTER_PROTOCOL,
+  MANIFEST_FILE_NAME,
+  ImporterManifestSchema,
+  importerIdProblem,
+  importerVersionProblem,
+  packagePathProblem,
+  parseImporterManifest,
+  registeredMetamodelName,
+} from './manifest.js';
+export type { ImporterManifest, ImporterDetectRule, ManifestParseResult } from './manifest.js';
 
-export interface IImportWriteService {
-  beginSession(params: BeginSessionParams): Promise<ImportSession>;
-  bulkCreateConcepts(session: ImportSession, items: ConceptBatch[]): Promise<NodeIdMap>;
-  bulkCreateRelationships(session: ImportSession, items: RelationshipBatch[]): Promise<number>;
-  completeSession(session: ImportSession, stats: ImportStats): Promise<void>;
-  abortSession(session: ImportSession, error: string): Promise<void>;
-}
+// The protocol `ria-importer/1`, the importer harness and the host session.
+export * from './protocol/index.js';
 
-// ---------------------------------------------------------------------------
-// ImporterRuntime — the execution contract every importer must implement
-// ---------------------------------------------------------------------------
-
-export interface ImporterRuntime {
-  run(context: ImporterContext): Promise<ImporterResult>;
-}
-
-// ---------------------------------------------------------------------------
-// ImporterContext — everything an importer receives when executed
-// ---------------------------------------------------------------------------
-
-/**
- * The logging channel an importer may write to.
- *
- * Structurally a subset of app-core's `ImportLogger`, so the orchestration
- * service can pass its own logger straight through. Declared here rather than
- * imported because importer-sdk sits below app-core: app-core depends on the
- * SDK, not the other way round.
- *
- * `close()` is deliberately absent. The host owns the logger's lifecycle and
- * closes it when the import finishes; an importer that could close it would
- * silence the rest of the run.
- *
- * Importers had no logging channel at all before this existed, which left
- * `console.log` as the only option — and that writes to stdout, which the CLI
- * reserves for a command's JSON result. See CoreArchPrinciples.md
- * §Logger infrastructure.
- */
-export interface ImporterLogger {
-  info(msg: string, ctx?: Record<string, unknown>): void;
-  warn(msg: string, ctx?: Record<string, unknown>): void;
-  error(msg: string, ctx?: Record<string, unknown>): void;
-  debug(msg: string, ctx?: Record<string, unknown>): void;
-}
-
-export interface ImporterContext {
-  session: ImportSession;
-  config: unknown;
-  /**
-   * Absolute path to the YAML config file that mirrors this source.
-   * Provenance and logging only — never an anchor for resolving other paths.
-   */
-  configPath: string;
-  /**
-   * Absolute workspace root. The anchor for every relative path in an import
-   * config. Runtimes need it only for secondary paths they resolve themselves
-   * (e.g. `needs_file`); `project_dir` arrives pre-resolved as `projectDir`.
-   */
-  workspaceRoot: string;
-  /**
-   * Absolute source directory to scan, already resolved from `config.project_dir`
-   * against the workspace root. Runtimes must use this as-is and must not
-   * re-resolve `config.project_dir` themselves.
-   */
-  projectDir: string;
-  writeService: IImportWriteService;
-  onProgress: (progress: ImportProgress) => void;
-  /**
-   * Where to record diagnostics. Goes to the workspace log and to whichever
-   * sink the host chose — never to stdout.
-   *
-   * `onProgress` is for the UI's progress indicator and is not a logging
-   * channel; use this for anything a user or maintainer would want to read
-   * after the import has finished.
-   */
-  logger: ImporterLogger;
-}
+// The conformance kit with its fake host.
+export * from './conformance/index.js';
 
 // ---------------------------------------------------------------------------
-// ImporterResult — what an importer returns after execution
-// ---------------------------------------------------------------------------
-
-export interface ImporterResult {
-  stats: ImportStats;
-  diagnostics: ImportDiagnostic[];
-  /** Absolute paths of all source files that were parsed */
-  parsedFiles?: string[];
-  /** Element types skipped because they are not in the metamodel, grouped by tag name */
-  skippedElements?: Record<string, number>;
-}
-
-// ---------------------------------------------------------------------------
-// ImporterDescriptor — metadata about an importer + factory
+// ImporterDescriptor — metadata the core builds from the catalog
 // ---------------------------------------------------------------------------
 
 export interface ImporterDescriptor {
+  /** Manifest ID (`riaimporter.json`); set by the core catalog. */
+  id?: string;
+  /** Legacy descriptor name, kept as an alias of the manifest ID. */
   name: string;
   version: string;
   sourceType: string;
@@ -163,5 +81,7 @@ export interface ImporterDescriptor {
   rulesPath?: string;
   configSchema?: unknown;
   configTemplatePath?: string;
-  createRuntime: () => ImporterRuntime;
 }
+
+// The importer side of an importer host process (plan WP7).
+export * from './process/index.js';

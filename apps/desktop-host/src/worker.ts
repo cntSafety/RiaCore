@@ -26,8 +26,8 @@
  */
 import * as path from 'node:path';
 import { existsSync } from 'node:fs';
-import { GraphEngineProcessSwitchError, createDbModule, createWorkspaceService, createPersistorService, createImporterOrchestrationService, createImporterRegistry, createProvisioningService, createProfileRegistry, createNamespaceService, createInstanceService, createSafetyCommands, createConnectionService, createCommandDispatcher, createLoadGate, createMappingRegistry, registerBuiltInMappings, createViewService, createFileLoggerFactory, createAutoSaveCoordinator } from '@riacore/app-core';
-import type { IDbModule, IWorkspaceService, IImporterOrchestrationService, IImporterRegistry, IProvisioningService, IProfileRegistry, INamespaceService, IInstanceService, ISafetyCommands, ICommandDispatcher, ServiceDependencies, LoadGate, IMappingRegistry, IViewService, IAutoSaveCoordinator } from '@riacore/app-core';
+import { GraphEngineProcessSwitchError, createDbModule, createWorkspaceService, createPersistorService, createImporterOrchestrationService, createProvisioningService, createProfileRegistry, createNamespaceService, createInstanceService, createSafetyCommands, createConnectionService, createCommandDispatcher, createLoadGate, createMappingRegistry, registerBuiltInMappings, createViewService, createFileLoggerFactory, createAutoSaveCoordinator, createHostImporterServices } from '@riacore/app-core';
+import type { ImporterEnablementService, IDbModule, IWorkspaceService, IImporterOrchestrationService, IImporterRegistry, IProvisioningService, IProfileRegistry, INamespaceService, IInstanceService, ISafetyCommands, ICommandDispatcher, ServiceDependencies, LoadGate, IMappingRegistry, IViewService } from '@riacore/app-core';
 import { createGitService } from '@riacore/git-service';
 import type { IGitService } from '@riacore/git-service';
 import type {
@@ -47,6 +47,7 @@ let dbModule: IDbModule;
 let workspaceService: IWorkspaceService;
 let orchestration: IImporterOrchestrationService;
 let registry: IImporterRegistry;
+let importerEnablement: ImporterEnablementService;
 let provisioningService: IProvisioningService;
 let profileRegistry: IProfileRegistry;
 let namespaceService: INamespaceService;
@@ -58,7 +59,6 @@ let viewService: IViewService;
 let dispatcher: ICommandDispatcher;
 let deps: ServiceDependencies;
 let gate: LoadGate;
-let autoSave: IAutoSaveCoordinator;
 
 function sendLog(level: WorkerLog['level'], message: string, context?: Record<string, unknown>): void {
   const logMessage: WorkerLog = { type: 'log', level, message, context };
@@ -87,9 +87,16 @@ async function initialize(): Promise<void> {
       send(msg);
     },
     logger,
+    () => autoSave,
   );
-  orchestration = createImporterOrchestrationService(dbModule, loggers);
-  registry = createImporterRegistry();
+  // Importers (plans WP13, WP15, WP16): enablement, trust and the plug-in
+  // folders in this installation's importer state, cache and plugins
+  // directories, from the shared state resolver over what the main process
+  // passes (RIACORE_USER_DATA_DIR, RIACORE_INSTALLATION_DIR,
+  // RIACORE_RESOURCES_DIR). The registry follows the open workspace; the
+  // orchestration checks the effective state before every importer spawn.
+  ({ registry, importerEnablement } = createHostImporterServices(dbModule));
+  orchestration = createImporterOrchestrationService(dbModule, loggers, { enablement: importerEnablement });
   provisioningService = createProvisioningService(registry, dbModule);
   profileRegistry = createProfileRegistry();
   namespaceService = createNamespaceService(profileRegistry, dbModule, logger);
@@ -103,7 +110,7 @@ async function initialize(): Promise<void> {
   // that declares `mutates`, and this coordinator does the coalesced store. It
   // replaces the per-call-site renderer trigger, so a mutation from any window —
   // or from a path that forgot to pass triggerAutoSave — still reaches ria-data/.
-  autoSave = createAutoSaveCoordinator({
+  const autoSave = createAutoSaveCoordinator({
     dbModule,
     workspaceService,
     persistorFactory: (workingDir) => createPersistorService(dbModule, loggers.workspace(workingDir)),
@@ -118,6 +125,7 @@ async function initialize(): Promise<void> {
     workspaceService,
     orchestration,
     registry,
+    importerEnablement,
     provisioningService,
     profileRegistry,
     namespaceService,
@@ -165,11 +173,6 @@ function shutdownWorker(): void {
   deadline.unref();
   void (async () => {
     try {
-      await autoSave?.flush();
-    } catch (err) {
-      sendLog('warn', 'Auto-save flush on shutdown failed', { error: String(err) });
-    }
-    try {
       await workspaceService?.close();
     } catch (err) {
       sendLog('warn', 'Workspace close on shutdown failed', { error: String(err) });
@@ -205,9 +208,10 @@ function handleMessage(data: MainMessage): void {
       .catch(async (err) => {
         const message = err instanceof Error ? err.message : String(err);
         if (GraphEngineProcessSwitchError.is(err)) {
-          // Not a failure: the workspace runs on the other graph engine, which
-          // needs a fresh worker. The manager restarts this one and repeats the request.
-          sendLog('info', 'Request needs a worker on another graph engine; asking for a restart', {
+          // Not a failure: the workspace is configured for another RiaGraph
+          // binding than this worker has loaded, which needs a fresh worker.
+          // The manager restarts this one and repeats the request.
+          sendLog('info', 'Request needs a worker with another RiaGraph binding; asking for a restart', {
             channel,
             loaded: err.loaded,
             required: err.required,

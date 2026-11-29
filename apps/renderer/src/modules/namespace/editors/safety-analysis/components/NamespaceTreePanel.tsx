@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { useTreeElementSearch } from '../hooks/useScopedElementSearch';
 import { App, Tree, Empty, Spin, AutoComplete, Input, Button, Popover, Modal, theme } from 'antd';
 import { FolderOutlined, EditOutlined, LinkOutlined, LeftOutlined, RightOutlined, HistoryOutlined, DeleteOutlined } from '@ant-design/icons';
 import {
@@ -30,7 +31,7 @@ import { selectAnalysisRootNamespaces } from '../utils/treeUtils';
 import { getNodeDecoration, type NodeDecoration } from '../config/nodeTypeConfig';
 import { getAsilIconColor } from '../config/asilColors';
 import { useThemeMode, type ThemeMode } from '../../../../../theme/ThemeProvider';
-import { useTreeDecorations } from '../hooks/useTreeDecorations';
+import { useTreeDecorations, namespaceDecorationKey } from '../hooks/useTreeDecorations';
 import { navigateScopedTree, type TreeNavigationScope } from '../utils/scopedTreeNavigation';
 import { getNamespaceDecorationByMetamodel } from '../../../../../lib/namespaceTypeDecoration';
 import { api } from '../../../../../api/riacore';
@@ -232,7 +233,10 @@ export function buildIcon(
     // (namespace roots in the NamespaceTreePanel always have one). This makes the
     // tree icon/color consistent with the dashboard canvas card for the same namespace.
     if (record?.metamodel) {
-      const nsDecoration = getNamespaceDecorationByMetamodel(record.metamodel);
+      // Imported namespaces: the importer presentation the overlay carries;
+      // analysis namespaces: the profile table.
+      const nsDecoration = sysmlDecorations?.[namespaceDecorationKey(record.metamodel)]
+        ?? getNamespaceDecorationByMetamodel(record.metamodel, undefined);
       if (nsDecoration) {
         return createElement(nsDecoration.icon, { style: { color: nsDecoration.color } } as Record<string, unknown>);
       }
@@ -371,11 +375,10 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
   // visible set always matches this flag. Toggled from the global Settings dialog.
   const showAllTreeElements = useWorkspaceStore((s) => s.showAllTreeElements);
 
-  // SysML v2 metamodel rendering config → concept → Decoration overlay. The
-  // static NODE_TYPE_CONFIG stays authoritative; this overlay supplies icons/colors
-  // for SysML concepts it does not already cover (see nodeTypeConfig.getNodeDecoration).
-  // Both the JSON importer (SysMLv2) and the textual importer (SysMLv2Textual) are
-  // fetched and merged so elements from either source get the correct icon/color.
+  // Package-data overlay (metamodel rendering config and importer concept
+  // presentation) → concept → Decoration, plus the namespace decorations. The
+  // static NODE_TYPE_CONFIG stays authoritative for analysis concepts (see
+  // nodeTypeConfig.getNodeDecoration and useTreeDecorations).
   const sysmlDecorations = useTreeDecorations();
   const themeMode = useThemeMode();
   // Bump a version counter whenever the overlay identity changes so the
@@ -419,9 +422,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
   const deleteRequirement = useDeleteRequirement(safetyNamespace, workspaceKey, triggerAutoSave);
   // Node pending deletion — drives the DeleteWithPreview modal
   const [pendingDeleteNode, setPendingDeleteNode] = useState<SelectedTreeElement | null>(null);
-  // Navigation history for back/forward within the tree — restored from Zustand on mount
-  const savedNavHistory = useWorkspaceStore((s) => s.navigationHistory);
-  const navHistory = useTreeNavigationHistory(33, selectionOnly ? undefined : savedNavHistory?.entries, selectionOnly ? undefined : savedNavHistory?.cursor);
+  const navHistory = useTreeNavigationHistory(33, selectionOnly);
   const [contextMenuNode, setContextMenuNode] = useState<SelectedTreeElement | null>(null);
   const [contextMenuPosition, setContextMenuPosition] = useState({ x: 0, y: 0 });
   const [createModalOpen, setCreateModalOpen] = useState(false);
@@ -502,6 +503,13 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
   const navigationScopeRef = useRef(navigationScope);
   navigationScopeRef.current = navigationScope;
   const navigationMountedRef = useRef(true);
+  const navigationId = useRef(0);
+  const beginNavigation = useCallback(() => {
+    const id = ++navigationId.current;
+    const context = navigationScopeRef.current.contextKey;
+    return () => navigationMountedRef.current && navigationId.current === id
+      && navigationScopeRef.current.contextKey === context;
+  }, []);
   useEffect(() => {
     navigationMountedRef.current = true;
     return () => { navigationMountedRef.current = false; };
@@ -659,7 +667,6 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
     return unsubscribe;
   }, [queryClient]);
   const setSafetyTreeState = useWorkspaceStore((s) => s.setSafetyTreeState);
-  const setNavigationHistory = useWorkspaceStore((s) => s.setNavigationHistory);
   useEffect(() => {
     if (selectionOnly) return;
     return () => {
@@ -683,14 +690,8 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
         }
       }
       setSafetyTreeState(safetyNamespace, { expandedKeys, selectedKey, selectedElement });
-      // Persist navigation history
-      setNavigationHistory({
-        entries: [...navHistory.entries],
-        cursor: navHistory.cursor,
-      });
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectionOnly, safetyNamespace, setSafetyTreeState, setNavigationHistory, state.expandedKeys, state.selectedKey, state.nodesByKey]);
+  }, [selectionOnly, safetyNamespace, setSafetyTreeState, state.expandedKeys, state.selectedKey, state.nodesByKey]);
 
   // Derive Ant Design tree data.
   // Depends only on structural state — nodesByKey, childKeysByParent, rootKeys.
@@ -898,10 +899,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
   // ---------------------------------------------------------------------------
   // Search
   // ---------------------------------------------------------------------------
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<SearchResultNode[]>([]);
-  const [searchLoading, setSearchLoading] = useState(false);
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { searchQuery, setSearchQuery, searchResults, searchLoading } = useTreeElementSearch(safetyNamespace || undefined, browseNamespace);
 
   // ---------------------------------------------------------------------------
   // navigateToTreeNode — simplified: no crossNsTarget, navigate within own namespace
@@ -913,9 +911,18 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
     name?: string;
     ancestorPath?: number[];
     suppressSelect?: boolean;
+    recordHistory?: boolean;
+    isCurrent?: () => boolean;
   }): Promise<boolean> => {
     const { nodeId, namespace, concept, name, suppressSelect } = params;
     const nsKey = `ns:${namespace}`;
+    const isCurrent = params.isCurrent ?? beginNavigation();
+
+    const select = (entry: SelectedTreeElement) => {
+      if (suppressSelect || !isCurrent()) return;
+      if (params.recordHistory !== false) navHistory.push(entry);
+      onSelect(entry);
+    };
 
     // Check namespace exists in the current list
     const nsExists = !!state.nodesByKey[nsKey]
@@ -923,7 +930,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
 
     if (!nsExists) {
       // Namespace not in tree — just notify parent
-      if (!suppressSelect) onSelect({ nodeId, namespace, concept, name });
+      select({ nodeId, namespace, concept, name });
       return false;
     }
 
@@ -980,7 +987,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
         ancestorPath = await api.namespaces.getAncestorPath(namespace, nodeId);
       } catch (err) {
         treeDebug.warn('[navigate] Failed to fetch ancestor path', { err: String(err) });
-        if (!suppressSelect) onSelect({ nodeId, namespace, concept, name });
+        select({ nodeId, namespace, concept, name });
         return false;
       }
     }
@@ -1140,6 +1147,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
       clearProgress();
     }
 
+    if (!isCurrent()) return false;
     // Expand the resolved ancestors (the chain without the target itself).
     const ancestorKeys = [nsKey, ...chain.slice(0, -1).map((id) => `${namespace}:${id}`)];
     dispatch({ type: 'EXPAND_ANCESTOR_PATH', keys: ancestorKeys });
@@ -1150,8 +1158,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
       // element in the center panel and say the tree could not show it.
       if (!suppressSelect) {
         message.warning('This element could not be revealed in the tree. It may be hidden by the tree display settings, or no longer present.');
-        navHistory.push({ nodeId, namespace, concept, name });
-        onSelect({ nodeId, namespace, concept, name });
+        select({ nodeId, namespace, concept, name });
       }
       return false;
     }
@@ -1162,12 +1169,11 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
       // a row click, using the local mirror for pages loaded before React commits.
       const target = localNodesByKey[targetKey];
       const navEntry = { nodeId, namespace, concept: target.concept, name: target.title };
-      navHistory.push(navEntry);
-      onSelect(navEntry);
+      select(navEntry);
       setTimeout(() => { treeRef.current?.scrollTo({ key: targetKey }); }, 0);
     }
     return true;
-  }, [state.loadedParents, state.nodesByKey, refreshNode, fetchChildren, onSelect, allNamespaces, navHistory, message]);
+  }, [state.loadedParents, state.nodesByKey, refreshNode, fetchChildren, onSelect, allNamespaces, navHistory, message, beginNavigation]);
 
   // Look for a loaded host before the shared async resolver queries graph data.
   // Used by the context menu and navigateToSelectedReference:
@@ -1282,7 +1288,6 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
     return true;
   }, []);
 
-  const referenceNavigationId = useRef(0);
   // Core "navigate to a reference child" routine. Extracted so both the imperative
   // navigateToReference (called with explicit host coordinates) and
   // navigateToSelectedReference (which resolves the target first) share one
@@ -1296,13 +1301,14 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
       hostNamespace: string,
       options: { name?: string; recordHistory?: boolean; treeKey?: string } = {},
     ) => {
-      const requestId = ++referenceNavigationId.current;
-      const contextKey = navigationScopeRef.current.contextKey;
-      const isCurrent = () => navigationMountedRef.current && referenceNavigationId.current === requestId
-        && navigationScopeRef.current.contextKey === contextKey;
+      const isCurrent = beginNavigation();
       let occurrence: Awaited<ReturnType<typeof findReferenceOccurrence>> = null;
       try {
-        occurrence = await findReferenceOccurrence(hostNodeId, hostNamespace, options.treeKey);
+        // Replay of an ordinary reference must use its recorded host, even
+        // when the current selection is a different occurrence of that host.
+        if (options.recordHistory !== false) {
+          occurrence = await findReferenceOccurrence(hostNodeId, hostNamespace, options.treeKey);
+        }
       } catch (err) {
         treeDebug.warn('[reference] usage occurrence unavailable; using declaration', { err: String(err) });
       }
@@ -1318,7 +1324,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
         if (preferred) {
           if (!materializeOccurrence(preferred, isCurrent)) return false;
         } else {
-          await navigateToTreeNode({ nodeId: hostNodeId, namespace: hostNamespace, concept: '', suppressSelect: true });
+          await navigateToTreeNode({ nodeId: hostNodeId, namespace: hostNamespace, concept: '', suppressSelect: true, isCurrent });
         }
         if (!isCurrent()) return false;
 
@@ -1345,7 +1351,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
                 ...(refKey.includes('via:') ? { treeKey: refKey } : {}),
               };
               dispatch({ type: 'SET_SELECTED', key: refKey });
-              if (options.recordHistory || refKey.includes('via:')) navHistory.push({ ...element, treeKey: refKey });
+              if (options.recordHistory !== false) navHistory.push({ ...element, treeKey: refKey });
               onSelect(element);
               // rc-tree keeps the previous flattened rows during its expand
               // animation. Retry scrolling until the selected row is rendered;
@@ -1382,7 +1388,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
       }
       return isCurrent() ? selectAtHost(null) : false;
     },
-    [findReferenceOccurrence, materializeOccurrence, navigateToTreeNode, refreshNode, onSelect, navHistory],
+    [findReferenceOccurrence, materializeOccurrence, navigateToTreeNode, refreshNode, onSelect, navHistory, beginNavigation],
   );
 
   // Imperative handle
@@ -1396,10 +1402,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
       navHistory.rename(nodeId, namespace, name);
     },
     async navigateToNode(nodeId: number, namespace: string, concept: string, usageContext?: SelectedTreeElement) {
-      const requestId = ++referenceNavigationId.current;
-      const contextKey = navigationScopeRef.current.contextKey;
-      const isCurrent = () => navigationMountedRef.current && referenceNavigationId.current === requestId
-        && navigationScopeRef.current.contextKey === contextKey;
+      const isCurrent = beginNavigation();
       try {
         if (concept === 'port_usage' && usageContext?.concept === 'part_usage' && usageContext.namespace === namespace) {
           try {
@@ -1408,7 +1411,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
             const loadedUsage = stateRef.current.nodesByKey[usageContext.treeKey ?? `${namespace}:${usageContext.nodeId}`];
             if (!usage && loadedUsage?.concept === 'part_usage') usage = { host: loadedUsage, steps: [] };
             if (!usage) {
-              const found = await navigateToTreeNode({ ...usageContext, suppressSelect: true });
+              const found = await navigateToTreeNode({ ...usageContext, suppressSelect: true, isCurrent });
               if (!isCurrent()) return;
               if (found) {
                 const host = stateRef.current.nodesByKey[`${namespace}:${usageContext.nodeId}`]
@@ -1455,14 +1458,15 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
           }
         }
         if (!isCurrent()) return;
-        await navigateToTreeNode({ nodeId, namespace, concept });
+        await navigateToTreeNode({ nodeId, namespace, concept, isCurrent });
       } catch (err) {
         treeDebug.error('[NamespaceTreePanel] navigateToNode failed', { err: String(err) });
       }
     },
     async navigateToNodeInScope(target) {
+      const isCurrent = beginNavigation();
       return navigateScopedTree(target, {
-        getScope: () => ({ ...navigationScopeRef.current, ready: navigationScopeRef.current.ready && navigationMountedRef.current }),
+        getScope: () => ({ ...navigationScopeRef.current, ready: navigationScopeRef.current.ready && isCurrent() }),
         hasRoot: ns => !!stateRef.current.nodesByKey[`ns:${ns}`],
         getAncestorPath: (ns, nodeId) => api.namespaces.getAncestorPath(ns, nodeId),
         fetchPage: (ns, parentNodeId, offset) => fetchChildren(ns, parentNodeId, offset, PAGE_SIZE),
@@ -1591,26 +1595,9 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
     },
   }), [state.nodesByKey, state.expandedKeys, navigateToTreeNode, fetchChildren, refreshNode, performNavigateToReference, resolveReferenceTarget, findReferenceOccurrence, materializeOccurrence]);
 
-  const handleSearchChange = useCallback((value: string) => {
-    setSearchQuery(value);
-    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
-    if (value.length < 2) { setSearchResults([]); return; }
-    searchTimerRef.current = setTimeout(async () => {
-      setSearchLoading(true);
-      try {
-        const result = await api.namespaces.search(value, 0, 50);
-        setSearchResults(selectionOnly && browseNamespace
-          ? result.results.filter(item => item.namespace === browseNamespace)
-          : result.results);
-      } catch { setSearchResults([]); }
-      finally { setSearchLoading(false); }
-    }, 300);
-  }, [selectionOnly, browseNamespace]);
-
   const handleSearchResultSelect = useCallback(async (_value: string, option: { result: SearchResultNode }) => {
     const result = option.result;
     setSearchQuery('');
-    setSearchResults([]);
     // Navigate within the element's own namespace — no crossNsTarget resolution
     await navigateToTreeNode({
       nodeId: result.nodeId,
@@ -1686,10 +1673,25 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
   // ---------------------------------------------------------------------------
   // handleSelect
   // ---------------------------------------------------------------------------
+  const selectRow = useCallback((row: SafetyTreeNode) => {
+    ++navigationId.current;
+    const key = String(row.key);
+    const record = stateRef.current.nodesByKey[key];
+    const host = record?.nodeType === 'reference' && record.parentKey
+      ? stateRef.current.nodesByKey[record.parentKey] : undefined;
+    const element: SelectedTreeElement = {
+      nodeId: row.nodeId, namespace: row.namespace, concept: row.concept, name: row.name,
+      ...(host ? { hostNodeId: host.nodeId, hostNamespace: host.namespace } : {}),
+      ...(key.includes('via:') ? { treeKey: key } : {}),
+    };
+    dispatch({ type: 'SET_SELECTED', key });
+    navHistory.push(record?.nodeType === 'reference' ? { ...element, treeKey: key } : element);
+    onSelect(element);
+    return element;
+  }, [navHistory.push, onSelect]);
+
   const handleSelect = useCallback((_keys: React.Key[], info: { node: EventDataNode<SafetyTreeNode> }) => {
     const treeNode = info.node as unknown as SafetyTreeNode;
-
-
 
     // Sentinel: load next page
     if (treeNode.concept === 'sentinel') {
@@ -1732,49 +1734,22 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
       return;
     }
 
-    // Reference node: open referenced element in center panel
-    if (treeNode.nodeType === 'reference') {
-      const record = state.nodesByKey[String(treeNode.key)];
-      if (record?.referenceTarget) {
-        dispatch({ type: 'SET_SELECTED', key: String(treeNode.key) });
-        const element = {
-          nodeId: record.referenceTarget.nodeId,
-          namespace: record.referenceTarget.namespace,
-          concept: record.referenceTarget.concept,
-          name: treeNode.name,
-        };
-        // Store the reference tree key and host info so back navigation restores the reference position
-        const treeKey = String(treeNode.key);
-        const host = record.parentKey ? state.nodesByKey[record.parentKey] : undefined;
-        const hostNodeId = host?.nodeId;
-        const hostNamespace = host?.namespace;
-        navHistory.push({ ...element, treeKey, hostNodeId, hostNamespace });
-        onSelect({ ...element, hostNodeId, hostNamespace, ...(treeKey.includes('via:') ? { treeKey } : {}) });
-      }
+    if (treeNode.nodeId === -1) {
+      ++navigationId.current;
+      dispatch({ type: 'SET_SELECTED', key: String(treeNode.key) });
+      onSelect(null);
       return;
     }
-
-    dispatch({ type: 'SET_SELECTED', key: String(treeNode.key) });
-    if (treeNode.nodeId === -1) { onSelect(null); return; }
-    const element = { nodeId: treeNode.nodeId, namespace: treeNode.namespace, concept: treeNode.concept, name: treeNode.name };
-    navHistory.push(element);
-    onSelect(element);
-  }, [onSelect, loadingMore, state.nodesByKey, fetchChildren]);
+    selectRow(treeNode);
+  }, [onSelect, loadingMore, state.nodesByKey, fetchChildren, selectRow]);
 
   const handleRightClick = useCallback((info: { event: React.MouseEvent; node: EventDataNode<SafetyTreeNode> }) => {
     info.event.preventDefault();
     const treeNode = info.node as unknown as SafetyTreeNode;
     if (treeNode.nodeId === -1) { setContextMenuNode(null); return; }
-    dispatch({ type: 'SET_SELECTED', key: String(treeNode.key) });
-    onSelect({ nodeId: treeNode.nodeId, namespace: treeNode.namespace, concept: treeNode.concept, name: treeNode.name,
-      ...(String(treeNode.key).includes('via:') ? { treeKey: String(treeNode.key) } : {}),
-    });
-    setContextMenuNode({ nodeId: treeNode.nodeId, namespace: treeNode.namespace, concept: treeNode.concept, name: treeNode.name,
-      ...(String(treeNode.key).includes('via:') ? { treeKey: String(treeNode.key) } : {}),
-    });
-
+    setContextMenuNode(selectRow(treeNode));
     setContextMenuPosition({ x: info.event.clientX, y: info.event.clientY });
-  }, [onSelect]);
+  }, [selectRow]);
 
   const handleExpand = useCallback((keys: React.Key[]) => {
     dispatch({ type: 'SET_EXPANDED', keys: keys.map(String) });
@@ -1807,7 +1782,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
       const revealed = await performNavigateToReference(
         created.nodeId, malfunctionNamespace, 'malfunction',
         createModalTarget.nodeId, createModalTarget.namespace,
-        { name: created.name, recordHistory: true },
+        { name: created.name },
       );
       if (revealed) return;
     } catch (err) {
@@ -1824,11 +1799,12 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
   // ---------------------------------------------------------------------------
   const restoreDefinitionLocation = useCallback((entry: HistoryEntry): boolean => {
     if (!entry.treeKey?.includes('via:')) return false;
+    ++navigationId.current;
     const record = stateRef.current.nodesByKey[entry.treeKey];
     if (!record) {
       // After a tree reset the former display occurrence may no longer exist.
       // Reveal the declaration instead of selecting a phantom history row.
-      void navigateToTreeNode({ ...entry, suppressSelect: false });
+      void navigateToTreeNode({ ...entry, recordHistory: false });
       return true;
     }
     const ancestors: string[] = [];
@@ -1847,73 +1823,15 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
     return true;
   }, [navigateToTreeNode, onSelect]);
 
-  const handleNavBack = useCallback(() => {
-    const entry = navHistory.back();
+  const restoreHistoryEntry = (entry: HistoryEntry | null) => {
     if (!entry || restoreDefinitionLocation(entry)) return;
     if (entry.hostNodeId !== undefined && entry.hostNamespace !== undefined) {
-      // This was a reference node — navigate to the reference position
-      navigateToTreeNode({ nodeId: entry.hostNodeId, namespace: entry.hostNamespace, concept: '', suppressSelect: true }).then(() => {
-        const hostKey = `${entry.hostNamespace}:${entry.hostNodeId}`;
-        dispatch({ type: 'EXPAND_ANCESTOR_PATH', keys: [hostKey] });
-        refreshNode({ nodeId: entry.hostNodeId!, namespace: entry.hostNamespace!, concept: '', name: '' }).then(() => {
-          setTimeout(() => {
-            if (entry.treeKey) {
-              dispatch({ type: 'SET_SELECTED', key: entry.treeKey });
-              onSelect({ nodeId: entry.nodeId, namespace: entry.namespace, concept: entry.concept, name: entry.name, hostNodeId: entry.hostNodeId, hostNamespace: entry.hostNamespace });
-              setTimeout(() => { treeRef.current?.scrollTo({ key: entry.treeKey! }); }, 50);
-            }
-          }, 50);
-        });
-      });
+      void performNavigateToReference(entry.nodeId, entry.namespace, entry.concept,
+        entry.hostNodeId, entry.hostNamespace, { name: entry.name, recordHistory: false });
     } else {
-      navigateToTreeNode({ nodeId: entry.nodeId, namespace: entry.namespace, concept: entry.concept, name: entry.name });
+      void navigateToTreeNode({ ...entry, recordHistory: false });
     }
-  }, [navHistory, navigateToTreeNode, refreshNode, onSelect, restoreDefinitionLocation]);
-
-  const handleNavForward = useCallback(() => {
-    const entry = navHistory.forward();
-    if (!entry || restoreDefinitionLocation(entry)) return;
-    if (entry.hostNodeId !== undefined && entry.hostNamespace !== undefined) {
-      // This was a reference node — navigate to the reference position
-      navigateToTreeNode({ nodeId: entry.hostNodeId, namespace: entry.hostNamespace, concept: '', suppressSelect: true }).then(() => {
-        const hostKey = `${entry.hostNamespace}:${entry.hostNodeId}`;
-        dispatch({ type: 'EXPAND_ANCESTOR_PATH', keys: [hostKey] });
-        refreshNode({ nodeId: entry.hostNodeId!, namespace: entry.hostNamespace!, concept: '', name: '' }).then(() => {
-          setTimeout(() => {
-            if (entry.treeKey) {
-              dispatch({ type: 'SET_SELECTED', key: entry.treeKey });
-              onSelect({ nodeId: entry.nodeId, namespace: entry.namespace, concept: entry.concept, name: entry.name, hostNodeId: entry.hostNodeId, hostNamespace: entry.hostNamespace });
-              setTimeout(() => { treeRef.current?.scrollTo({ key: entry.treeKey! }); }, 50);
-            }
-          }, 50);
-        });
-      });
-    } else {
-      navigateToTreeNode({ nodeId: entry.nodeId, namespace: entry.namespace, concept: entry.concept, name: entry.name });
-    }
-  }, [navHistory, navigateToTreeNode, refreshNode, onSelect, restoreDefinitionLocation]);
-
-  const handleNavGoTo = useCallback((index: number) => {
-    const entry = navHistory.goTo(index);
-    if (!entry || restoreDefinitionLocation(entry)) return;
-    if (entry.hostNodeId !== undefined && entry.hostNamespace !== undefined) {
-      navigateToTreeNode({ nodeId: entry.hostNodeId, namespace: entry.hostNamespace, concept: '', suppressSelect: true }).then(() => {
-        const hostKey = `${entry.hostNamespace}:${entry.hostNodeId}`;
-        dispatch({ type: 'EXPAND_ANCESTOR_PATH', keys: [hostKey] });
-        refreshNode({ nodeId: entry.hostNodeId!, namespace: entry.hostNamespace!, concept: '', name: '' }).then(() => {
-          setTimeout(() => {
-            if (entry.treeKey) {
-              dispatch({ type: 'SET_SELECTED', key: entry.treeKey });
-              onSelect({ nodeId: entry.nodeId, namespace: entry.namespace, concept: entry.concept, name: entry.name, hostNodeId: entry.hostNodeId, hostNamespace: entry.hostNamespace });
-              setTimeout(() => { treeRef.current?.scrollTo({ key: entry.treeKey! }); }, 50);
-            }
-          }, 50);
-        });
-      });
-    } else {
-      navigateToTreeNode({ nodeId: entry.nodeId, namespace: entry.namespace, concept: entry.concept, name: entry.name });
-    }
-  }, [navHistory, navigateToTreeNode, refreshNode, onSelect, restoreDefinitionLocation]);
+  };
 
   // ---------------------------------------------------------------------------
   // Render
@@ -1948,7 +1866,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
             size="small"
             icon={<LeftOutlined style={{ fontSize: 10 }} />}
             disabled={!navHistory.canGoBack}
-            onClick={handleNavBack}
+            onClick={() => restoreHistoryEntry(navHistory.back())}
             style={{ padding: '0 4px', height: 22, width: 22, minWidth: 22 }}
             title="Back (previous selection)"
           />
@@ -1957,12 +1875,12 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
             size="small"
             icon={<RightOutlined style={{ fontSize: 10 }} />}
             disabled={!navHistory.canGoForward}
-            onClick={handleNavForward}
+            onClick={() => restoreHistoryEntry(navHistory.forward())}
             style={{ padding: '0 4px', height: 22, width: 22, minWidth: 22 }}
             title="Forward (next selection)"
           />
           <Popover
-            trigger="hover"
+            trigger={['hover', 'click']}
             placement="bottomLeft"
             content={
               navHistory.entries.length === 0
@@ -1971,10 +1889,17 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
                   <div style={{ minWidth: 180 }}>
                     <div style={{ maxHeight: 240, overflowY: 'auto' }}>
                       {navHistory.entries.map((entry, idx) => (
-                        <div
+                        <button
+                          type="button"
+                          aria-current={idx === navHistory.cursor ? 'true' : undefined}
                           key={`${entry.namespace}:${entry.nodeId}:${idx}`}
-                          onClick={() => handleNavGoTo(idx)}
+                          onClick={() => restoreHistoryEntry(navHistory.goTo(idx))}
                           style={{
+                            width: '100%',
+                            border: 0,
+                            color: 'inherit',
+                            textAlign: 'left',
+                            fontFamily: 'inherit',
                             padding: '4px 8px',
                             fontSize: 12,
                             cursor: 'pointer',
@@ -1991,7 +1916,7 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
                             {entry.name || `(${entry.concept})`}
                           </span>
                           <span style={{ color: token.colorTextSecondary, fontSize: 10, flexShrink: 0 }}>{entry.concept}</span>
-                        </div>
+                        </button>
                       ))}
                     </div>
                     <div style={{ borderTop: `1px solid ${token.colorBorderSecondary}`, marginTop: 6, paddingTop: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -2010,25 +1935,15 @@ export const NamespaceTreePanel = forwardRef<NamespaceTreePanelHandle, Namespace
                 )
             }
           >
-            <span
-              style={{
-                fontSize: 11,
-                color: token.colorTextSecondary,
-                marginLeft: 4,
-                cursor: 'default',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 3,
-              }}
-            >
-              <HistoryOutlined style={{ fontSize: 10 }} />
+            <Button type="text" size="small" icon={<HistoryOutlined aria-hidden="true" style={{ fontSize: 10 }} />}
+              style={{ height: 22, padding: '0 4px', fontSize: 11, color: token.colorTextSecondary }}>
               Selection history
-            </span>
+            </Button>
           </Popover>
         </div>
         <AutoComplete
           value={searchQuery}
-          onChange={handleSearchChange}
+          onChange={setSearchQuery}
           options={searchResults.map((r) => ({
             value: `${r.namespace}:${r.nodeId}`,
             label: (

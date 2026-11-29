@@ -17,7 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useQueries } from '@tanstack/react-query';
 import type { NamespaceInfo } from '@riacore/app-contracts';
 import type { MetamodelRenderingConfig } from '@riacore/app-contracts';
@@ -26,7 +26,30 @@ import { metamodelRenderingQueryKey } from '../../../../../hooks/useMetamodelRen
 import { useWorkspaceQueryEnabled } from '../../../../../hooks/useWorkspaceQueryEnabled';
 import { useWorkspaceState } from '../../../../../hooks/useWorkspaceState';
 import { useAllNamespaces } from './useTreeQueries';
-import { buildSysmlDecorations } from '../config/nodeTypeConfig';
+import { buildSysmlDecorations, type NodeDecoration } from '../config/nodeTypeConfig';
+import { conceptPresentationFor, importerConceptPresentations } from '@riacore/app-contracts';
+import { useImporterCatalog } from '../../../../../hooks/useImporterCatalog';
+import { getNamespaceDecorationByMetamodel } from '../../../../../lib/namespaceTypeDecoration';
+
+/**
+ * Overlay key under which the namespace decoration of a metamodel is stored.
+ * A colon cannot occur in a concept name, so these keys never collide with
+ * concept entries, and the overlay identity — which the tree's icon cache is
+ * keyed on — changes when the importer catalog arrives.
+ */
+export function namespaceDecorationKey(metamodel: string): string {
+  return `@namespace:${metamodel}`;
+}
+
+/**
+ * Concept decoration declared by the installed importers' package data
+ * (`presentation.concepts`), for callers that render imported concepts
+ * outside the tree. `undefined` until the catalog has loaded.
+ */
+export function useImporterConceptDecorations(): Record<string, NodeDecoration> | undefined {
+  const importers = useImporterCatalog();
+  return useMemo(() => (importers ? buildSysmlDecorations(importerConceptPresentations(importers)) : undefined), [importers]);
+}
 
 /**
  * The metamodel overlay for tree rows and related-element rows.
@@ -50,7 +73,15 @@ import { buildSysmlDecorations } from '../config/nodeTypeConfig';
  *
  * Note the overlay sits *below* the static NODE_TYPE_CONFIG in
  * `getNodeDecoration`'s precedence, so broadening the fetch cannot change how
- * an ARXML or safety concept already renders.
+ * an analysis concept already renders.
+ *
+ * The installed importers' concept presentation (`presentation.concepts` in
+ * package data, importer plug-in plan WP4) is merged *over* the metamodel
+ * rendering config, keeping the precedence the former static importer table
+ * had. It is read from the catalog at runtime, so it also decorates
+ * workspaces imported before the package data existed. The overlay also
+ * carries the namespace decoration of every present metamodel under
+ * {@link namespaceDecorationKey}.
  */
 export function useTreeDecorations() {
   const workspaceQueryEnabled = useWorkspaceQueryEnabled();
@@ -73,7 +104,12 @@ export function useTreeDecorations() {
   // and calling a hook per element of a varying array breaks the rules of hooks.
   // The query key and options mirror useMetamodelRendering so both share one
   // cache entry and one invalidation.
-  const results = useQueries({
+  // useQueries structurally shares the combined data. Adding a metamodel can
+  // change the number of queries without changing the shape of the memo deps.
+  const combine = useCallback((results: { data: MetamodelRenderingConfig | undefined }[]) =>
+    results.map((result, i) => ({ metamodel: metamodels[i], config: result.data })), [metamodels]);
+  const configs = useQueries({
+    combine,
     queries: metamodels.map((metamodel) => ({
       queryKey: metamodelRenderingQueryKey(metamodel),
       queryFn: () => api.metamodel.getRenderingConfig(metamodel),
@@ -83,25 +119,38 @@ export function useTreeDecorations() {
     })),
   });
 
-  // Depend on the resolved configs, not on `results` — useQueries returns a new
-  // array every render, which would rebuild the overlay each time and, via the
-  // configVersion counter in NamespaceTreePanel, invalidate the icon cache for
-  // every node on every render.
-  const configs = results.map((r) => r.data);
-  const configKey = metamodels.join('\u0001');
+  const importers = useImporterCatalog();
 
   return useMemo(() => {
-    const merged: MetamodelRenderingConfig = {};
-    let any = false;
-    for (const config of configs) {
+    const importerConcepts = importers ? importerConceptPresentations(importers) : {};
+    const merged: Record<string, { icon?: string; color?: string }> = {};
+    let any = importers !== undefined;
+    for (const { config } of configs) {
       if (!config) continue;
       any = true;
-      Object.assign(merged, config);
+      for (const [concept, rendering] of Object.entries(config)) {
+        // A metamodel entry that declares neither icon nor color must not mask
+        // the importer's package decoration (for example a `prefix_*`
+        // pattern for generated concepts, RIA-GAP-110); a missing half is
+        // filled from it. With no package decoration either, the entry is
+        // left out and the static default applies, as the synthesized default
+        // did before.
+        const fallback = conceptPresentationFor(importerConcepts, concept);
+        if (!rendering.icon && !rendering.color && !fallback) continue;
+        merged[concept] = { icon: rendering.icon || fallback?.icon, color: rendering.color || fallback?.color };
+      }
     }
+    // Exact package entries win over the metamodel rendering, as the former
+    // static importer table did; prefix patterns stay patterns.
+    Object.assign(merged, importerConcepts);
     // undefined rather than an empty object: callers treat "no overlay yet" as
     // distinct from "overlay with nothing in it", and the tests rely on it.
     if (!any) return undefined;
-    return buildSysmlDecorations(merged);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [configKey, ...configs]);
+    const overlay: Record<string, NodeDecoration> = buildSysmlDecorations(merged);
+    for (const { metamodel } of configs) {
+      const decoration = getNamespaceDecorationByMetamodel(metamodel, importers);
+      if (decoration) overlay[namespaceDecorationKey(metamodel)] = { icon: decoration.icon, color: decoration.color };
+    }
+    return overlay;
+  }, [configs, importers]);
 }

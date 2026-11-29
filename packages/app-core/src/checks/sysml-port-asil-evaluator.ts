@@ -17,7 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import type { CheckElementReference, CheckFinding, CheckFindingEndpoint, UserCheckDefinition } from '@riacore/app-contracts';
+import type { CheckElementReference, CheckFinding, CheckFindingEndpoint, SysmlPortAsilEvaluator, UserCheckDefinition } from '@riacore/app-contracts';
 
 interface Element {
   id: number;
@@ -56,7 +56,7 @@ function attributes(value: unknown): Record<string, unknown> {
 /** Evaluate one immutable fact result from the read-only SysML default query. */
 export function evaluateSysmlPortAsil(
   rows: Record<string, unknown>[],
-  evaluator: NonNullable<UserCheckDefinition['evaluator']>,
+  evaluator: SysmlPortAsilEvaluator,
 ): EvaluatedCheckRows {
   const nodes = new Map<number, Element>();
   const outgoing = new Map<number, Map<string, Set<number>>>();

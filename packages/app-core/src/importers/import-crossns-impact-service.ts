@@ -30,11 +30,26 @@ import type {
   CrossNsSnapshot,
   BoundaryNodeSnapshot,
   AffectedEdge,
+  CategoryChangedEntry,
+  CategoryLinkPolicyMode,
   ImpactReport,
   OrphanedEntry,
   ModifiedEntry,
 } from '@riacore/app-contracts';
 import type { IDbModule } from '../db/db-module.js';
+import { findEngineNamespace, inNamespace } from '../namespaces/engine-namespaces.js';
+import {
+  decideLinkPolicy,
+  describeLinkPolicyFailure,
+  EndpointPolicyResolver,
+  ucmCategoriesFor,
+  type PolicyQueryRunner,
+} from '../ucm/link-policy.js';
+
+/** Options of the category link policy (plan WP23); the default mode is `warn`. */
+export interface ImpactPolicyOptions {
+  mode?: CategoryLinkPolicyMode;
+}
 
 // ---------------------------------------------------------------------------
 // Interface
@@ -42,10 +57,17 @@ import type { IDbModule } from '../db/db-module.js';
 
 export interface IImportCrossNsImpactService {
   snapshotBoundary(namespace: string): Promise<CrossNsSnapshot>;
+  /**
+   * Classify boundary nodes as orphaned, modified or stable. Unless the policy
+   * mode is `off`, a matched node whose UCM categories changed and no longer
+   * satisfy a link's category policy is also reported as `categoryChanged`;
+   * in `enforce` mode those links are not reconnected.
+   */
   classifyImpact(
     snapshot: CrossNsSnapshot,
     namespace: string,
     runId: string,
+    options?: ImpactPolicyOptions,
   ): Promise<ImpactReport>;
   /**
    * Re-create cross-NS edges for stable and modified boundary nodes.
@@ -67,7 +89,55 @@ export interface IImportCrossNsImpactService {
   reconnectOrphanedEntry(
     entry: OrphanedEntry,
     newImportedNodeId: number,
+    options?: ImpactPolicyOptions,
   ): Promise<number>;
+}
+
+/** Identity of one affected link of a boundary node. */
+function edgeKey(stablePath: string, edge: AffectedEdge): string {
+  return [stablePath, edge.relationship, edge.metamodel, edge.sourceNamespace, edge.targetNamespace,
+    edge.authoredNamespace, edge.authoredStableId ?? '', String(edge.authoredNodeId)].join('\u0000');
+}
+
+function sameCategories(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+/**
+ * The category-changed outcome: matched boundary nodes whose categories differ
+ * from the snapshot's and fail the policy of some of their links.
+ */
+async function classifyCategoryChanges(
+  db: PolicyQueryRunner,
+  namespace: string,
+  matched: ReadonlyArray<{ entry: BoundaryNodeSnapshot; newNodeId: number }>,
+  mode: CategoryLinkPolicyMode,
+): Promise<CategoryChangedEntry[]> {
+  if (mode === 'off' || matched.length === 0) return [];
+  const found = await ucmCategoriesFor(db, namespace, matched.map(item => item.newNodeId));
+  const resolver = new EndpointPolicyResolver(db);
+  const changed: CategoryChangedEntry[] = [];
+  for (const { entry, newNodeId } of matched) {
+    const before = entry.categories ?? [];
+    const after = found.categories.get(newNodeId) ?? [];
+    if (sameCategories(before, after) && (entry.categories !== undefined) === found.categorized) continue;
+    const failing: AffectedEdge[] = [];
+    for (const edge of entry.affectedEdges) {
+      const resolved = await resolver.resolve(edge.metamodel, edge.relationship);
+      if (!decideLinkPolicy(resolved, { categorized: found.categorized, categories: after }).satisfied) failing.push(edge);
+    }
+    if (failing.length === 0) continue;
+    changed.push({
+      stablePath: entry.stablePath,
+      concept: entry.concept,
+      newNodeId,
+      before,
+      after,
+      affectedEdges: failing,
+      reconnected: mode !== 'enforce',
+    });
+  }
+  return changed;
 }
 
 // ---------------------------------------------------------------------------
@@ -125,13 +195,16 @@ interface ResolvedConceptInstance {
   stableId: string;
 }
 
-async function resolveConceptInstance(
+async function resolveImportedTarget(
   dbModule: IDbModule,
   nodeId: number,
 ): Promise<ResolvedConceptInstance | null> {
+  // The namespace name comes from the directory row that points at the
+  // node's engine namespace (docs/knowledge/persistence/native-namespaces.md).
   const rows = await dbModule.runQuery(
     `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-     RETURN ci.node_id AS nodeId, ci.namespace AS namespace,
+     OPTIONAL MATCH (nsr:RIA_UNIV_Namespace) WHERE nsr.engine_namespace = namespace(ci)
+     RETURN ci.node_id AS nodeId, nsr.name AS namespace,
             ci.concept AS concept, ci.attributes AS attributes`,
     { nodeId },
   );
@@ -142,7 +215,9 @@ async function resolveConceptInstance(
     namespace: String(rows[0].namespace ?? ''),
     concept: String(rows[0].concept ?? ''),
     attributes,
-    stableId: extractStableId(attributes),
+    // Cross-namespace load resolves imported endpoints by stable_path. An
+    // AUTOSAR UUID can survive a rename even though that path has changed.
+    stableId: typeof attributes.stable_path === 'string' ? attributes.stable_path : '',
   };
 }
 
@@ -155,10 +230,12 @@ async function resolveAuthoredEndpoint(
   dbModule: IDbModule,
   edge: AffectedEdge,
 ): Promise<ResolvedConceptInstance | null> {
-  const rows = await dbModule.runQuery(
-    `MATCH (ci:RIA_UNIV_ConceptInstance)
-     WHERE ci.namespace = $namespace AND ci.concept = $concept
-     RETURN ci.node_id AS nodeId, ci.namespace AS namespace,
+  // An authored namespace that no longer exists has no endpoint to resolve.
+  const engine = await findEngineNamespace(dbModule, edge.authoredNamespace);
+  const rows = engine === null ? [] : await dbModule.runQuery(
+    `MATCH (ci:RIA_UNIV_ConceptInstance ${inNamespace(engine)})
+     WHERE ci.concept = $concept
+     RETURN ci.node_id AS nodeId, $namespace AS namespace,
             ci.concept AS concept, ci.attributes AS attributes`,
     { namespace: edge.authoredNamespace, concept: edge.authoredConcept },
   );
@@ -207,15 +284,23 @@ function buildCrossNsAttributes(sourceStableId: string, targetStableId: string):
 // Snapshot Cypher — UNION of source and target cross-NS edges
 // ---------------------------------------------------------------------------
 
-const SNAPSHOT_QUERY = `
-MATCH (ci:RIA_UNIV_ConceptInstance)-[:RIA_UNIV_CROSSNS_INSTANCE_REL]->(authored:RIA_UNIV_ConceptInstance)
-WHERE ci.namespace = $namespace
-  AND authored.namespace <> $namespace
-MATCH (authNs:RIA_UNIV_Namespace {name: authored.namespace})
-WHERE authNs.namespace_role = 'authored'
+/**
+ * The boundary links of the namespace selected by `sel` (its engine namespace,
+ * docs/knowledge/persistence/native-namespaces.md). Content is selected by
+ * membership; the authored endpoint's namespace NAME comes from the directory
+ * row that points at its engine namespace, and cross-namespace records keep
+ * names, so they are joined on that name.
+ */
+function snapshotQuery(sel: string): string {
+  return `
+MATCH (ci:RIA_UNIV_ConceptInstance ${sel})-[:RIA_UNIV_CROSSNS_INSTANCE_REL]->(authored:RIA_UNIV_ConceptInstance)
+WHERE namespace(authored) <> namespace(ci)
+MATCH (authNs:RIA_UNIV_Namespace)
+WHERE authNs.engine_namespace = namespace(authored)
+  AND authNs.namespace_role = 'authored'
 MATCH (xr:RIA_UNIV_CrossNSRelationshipInstance)
 WHERE xr.source_namespace = $namespace
-  AND xr.target_namespace = authored.namespace
+  AND xr.target_namespace = authNs.name
   AND xr.source_node_id = ci.node_id
   AND xr.target_node_id = authored.node_id
 RETURN ci.node_id AS boundaryNodeId,
@@ -226,20 +311,20 @@ RETURN ci.node_id AS boundaryNodeId,
        xr.source_namespace AS sourceNamespace,
        xr.target_namespace AS targetNamespace,
        authored.node_id AS authoredNodeId,
-       authored.namespace AS authoredNamespace,
+       authNs.name AS authoredNamespace,
        authored.concept AS authoredConcept,
        authored.attributes AS authoredAttributes
 
 UNION ALL
 
-MATCH (authored:RIA_UNIV_ConceptInstance)-[:RIA_UNIV_CROSSNS_INSTANCE_REL]->(ci:RIA_UNIV_ConceptInstance)
-WHERE ci.namespace = $namespace
-  AND authored.namespace <> $namespace
-MATCH (authNs:RIA_UNIV_Namespace {name: authored.namespace})
-WHERE authNs.namespace_role = 'authored'
+MATCH (authored:RIA_UNIV_ConceptInstance)-[:RIA_UNIV_CROSSNS_INSTANCE_REL]->(ci:RIA_UNIV_ConceptInstance ${sel})
+WHERE namespace(authored) <> namespace(ci)
+MATCH (authNs:RIA_UNIV_Namespace)
+WHERE authNs.engine_namespace = namespace(authored)
+  AND authNs.namespace_role = 'authored'
 MATCH (xr:RIA_UNIV_CrossNSRelationshipInstance)
 WHERE xr.target_namespace = $namespace
-  AND xr.source_namespace = authored.namespace
+  AND xr.source_namespace = authNs.name
   AND xr.target_node_id = ci.node_id
   AND xr.source_node_id = authored.node_id
 RETURN ci.node_id AS boundaryNodeId,
@@ -250,16 +335,21 @@ RETURN ci.node_id AS boundaryNodeId,
        xr.source_namespace AS sourceNamespace,
        xr.target_namespace AS targetNamespace,
        authored.node_id AS authoredNodeId,
-       authored.namespace AS authoredNamespace,
+       authNs.name AS authoredNamespace,
        authored.concept AS authoredConcept,
        authored.attributes AS authoredAttributes
 `;
+}
 
-const CLASSIFICATION_QUERY = `
-MATCH (ci:RIA_UNIV_ConceptInstance)
-WHERE ci.namespace = $namespace
-RETURN ci.node_id AS nodeId, ci.attributes AS attributes, ci.concept AS concept
-`;
+/** Every concept instance of `namespace`; none when the namespace does not exist. */
+async function namespaceConcepts(dbModule: IDbModule, namespace: string): Promise<Record<string, unknown>[]> {
+  const engine = await findEngineNamespace(dbModule, namespace);
+  if (engine === null) return [];
+  return dbModule.runQuery(
+    `MATCH (ci:RIA_UNIV_ConceptInstance ${inNamespace(engine)})
+     RETURN ci.node_id AS nodeId, ci.attributes AS attributes, ci.concept AS concept`,
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Factory
@@ -274,11 +364,8 @@ export function createImportCrossNsImpactService(
     // -----------------------------------------------------------------
     async snapshotBoundary(namespace: string): Promise<CrossNsSnapshot> {
       // Check if namespace exists; return empty snapshot if not
-      const nsRows = await dbModule.runQuery(
-        `MATCH (ns:RIA_UNIV_Namespace) WHERE ns.name = $namespace RETURN count(ns) AS cnt`,
-        { namespace },
-      );
-      if (Number(nsRows[0]?.cnt ?? 0) === 0) {
+      const engine = await findEngineNamespace(dbModule, namespace);
+      if (engine === null) {
         return {
           namespace,
           boundaryNodes: [],
@@ -286,7 +373,7 @@ export function createImportCrossNsImpactService(
         };
       }
 
-      const rows = await dbModule.runQuery(SNAPSHOT_QUERY, { namespace });
+      const rows = await dbModule.runQuery(snapshotQuery(inNamespace(engine)), { namespace });
 
       // Group rows by boundaryNodeId
       const groupMap = new Map<
@@ -324,9 +411,14 @@ export function createImportCrossNsImpactService(
         }
       }
 
+      // UCM categories of the boundary nodes, for the category-changed outcome.
+      const found = groupMap.size > 0
+        ? await ucmCategoriesFor(dbModule, namespace, [...groupMap.keys()])
+        : { categorized: false, categories: new Map<number, string[]>() };
+
       // Build BoundaryNodeSnapshot array
       const boundaryNodes: BoundaryNodeSnapshot[] = [];
-      for (const [, entry] of groupMap) {
+      for (const [boundaryNodeId, entry] of groupMap) {
         const stablePath =
           typeof entry.attributes.stable_path === 'string'
             ? entry.attributes.stable_path
@@ -336,6 +428,7 @@ export function createImportCrossNsImpactService(
           concept: entry.concept,
           attributes: entry.attributes,
           affectedEdges: entry.edges,
+          ...(found.categorized ? { categories: found.categories.get(boundaryNodeId) ?? [] } : {}),
         });
       }
 
@@ -353,9 +446,10 @@ export function createImportCrossNsImpactService(
       snapshot: CrossNsSnapshot,
       namespace: string,
       runId: string,
+      options: ImpactPolicyOptions = {},
     ): Promise<ImpactReport> {
       // Load all new namespace nodes
-      const rows = await dbModule.runQuery(CLASSIFICATION_QUERY, { namespace });
+      const rows = await namespaceConcepts(dbModule, namespace);
 
       // Build stable_path → { nodeId, attributes, concept } map
       const newNsMap = new Map<
@@ -385,6 +479,7 @@ export function createImportCrossNsImpactService(
 
       const orphaned: OrphanedEntry[] = [];
       const modified: ModifiedEntry[] = [];
+      const matched: Array<{ entry: BoundaryNodeSnapshot; newNodeId: number }> = [];
       let stableCount = 0;
 
       for (const entry of snapshot.boundaryNodes) {
@@ -415,6 +510,7 @@ export function createImportCrossNsImpactService(
 
           orphaned.push(orphanedEntry);
         } else {
+          matched.push({ entry, newNodeId: newNode.nodeId });
           // Match found — compare attributes
           const changedKeys = diffAttributeKeys(
             entry.attributes,
@@ -437,12 +533,14 @@ export function createImportCrossNsImpactService(
         }
       }
 
+      const categoryChanged = await classifyCategoryChanges(dbModule, namespace, matched, options.mode ?? 'warn');
       return {
         namespace,
         runId,
         orphaned,
         modified,
         stableCount,
+        ...(categoryChanged.length > 0 ? { categoryChanged } : {}),
       };
     },
 
@@ -459,7 +557,7 @@ export function createImportCrossNsImpactService(
       // For stable nodes, we need to query the namespace
 
       // Load all new namespace nodes to resolve stable node IDs
-      const rows = await dbModule.runQuery(CLASSIFICATION_QUERY, { namespace });
+      const rows = await namespaceConcepts(dbModule, namespace);
       const newNsMap = new Map<string, number>();
       for (const row of rows) {
         const attrs = safeParseAttributes(row.attributes);
@@ -495,10 +593,18 @@ export function createImportCrossNsImpactService(
         }
       }
 
+      // Category-changed links are not reconnected in enforce mode (plan WP23).
+      const withheld = new Set<string>();
+      for (const entry of report.categoryChanged ?? []) {
+        if (entry.reconnected) continue;
+        for (const edge of entry.affectedEdges) withheld.add(edgeKey(entry.stablePath, edge));
+      }
+
       let reconnected = 0;
       const touchedSourceNamespaces = new Set<string>();
 
       for (const { newImportedNodeId, importedStablePath, edge } of edgesToReconnect) {
+        if (withheld.has(edgeKey(importedStablePath, edge))) continue;
         // Use metamodel and direction captured in the snapshot edge —
         // no need to look up NamespaceRelation gates.
         const metamodel = edge.metamodel;
@@ -563,8 +669,9 @@ export function createImportCrossNsImpactService(
     async reconnectOrphanedEntry(
       entry: OrphanedEntry,
       newImportedNodeId: number,
+      options: ImpactPolicyOptions = {},
     ): Promise<number> {
-      const importedTarget = await resolveConceptInstance(dbModule, newImportedNodeId);
+      const importedTarget = await resolveImportedTarget(dbModule, newImportedNodeId);
       if (!importedTarget) {
         throw new Error(`Reconnect target with node_id ${newImportedNodeId} no longer exists`);
       }
@@ -572,6 +679,26 @@ export function createImportCrossNsImpactService(
         throw new Error(
           `Reconnect target must be a '${entry.concept}', but '${importedTarget.concept}' was selected`,
         );
+      }
+      if (!importedTarget.stableId) {
+        throw new Error(`Reconnect target with node_id ${newImportedNodeId} has no stable_path`);
+      }
+      if (options.mode === 'enforce') {
+        // A manual reconnect is a new link: in enforce mode it must satisfy
+        // the category policy of every affected relationship.
+        const found = await ucmCategoriesFor(dbModule, importedTarget.namespace, [importedTarget.nodeId]);
+        const categories = found.categories.get(importedTarget.nodeId) ?? [];
+        const resolver = new EndpointPolicyResolver(dbModule);
+        for (const edge of entry.affectedEdges) {
+          const resolved = await resolver.resolve(edge.metamodel, edge.relationship);
+          const decision = decideLinkPolicy(resolved, { categorized: found.categorized, categories });
+          if (!decision.satisfied) {
+            throw new Error(`Category link policy: ${describeLinkPolicyFailure(edge.relationship, {
+              ...decision, policy: resolved.policy, categories, importedNamespace: importedTarget.namespace,
+              importedLabel: importedTarget.stableId || undefined,
+            })}`);
+          }
+        }
       }
 
       let reconnected = 0;

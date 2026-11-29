@@ -1,0 +1,46 @@
+{
+  "id": "io.riacore.importer.sphinx-needs",
+  "displayName": "Sphinx-Needs",
+  "version": "0.1.0",
+  "publisher": "RiaCore",
+  "protocol": "ria-importer/1",
+  "engines": { "riacore": ">=0.6.0", "node": ">=24 <25" },
+  "entry": "dist/importer.mjs",
+  "sourceType": "sphinx_needs_json",
+  "aliases": ["sphinx_needs"],
+  "metamodel": {
+    "name": "SN",
+    "kind": "generated",
+    "version": 1,
+    "writes": { "1": "importer-data/metamodel/sphinx-needs-dynamic.linkml.yaml" },
+    "registeredName": "per-namespace",
+    "extensionPolicy": {
+      "conceptBases": ["need_base"],
+      "attributeTargets": ["need_base", "subtypes:need_base"],
+      "attributeKinds": ["string", "integer", "float", "boolean"],
+      "allowMultivaluedAttributes": true,
+      "relationships": [{ "domainBase": "need_base", "rangeBase": "need_base", "includeSubtypes": true, "containment": false }],
+      "maxConcepts": 1000,
+      "maxAttributes": 10000,
+      "maxRelationships": 1000
+    }
+  },
+  "categorization": { "path": "importer-data/categorization/rules.json", "ucm": ">=0.1.0 <0.2.0" },
+  "configVersion": 1,
+  "properties": "importer-data/config-schema.json",
+  "configTemplate": "importer-data/config-template/sn-import-config.yaml",
+  "detect": {
+    "priority": 30,
+    "fileGlobs": ["**/needs.json"],
+    "configKeys": ["needs_file"],
+    "rules": [
+      { "filenameContains": ["sphinx"] },
+      { "filenameContains": ["needs"] },
+      { "formatContains": "sphinx" },
+      { "stringKeys": ["needs_file"] },
+      { "includeContains": "needs.json" }
+    ]
+  },
+  "capabilities": { "childProcess": false, "workers": false, "nativeAddons": false },
+  "presentation": { "label": "SW Requirements", "icon": "FileTextOutlined", "color": "#52c41a", "concepts": "importer-data/presentation/concepts.json" }
+}

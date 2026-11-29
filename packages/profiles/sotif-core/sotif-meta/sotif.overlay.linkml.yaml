@@ -40,7 +40,7 @@ description: >-
   triggering conditions rather than a Severity/Occurrence/Detection risk rating.
   Risk Rating is reduced to a free-text residual-risk argument that references
   the scenario-based validation evidence.
-version: "1.0.0"
+version: "1.1.1"
 
 prefixes:
   linkml: https://w3id.org/linkml/
@@ -104,7 +104,8 @@ annotations:
               "id": "requirements",
               "title": "Question 4: Are the requirements linked?",
               "paragraphs": [
-                "Link the requirements (e.g. performance or ODD requirements) that the concern relates to."
+                "Link performance or operational design domain requirements that the concern could violate under Potentially violated requirements.",
+                "Use Risk reduction requirements for measures that prevent or detect the concern or mitigate its effects."
               ]
             },
             {
@@ -143,6 +144,8 @@ classes:
       - has_risk_rating
       - has_safety_requirements
       - has_direct_requirements
+      - has_risk_reduction_requirement_internal
+      - has_risk_reduction_requirement_external
       - has_safety_tasks
       - has_functional_insufficiencies
       - has_triggering_conditions

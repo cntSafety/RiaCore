@@ -40,6 +40,16 @@ export interface ProfileSchemaMetadata {
   description?: string;
 }
 
+/**
+ * Categories an imported endpoint of an authored relationship must carry, from
+ * the slot annotation `ria_imported_endpoint` (UCM proposal, G7): the element
+ * must carry every category of at least one alternative. Only UCM element
+ * terms; `ucm:Uncategorized` never matches.
+ */
+export interface ImportedEndpointPolicy {
+  anyOf: string[][];
+}
+
 export interface ProfileSlotMetadata {
   name: string;
   order: number;
@@ -51,6 +61,8 @@ export interface ProfileSlotMetadata {
   identifier: boolean;
   containment: boolean;
   defaultValue?: string;
+  /** Category link policy for an imported endpoint (`ria_imported_endpoint`). */
+  importedEndpoint?: ImportedEndpointPolicy;
 }
 
 export interface ProfileClassMetadata {

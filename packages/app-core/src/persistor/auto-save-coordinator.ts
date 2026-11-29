@@ -50,7 +50,9 @@
  *
  * - **Temp namespaces are excluded.** Supervised and branch-update flows import
  *   into namespaces marked `namespace_role = 'supervised_update_temp'`. Those are
- *   scratch state for a diff and must never reach `ria-data/`.
+ *   scratch state for a diff and must never reach `ria-data/`. Every reserved
+ *   namespace (staging, retired and Git-update generations, plan WP10) is
+ *   excluded by its name as well.
  *
  * - **No mutex here.** `persistor-store.ts` already serializes every `store()`
  *   variant through a per-`workingDir` promise chain, so a background flush
@@ -66,7 +68,9 @@
 import type { IDbModule, AppCoreLogger } from '../db/db-module.js';
 import type { IWorkspaceService } from '../workspace/workspace-service.js';
 import type { MutationScope } from '../dispatch/channel-registry.js';
-import type { IPersistorService } from './persistor-types.js';
+import { workspaceRevisionTracker, type WorkspaceRevision } from '../workspace/workspace-revision.js';
+import type { IPersistorService, StoreResult } from './persistor-types.js';
+import { notReservedNamespace } from '../namespaces/reserved-namespaces.js';
 
 /** Namespace role used for scratch namespaces that must never be persisted. */
 const TEMP_NAMESPACE_ROLE = 'supervised_update_temp';
@@ -109,7 +113,13 @@ export interface IAutoSaveCoordinator {
    * Resolve once any pending or in-flight flush has settled. Used by tests and
    * by shutdown paths that must not lose a pending save.
    */
-  flush(): Promise<void>;
+  flush(options?: { requireSuccess?: boolean }): Promise<void>;
+
+  /** Completed publication covering this namespace and the current workspace revision, if any. */
+  storedNamespace(workingDir: string, namespace: string): StoreResult | undefined;
+
+  /** Discard retry state once the owning workspace's DB has been released. */
+  workspaceClosed(): void;
 
   /** True while a store is in flight or a debounce timer is armed. */
   isPending(): boolean;
@@ -148,12 +158,20 @@ export function createAutoSaveCoordinator(
   let universeDirty = false;
   let fullDirty = false;
 
+  // A store can stamp a namespace hash before failing later in the batch, or
+  // after a concurrent mutation marked it dirty. Recheck the original scope
+  // on retry, restricted to eligible namespaces still in the same open DB.
+  let retryScope: { workingDir: string; generation?: number; names: string[] } | undefined;
+
+  const revisions = workspaceRevisionTracker(dbModule);
+  let publication: { workingDir: string; revision: WorkspaceRevision; result: StoreResult } | undefined;
+
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: Promise<void> | null = null;
   /** Set when markDirty arrives while a flush is running, so we re-run after. */
   let requeued = false;
   /** Whether the most recent round failed — gates retry so we never spin. */
-  let lastFlushFailed = false;
+  let lastError: string | undefined;
 
   function hasPendingWork(): boolean {
     return namespaceDirty || universeDirty || fullDirty;
@@ -163,13 +181,14 @@ export function createAutoSaveCoordinator(
    * Resolve the namespaces whose DB content has diverged from `ria-data/`.
    * Excludes supervised-update scratch namespaces.
    */
-  async function resolveDirtyNamespaces(): Promise<string[]> {
+  async function resolveDirtyNamespaces(retryNames: string[]): Promise<string[]> {
     const rows = await dbModule.runQuery(
       `MATCH (ns:RIA_UNIV_Namespace)
-       WHERE ns.content_hash = '' AND ns.namespace_role <> $tempRole
+       WHERE (ns.content_hash = ''${retryNames.length ? ' OR ns.name IN $retryNames' : ''}) AND ns.namespace_role <> $tempRole
+         AND ${notReservedNamespace('ns.name')}
        RETURN ns.name AS name
        ORDER BY name`,
-      { tempRole: TEMP_NAMESPACE_ROLE },
+      retryNames.length ? { tempRole: TEMP_NAMESPACE_ROLE, retryNames } : { tempRole: TEMP_NAMESPACE_ROLE },
     );
     return rows
       .map((row) => String(row.name ?? ''))
@@ -188,7 +207,7 @@ export function createAutoSaveCoordinator(
     return status.info.workingDir;
   }
 
-  async function runFlush(): Promise<AutoSaveFlushResult> {
+  async function runFlush(requireSuccess: boolean): Promise<AutoSaveFlushResult> {
     // Take and clear the pending flags up front, so mutations arriving during
     // the store are recorded for the next round rather than silently absorbed
     // into this one.
@@ -210,25 +229,34 @@ export function createAutoSaveCoordinator(
       // No usable workspace. Drop the flags rather than retrying forever: the
       // content_hash markers survive in the DB, so the next workspace open
       // reconciles through the normal Case D consistency check.
+      if (requireSuccess) result.error = 'No workspace ready for snapshot storage';
       logger?.debug?.('[autosave] skipped — no open workspace');
       onFlushed?.(result);
       return result;
     }
 
     const persistor = persistorFactory(workingDir);
+    const revision = revisions.current();
 
     try {
       if (wantFull) {
-        await persistor.store({ workingDir });
+        const stored = await persistor.store({ workingDir });
+        publication = { workingDir, revision, result: stored };
+        retryScope = undefined;
         result.fullWritten = true;
         logger?.info?.('[autosave] full store complete', { workingDir });
       } else if (wantNamespace) {
-        const dirty = await resolveDirtyNamespaces();
-        for (const namespace of dirty) {
-          await persistor.store({ workingDir, namespace });
-          result.namespacesWritten.push(namespace);
-        }
-        if (dirty.length > 0) {
+        const generation = dbModule.getGeneration?.();
+        const retryNames = retryScope?.workingDir === workingDir && retryScope.generation === generation
+          ? retryScope.names : [];
+        const dirty = await resolveDirtyNamespaces(retryNames);
+        if (dirty.length) {
+          retryScope = { workingDir, generation, names: dirty };
+          const stored = await persistor.store(dirty.length === 1
+            ? { workingDir, namespace: dirty[0] }
+            : { workingDir, namespaces: dirty });
+          publication = { workingDir, revision, result: stored };
+          result.namespacesWritten.push(...dirty);
           logger?.info?.('[autosave] namespace store complete', {
             workingDir,
             namespaces: dirty,
@@ -236,6 +264,7 @@ export function createAutoSaveCoordinator(
         } else {
           logger?.debug?.('[autosave] nothing dirty — namespace store skipped');
         }
+        if (!namespaceDirty) retryScope = undefined;
         // A namespace-scoped store also rewrites the universe files, so a
         // pending universe flush is already satisfied. When nothing was dirty,
         // the universe store still has to run.
@@ -252,10 +281,9 @@ export function createAutoSaveCoordinator(
       const message = error instanceof Error ? error.message : String(error);
       result.error = message;
       logger?.error?.('[autosave] store failed', { workingDir, error: message });
-      // Re-arm only the scopes the DB cannot recover on its own. Namespace work
-      // stays marked via content_hash = '', so the next flush picks it up
-      // without a flag. Deliberately does NOT restart the timer — that would
-      // spin on a persistent failure. The next mutation triggers a retry.
+      // Keep pending scopes for an explicit flush or the next mutation. Do
+      // not restart the timer on a persistent failure.
+      if (wantNamespace) namespaceDirty = true;
       if (wantUniverse) universeDirty = true;
       if (wantFull) fullDirty = true;
     }
@@ -279,7 +307,7 @@ export function createAutoSaveCoordinator(
     }, debounceMs);
   }
 
-  function startFlush(): Promise<void> {
+  function startFlush(requireSuccess = false): Promise<void> {
     if (inFlight) {
       // Coalesce: one follow-up round after the current store finishes, however
       // many mutations arrived while it was running.
@@ -288,16 +316,16 @@ export function createAutoSaveCoordinator(
     }
     const run = (async () => {
       try {
-        lastFlushFailed = false;
-        const result = await runFlush();
-        lastFlushFailed = result.error !== undefined;
+        lastError = undefined;
+        const result = await runFlush(requireSuccess);
+        lastError = result.error;
       } finally {
         inFlight = null;
         if (requeued) {
           requeued = false;
           // Chain a follow-up only when the previous round succeeded. Retrying a
           // failing store immediately would spin.
-          if (hasPendingWork() && !lastFlushFailed) await startFlush();
+          if (hasPendingWork() && lastError === undefined) await startFlush(requireSuccess);
         }
       }
     })();
@@ -317,6 +345,7 @@ export function createAutoSaveCoordinator(
       // 'self' channels perform their own store; scheduling another would double
       // the work and, for a full store, be expensive.
       if (scope === 'self') return;
+      publication = undefined;
 
       if (scope === 'full') fullDirty = true;
       else if (scope === 'universe') universeDirty = true;
@@ -333,25 +362,44 @@ export function createAutoSaveCoordinator(
       scheduleFlush();
     },
 
-    async flush(): Promise<void> {
+    async flush(options): Promise<void> {
       clearTimer();
       // Drive rounds until quiescent. Each awaited round can surface new work —
       // either chained via `requeued` or marked by a concurrent dispatch.
       for (let round = 0; round < MAX_FLUSH_ROUNDS; round++) {
         if (!hasPendingWork() && !inFlight) return;
-        await startFlush();
+        await startFlush(options?.requireSuccess);
         clearTimer();
         // Stop after a failure: the flags stay armed so the next mutation
         // retries, but looping here would hammer a persistently failing store.
-        if (lastFlushFailed) return;
+        if (lastError !== undefined) {
+          if (options?.requireSuccess) throw Object.assign(new Error(`Snapshot store failed: ${lastError}`), { code: 'STORE_FAILED' });
+          return;
+        }
       }
+      if (options?.requireSuccess && hasPendingWork()) throw Object.assign(new Error('Snapshot store did not settle'), { code: 'STORE_FAILED' });
       logger?.warn?.('[autosave] flush did not settle within the round limit', {
         rounds: MAX_FLUSH_ROUNDS,
       });
     },
 
+    storedNamespace(workingDir, namespace) {
+      if (publication?.workingDir !== workingDir || !revisions.isCurrent(publication.revision)) return;
+      const { result } = publication;
+      if (result.namespaces_written.includes(namespace) || result.namespaces_skipped.includes(namespace)) return result;
+    },
+
     isPending(): boolean {
       return timer !== null || inFlight !== null || hasPendingWork();
+    },
+
+    workspaceClosed(): void {
+      publication = undefined;
+      clearTimer();
+      namespaceDirty = false;
+      universeDirty = false;
+      fullDirty = false;
+      retryScope = undefined;
     },
   };
 }

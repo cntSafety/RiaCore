@@ -476,9 +476,10 @@ function buildComponentSheet(
     'Propagates From',
     'Propagates To',
     'Safety Tasks',
-    'Safety Requirements',
+    'Potentially Violated Requirements',
     'Review',
     ...(includeSotifDetails ? ['Functional Insufficiencies', 'Triggering Conditions'] : []),
+    'Risk Reduction Requirements',
   ]);
   styleHeaderRow(header);
   const headerRowNumber = header.number;
@@ -504,6 +505,7 @@ function buildComponentSheet(
         formatSotifDetails(mf.functionalInsufficiencies),
         formatSotifDetails(mf.triggeringConditions),
       ] : []),
+      (mf.riskReductionReqIds ?? []).join(', '),
     ]);
     row.alignment = { vertical: 'top', wrapText: true };
 
@@ -516,15 +518,18 @@ function buildComponentSheet(
         cell.font = LINK_FONT;
       }
     }
-    // Link the Safety Requirements cell to the first referenced requirement.
-    if (mf.reqIds.length > 0) {
-      const targetRow = requirementRowById.get(mf.reqIds[0]);
+    // Link each role to its first referenced requirement.
+    const linkRequirements = (ids: string[], column: number) => {
+      const first = ids[0];
+      const targetRow = first ? requirementRowById.get(first) : undefined;
       if (targetRow !== undefined) {
-        const cell = row.getCell(11);
-        cell.value = { text: mf.reqIds.join(', '), hyperlink: internalLink(REQUIREMENTS_SHEET, `A${targetRow}`) };
+        const cell = row.getCell(column);
+        cell.value = { text: ids.join(', '), hyperlink: internalLink(REQUIREMENTS_SHEET, `A${targetRow}`) };
         cell.font = LINK_FONT;
       }
-    }
+    };
+    linkRequirements(mf.reqIds, 11);
+    linkRequirements(mf.riskReductionReqIds ?? [], header.cellCount);
   };
 
   for (const mf of component.functionalMFs) renderMfRow(mf, 'Component');
@@ -533,12 +538,12 @@ function buildComponentSheet(
 
   if (malfunctionCount(component) === 0) {
     const note = sheet.addRow(['No malfunctions recorded for this component.']);
-    sheet.mergeCells(note.number, 1, note.number, includeSotifDetails ? 14 : 12);
+    sheet.mergeCells(note.number, 1, note.number, header.cellCount);
     note.getCell(1).font = { italic: true };
   }
 
   setColumnWidths(sheet, [24, 14, 18, 28, 40, 8, 30, 22, 22, 22, 24, 40,
-    ...(includeSotifDetails ? [50, 50] : [])]);
+    ...(includeSotifDetails ? [50, 50] : []), 30]);
 
 }
 

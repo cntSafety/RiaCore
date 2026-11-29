@@ -32,7 +32,7 @@
 
 import { importerAssetPath } from '@riacore/importer-sdk';
 import type { ImporterDescriptor } from '@riacore/importer-sdk';
-import { createCgraphRuntime } from './cgraph-runtime.js';
+import { cgraphImporter } from './cgraph-runtime.js';
 import { CGRAPH_SOURCE_TYPE } from './cgraph-config.js';
 
 const metamodelPath = importerAssetPath(
@@ -53,13 +53,14 @@ export const cgraphImporterDescriptor: ImporterDescriptor = {
   sourceType: CGRAPH_SOURCE_TYPE,
   metamodelPath,
   configTemplatePath,
-  createRuntime: () => createCgraphRuntime(),
 };
 
-export type { ImporterDescriptor, ImporterRuntime, ImporterContext, ImporterResult } from '@riacore/importer-sdk';
+export type { ImporterDescriptor } from '@riacore/importer-sdk';
+
+/** The importer definition (`ria-importer/1`), served by the SDK harness. */
+export { cgraphImporter };
 
 export {
-  createCgraphRuntime,
   resolveScanResultDir,
   reconcileCounts,
   excludedEndpointConcepts,

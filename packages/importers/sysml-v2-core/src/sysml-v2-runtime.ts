@@ -17,22 +17,25 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import type { ImporterRuntime, ImporterContext, ImporterResult } from '@riacore/importer-sdk';
-import type { ImportDiagnostic } from '@riacore/app-contracts';
-import { resolveFiles, DEFAULT_ENABLED_CATEGORIES, type SysmlImportConfig } from './config-loader.js';
+import { defineImporter } from '@riacore/importer-sdk';
+import type { ImportDiagnostic } from '@riacore/importer-sdk';
+import { configFromLegacyDocument, resolveFiles, DEFAULT_ENABLED_CATEGORIES, type SysmlImportConfig } from './config-loader.js';
 import { parseSysmlProject } from './sysml-v2-parser.js';
 import { mapModelToConceptBatches, mapModelToRelationshipBatches } from './sysml-v2-mapper.js';
 import { materializeConnectorEndpoints } from './sysml-v2-endpoints.js';
 import { resolvePortDirections } from './sysml-v2-port-directions.js';
 
-export function createSysmlV2Runtime(): ImporterRuntime {
-  return {
-    async run(context: ImporterContext): Promise<ImporterResult> {
-      const config = context.config as SysmlImportConfig;
+/** The importer definition (`ria-importer/1`), served by the SDK harness. */
+export const sysmlV2Importer = defineImporter({
+    async run(context) {
+      // A run started from a flat legacy YAML file keeps that file's former defaults.
+      const config = context.legacyConfig
+        ? configFromLegacyDocument(context.legacyConfig)
+        : context.config as unknown as SysmlImportConfig;
       const diagnostics: ImportDiagnostic[] = [];
       const t0 = Date.now();
 
-      context.onProgress({ phase: 'parsing', message: 'Resolving SysML JSON files...' });
+      context.progress({ phase: 'parsing', message: 'Resolving SysML JSON files...' });
       // Already absolute — resolved against the workspace root upstream.
       const scanDir = context.projectDir;
       const files = resolveFiles(scanDir, config.files);
@@ -50,7 +53,7 @@ export function createSysmlV2Runtime(): ImporterRuntime {
         };
       }
 
-      context.onProgress({
+      context.progress({
         phase: 'parsing',
         message: `Parsing ${files.length} SysML JSON files...`,
         current: 0,
@@ -82,44 +85,43 @@ export function createSysmlV2Runtime(): ImporterRuntime {
 
       const conceptBatches = mapModelToConceptBatches(model);
       const totalConcepts = conceptBatches.reduce((sum, batch) => sum + batch.items.length, 0);
-      context.onProgress({
+      context.progress({
         phase: 'concepts',
         message: `Creating ${totalConcepts} SysML concept instances...`,
         current: 0,
         total: totalConcepts,
       });
-      const nodeIdMap = await context.writeService.bulkCreateConcepts(context.session, conceptBatches);
-      context.onProgress({
+      for (const batch of conceptBatches) await context.emitConcepts(batch);
+      const conceptsWritten = (await context.drain()).concepts.written;
+      context.progress({
         phase: 'concepts',
-        message: `Created ${nodeIdMap.size} SysML concept instances`,
-        current: nodeIdMap.size,
+        message: `Created ${conceptsWritten} SysML concept instances`,
+        current: conceptsWritten,
         total: totalConcepts,
       });
 
       const relationshipBatches = mapModelToRelationshipBatches(model);
       const totalRelationships = relationshipBatches.reduce((sum, batch) => sum + batch.items.length, 0);
-      context.onProgress({
+      context.progress({
         phase: 'relationships',
         message: `Creating ${totalRelationships} SysML relationship instances...`,
         current: 0,
         total: totalRelationships,
       });
-      const relationshipsCreated = await context.writeService.bulkCreateRelationships(
-        context.session,
-        relationshipBatches,
-      );
-      context.onProgress({
+      for (const batch of relationshipBatches) await context.emitRelationships(batch);
+      const relationshipsCreated = (await context.drain()).relationships.written;
+      context.progress({
         phase: 'relationships',
         message: `Created ${relationshipsCreated} SysML relationship instances`,
         current: relationshipsCreated,
         total: totalRelationships,
       });
 
-      context.onProgress({ phase: 'finalizing', message: 'SysML import complete.' });
+      context.progress({ phase: 'finalizing', message: 'SysML import complete.' });
 
       return {
         stats: {
-          conceptsCreated: nodeIdMap.size,
+          conceptsCreated: conceptsWritten,
           relationshipsCreated,
           errors: diagnostics.filter((d) => d.level === 'error').length,
           filesProcessed: files.length,
@@ -132,5 +134,4 @@ export function createSysmlV2Runtime(): ImporterRuntime {
         } : {}),
       };
     },
-  };
-}
+});

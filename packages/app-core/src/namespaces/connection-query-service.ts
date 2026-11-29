@@ -20,6 +20,7 @@
 import type { Result } from '@riacore/app-contracts';
 import type { IDbModule } from '../db/db-module.js';
 import type { ImportLogger } from '../infra/logger.js';
+import { notReservedNamespace } from './reserved-namespaces.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -83,6 +84,7 @@ export function createConnectionQueryService(
         // 3. Distinct per-pair connections (source = imported, target = authored).
         const connectionRows = await dbModule.runQuery(
           `MATCH (i:RIA_UNIV_Namespace)-[:RIA_UNIV_NamespaceConnection]->(a:RIA_UNIV_Namespace)
+           WHERE ${notReservedNamespace('i.name')} AND ${notReservedNamespace('a.name')}
            RETURN DISTINCT i.name AS source, a.name AS target
            ORDER BY source, target`,
         );

@@ -18,96 +18,91 @@
  *
  */
 /**
- * Import-source readiness: determines whether each import source has its
- * mandatory configuration fields filled in before allowing a run.
+ * Import-source readiness: whether each import source has its mandatory
+ * configuration filled in before a run is allowed.
  *
- * Mandatory fields by source type (mirrors the `required` rules in
- * ImporterConfigModal):
- *   arxml_file        → projectDir
- *   sysml_v2_json     → projectDir
- *   sysml_v2_textual  → projectDir
- *   sphinx_needs_json → needsFile OR projectDir (at least one must be set)
- *   unknown / other   → always considered configured (don't block unknown types)
+ * Readiness is derived from the importer's property schema — its `required`
+ * properties and its `constraints` — through the shared validator in
+ * app-contracts (importer plug-in plan WP2). The renderer no longer knows any
+ * importer's fields; a source whose importer is unknown, or whose schema has
+ * not loaded yet, is never blocked.
  */
 import { useQueries } from '@tanstack/react-query';
-import type { ImportConfigView, ImportSourceInfo } from '@riacore/app-contracts';
+import { propertyValuesForValidation, validateImporterProperties } from '@riacore/app-contracts';
+import type { ImportConfigView, ImportSourceInfo, ImporterDescription, ImporterPropertySchema } from '@riacore/app-contracts';
 import { api } from '../api/riacore';
 
 // ── Pure predicate ────────────────────────────────────────────────────────────
 
 /**
- * Returns `true` when the loaded `ImportConfigView` satisfies the minimum
- * required fields for its source type. Returns `false` only when a specific
- * field is provably missing — unknown types are treated as configured so we
- * never accidentally block a type we don't know about.
+ * `true` when `config` satisfies the schema's required properties and
+ * constraints. Without a schema (unknown importer) the source is treated as
+ * configured, so a type the renderer cannot describe is never blocked.
  */
-export function isImportSourceConfigured(config: ImportConfigView): boolean {
-  switch (config.sourceType) {
-    case 'arxml_file':
-    case 'arxml':
-      return config.projectDir.trim().length > 0;
-
-    case 'sysml_v2_json':
-    case 'sysml_v2':
-      return config.projectDir.trim().length > 0;
-
-    case 'sysml_v2_textual':
-      return config.projectDir.trim().length > 0;
-
-    case 'sphinx_needs_json':
-    case 'sphinx_needs':
-      // Either needsFile (direct path) or projectDir (for glob discovery) must
-      // be provided — the importer needs at least one to locate needs.json.
-      return (config.needsFile ?? '').trim().length > 0 ||
-             config.projectDir.trim().length > 0;
-
-    default:
-      // Unknown / future source type: don't block it.
-      return true;
-  }
+export function isImportSourceConfigured(config: ImportConfigView, schema: ImporterPropertySchema | undefined): boolean {
+  if (!schema) return true;
+  const values = propertyValuesForValidation(schema, config.properties);
+  return validateImporterProperties(schema, values).ready;
 }
 
 // ── Hook ─────────────────────────────────────────────────────────────────────
 
 /**
- * For each import source in `sources`, fetches (or reuses from cache) the
- * `ImportConfigView` and evaluates `isImportSourceConfigured`. Returns a
- * `Map<sourceId, boolean>`:
- *   - `true`      → source is configured and can be run
- *   - `false`     → source is missing a mandatory field
- *   - not present → config not yet loaded (treat as runnable — don't block)
+ * For each import source, fetches (or reuses from cache) its `ImportConfigView`
+ * and its importer's description, and evaluates `isImportSourceConfigured`.
+ * Returns a `Map<sourceId, boolean>`:
+ *   - `true`      → configured and can be run
+ *   - `false`     → a required property or a constraint is not satisfied
+ *   - not present → still loading (treat as runnable — don't block)
  *
- * Uses `staleTime: Infinity` so the config is fetched once per source per
- * workspace session and never re-fetched unless explicitly invalidated (e.g.
- * after saving the config in ImporterConfigModal). This matches the pattern
- * used by the config modal's own query.
- *
- * Enabled only while `enabled` is true (i.e. the DB is open).
+ * Both queries use `staleTime: Infinity`, matching the configuration modal, so
+ * they are fetched once per source and importer per workspace session unless
+ * invalidated (e.g. after saving the configuration).
  */
 export function useImportSourcesReadiness(
   sources: ImportSourceInfo[],
   workingDir: string,
   enabled: boolean,
 ): Map<string, boolean> {
-  const results = useQueries({
+  const configs = useQueries({
     queries: sources.map((source) => ({
       queryKey: ['imports.getConfig', workingDir || 'no-workspace', source.sourceId] as const,
       queryFn: (): Promise<ImportConfigView> => api.imports.getConfig(source.sourceId),
       enabled,
       staleTime: Infinity,
-      // gcTime matches the modal's own query — keep cached across unmounts.
       gcTime: Infinity,
     })),
   });
 
+  const bindingKey = (config: ImportConfigView) => JSON.stringify([config.importerId ?? config.sourceType, config.importerVersion ?? null]);
+  const bindings = [...new Map(configs.flatMap((result) => result.data && !result.data.readOnlyReason ? [[bindingKey(result.data), result.data] as const] : [])).entries()];
+  const descriptions = useQueries({
+    queries: bindings.map(([, config]) => ({
+      queryKey: ['importers.describe', workingDir || 'no-workspace', config.importerId ?? config.sourceType, config.importerVersion ?? null] as const,
+      queryFn: (): Promise<ImporterDescription> => api.importers.describe(config.importerId ?? config.sourceType, config.importerVersion),
+      enabled,
+      staleTime: Infinity,
+      gcTime: Infinity,
+      retry: false,
+    })),
+  });
+  const schemaByBinding = new Map<string, { schema?: ImporterPropertySchema; settled: boolean }>();
+  bindings.forEach(([key], i) => {
+    const result = descriptions[i];
+    schemaByBinding.set(key, { schema: result?.data?.schema, settled: !!result && (result.isSuccess || result.isError) });
+  });
+
   const readinessMap = new Map<string, boolean>();
   for (let i = 0; i < sources.length; i++) {
-    const source = sources[i];
-    const result = results[i];
-    if (result.data !== undefined) {
-      readinessMap.set(source.sourceId, isImportSourceConfigured(result.data));
+    const config = configs[i]?.data;
+    if (config === undefined) continue;
+    if (config.readOnlyReason) {
+      readinessMap.set(sources[i].sourceId, isImportSourceConfigured(config, config.propertySchema));
+      continue;
     }
-    // While loading: don't add to map; callers treat absence as "unknown / allow"
+    const described = schemaByBinding.get(bindingKey(config));
+    if (!described?.settled) continue;
+    readinessMap.set(sources[i].sourceId, isImportSourceConfigured(config, described.schema));
   }
   return readinessMap;
 }

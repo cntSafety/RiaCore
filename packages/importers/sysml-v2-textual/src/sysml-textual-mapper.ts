@@ -26,7 +26,7 @@
  * Mirrors the structure of the JSON importer's sysml-v2-mapper.ts, using
  * the same concept names so the same metamodel (sysml-v2.linkml.yaml) works.
  */
-import type { ConceptBatch, RelationshipBatch } from '@riacore/app-contracts';
+import type { ConceptBatch, RelationshipBatch } from '@riacore/importer-sdk';
 import { toWorkspaceRelative } from '@riacore/importer-sdk';
 import type { SysmlTextualModel } from './sysml-textual-parser.js';
 

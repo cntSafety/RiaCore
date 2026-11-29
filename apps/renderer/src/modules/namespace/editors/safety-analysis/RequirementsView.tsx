@@ -39,24 +39,34 @@ interface RequirementRow {
   reqText: string;
   reqAsil: string;
   reqLink: string;
-  failureModes: Array<{ fm: ConceptInstanceData; componentName: string; componentPath: string }>;
+  failureModes: Array<{ fm: ConceptInstanceData; componentName: string; componentPath: string; roles: string[] }>;
 }
 
 /**
- * For each requirement, fetch the failure modes linked via has_safety_requirements,
+ * For each requirement, fetch the failure modes for both requirement roles,
  * then for each FM resolve its occurs_at target to show the component name/path.
  */
 function useRequirementDetails(requirements: ConceptInstanceData[]) {
   return useQuery({
     queryKey: ['requirements.details', requirements.map(r => r.node_id).join(',')],
     queryFn: async () => {
-      const details: Map<number, { failureModes: Array<{ fm: ConceptInstanceData; componentName: string; componentPath: string }> }> = new Map();
+      const details: Map<number, { failureModes: Array<{ fm: ConceptInstanceData; componentName: string; componentPath: string; roles: string[] }> }> = new Map();
 
       for (const req of requirements) {
-        const fms = await api.safety.getMalfunctionsForRequirement(req.node_id);
-        const fmDetails: Array<{ fm: ConceptInstanceData; componentName: string; componentPath: string }> = [];
+        const [violations, reductions] = await Promise.all([
+          api.safety.getMalfunctionsForRequirement(req.node_id),
+          api.safety.getMalfunctionsForRequirement(req.node_id, 'riskReduction'),
+        ]);
+        const violatedIds = new Set(violations.map(fm => fm.node_id));
+        const reductionIds = new Set(reductions.map(fm => fm.node_id));
+        const fms = new Map([...violations, ...reductions].map(fm => [fm.node_id, fm]));
+        const fmDetails: Array<{ fm: ConceptInstanceData; componentName: string; componentPath: string; roles: string[] }> = [];
 
-        for (const fm of fms) {
+        for (const fm of fms.values()) {
+          const roles = [
+            ...(violatedIds.has(fm.node_id) ? ['Potential violation'] : []),
+            ...(reductionIds.has(fm.node_id) ? ['Risk reduction'] : []),
+          ];
           try {
             const fmData = await api.safety.getMalfunction(fm.node_id);
             const target = fmData.occursAtTarget;
@@ -64,12 +74,12 @@ function useRequirementDetails(requirements: ConceptInstanceData[]) {
               const targetInstance = await api.safety.getInstance(target.node_id);
               const arPath = String(targetInstance.attributes?.ar_path ?? '');
               const name = String(targetInstance.attributes?.has_name ?? targetInstance.attributes?.element_name ?? target.concept);
-              fmDetails.push({ fm, componentName: name, componentPath: arPath });
+              fmDetails.push({ fm, componentName: name, componentPath: arPath, roles });
             } else {
-              fmDetails.push({ fm, componentName: '(not attached)', componentPath: '' });
+              fmDetails.push({ fm, componentName: '(not attached)', componentPath: '', roles });
             }
           } catch {
-            fmDetails.push({ fm, componentName: '(unknown)', componentPath: '' });
+            fmDetails.push({ fm, componentName: '(unknown)', componentPath: '', roles });
           }
         }
 
@@ -141,18 +151,18 @@ function CreateRequirementModal({ open, namespace, onClose }: CreateRequirementM
       destroyOnClose
     >
       <Space direction="vertical" size={12} style={{ width: '100%', marginTop: 8 }}>
-        <div style={{ display: 'grid', gap: 12, gridTemplateColumns: '1fr 1fr' }}>
+        <div style={{ display: 'grid', gap: 12, gridTemplateColumns: 'minmax(0, 1fr) max-content' }}>
           <div>
             <Typography.Text strong>Req ID</Typography.Text>
             <Input aria-label="Req ID" autoFocus value={reqId} onChange={e => setReqId(e.target.value)} style={{ marginTop: 4 }} placeholder="e.g. REQ-001" />
           </div>
           <div>
-            <Typography.Text strong>ASIL</Typography.Text>
+            <Typography.Text strong style={{ display: 'block' }}>ASIL</Typography.Text>
             <AsilSelect
               aria-label="ASIL"
               value={reqAsil}
               onChange={(value) => setReqAsil(value ?? '')}
-              style={{ width: '100%', marginTop: 4 }}
+              style={{ marginTop: 4 }}
             />
           </div>
         </div>
@@ -215,7 +225,8 @@ function EditRequirementModal({ record, namespace, onClose }: EditRequirementMod
     try {
       await updateRequirement.mutateAsync({
         nodeId: record.nodeId,
-        updates: { req_id: reqId, req_name: reqName.trim(), req_text: reqText, req_asil: reqAsil, req_linked_to: reqLink },
+        updates: { req_id: reqId, req_name: reqName.trim(), req_text: reqText, req_linked_to: reqLink,
+          ...(record.reqAsil !== reqAsil && { req_asil: reqAsil }) },
       });
       message.success('Requirement updated');
       onClose();
@@ -237,18 +248,18 @@ function EditRequirementModal({ record, namespace, onClose }: EditRequirementMod
       destroyOnClose
     >
       <Space direction="vertical" size={12} style={{ width: '100%', marginTop: 8 }}>
-        <div style={{ display: 'grid', gap: 12, gridTemplateColumns: '1fr 1fr' }}>
+        <div style={{ display: 'grid', gap: 12, gridTemplateColumns: 'minmax(0, 1fr) max-content' }}>
           <div>
             <Typography.Text strong>Req ID</Typography.Text>
             <Input aria-label="Req ID" autoFocus value={reqId} onChange={e => setReqId(e.target.value)} style={{ marginTop: 4 }} />
           </div>
           <div>
-            <Typography.Text strong>ASIL</Typography.Text>
+            <Typography.Text strong style={{ display: 'block' }}>ASIL</Typography.Text>
             <AsilSelect
               aria-label="ASIL"
               value={reqAsil || undefined}
               onChange={(value) => setReqAsil(value ?? '')}
-              style={{ width: '100%', marginTop: 4 }}
+              style={{ marginTop: 4 }}
             />
           </div>
         </div>
@@ -425,20 +436,20 @@ export function RequirementsView({ ns }: { ns: NamespaceContext }) {
         if (record.failureModes.length === 0) return null;
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-            {record.failureModes.map(({ fm, componentName, componentPath }) => (
+            {record.failureModes.map(({ fm, componentName, componentPath, roles }) => (
               <ShowInTreeTrigger
                 key={fm.node_id}
                 homeTarget={{ nodeId: fm.node_id, namespace: fm.namespace, concept: 'malfunction' }}
                 safetyNamespace={ns.name}
                 hideKebab
               >
-                <span style={{ cursor: 'context-menu', display: 'flex', alignItems: 'center', gap: 4 }}>
+                <span style={{ cursor: 'context-menu', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
                   <WarningOutlined style={{ color: '#faad14', flexShrink: 0 }} />
                   <Typography.Text style={{ fontSize: 12 }}>
                     {String(fm.attributes?.has_name ?? `FM ${fm.node_id}`)}
                   </Typography.Text>
                   <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                    → {componentName}{componentPath ? ` (${componentPath})` : ''}
+                    → {componentName}{componentPath ? ` (${componentPath})` : ''} · {roles.join(', ')}
                   </Typography.Text>
                 </span>
               </ShowInTreeTrigger>

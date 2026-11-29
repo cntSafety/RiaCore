@@ -24,7 +24,7 @@ description: >-
   the risk rating is read from a monitoring viewpoint: Occurrence is the
   likelihood of the (random) fault to be monitored, and Detection is the
   capability of the runtime monitoring to reveal it.
-version: "1.0.0"
+version: "1.1.1"
 
 prefixes:
   linkml: https://w3id.org/linkml/
@@ -82,7 +82,8 @@ annotations:
               "id": "system-response",
               "title": "Question 3: Is the system response defined?",
               "paragraphs": [
-                "On detection, what does the system do (e.g. enter the safe state, degrade, notify the operator)? The response is what turns a potential single-point fault into a monitored one."
+                "On detection, what does the system do (e.g. enter the safe state, degrade, notify the operator)? The response is what turns a potential single-point fault into a monitored one.",
+                "Link requirements that the monitored fault could violate separately from risk reduction requirements that define detection and response measures."
               ]
             },
             {

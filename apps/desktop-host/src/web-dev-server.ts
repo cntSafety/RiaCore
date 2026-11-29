@@ -34,7 +34,6 @@ import {
     createImporterOrchestrationService,
   createFileLoggerFactory,
   createAutoSaveCoordinator,
-  createImporterRegistry,
   createInstanceService,
   createLoadGate,
   createMappingRegistry,
@@ -46,6 +45,7 @@ import {
   createViewService,
   createWorkspaceService,
   registerBuiltInMappings,
+  createHostImporterServices,
 } from '@riacore/app-core';
 import type { IpcChannelMap, LlmStreamEvent, LoadProgressPushEvent, RendererLogEntry } from '@riacore/app-contracts';
 import type { ServiceDependencies } from '@riacore/app-core';
@@ -111,9 +111,12 @@ function createRuntime(eventSink: (type: string, payload: unknown) => void) {
     (workingDir) => createPersistorService(dbModule, loggers.workspace(workingDir)),
     (event: LoadProgressPushEvent) => eventSink('persistor.loadProgress', event),
     logger,
+    () => autoSave,
   );
-  const orchestration = createImporterOrchestrationService(dbModule, loggers);
-  const registry = createImporterRegistry();
+  // Importers (plans WP13, WP15, WP16) in the importer state, cache and
+  // plugins directories of this checkout's installation, like the CLI.
+  const { registry, importerEnablement } = createHostImporterServices(dbModule);
+  const orchestration = createImporterOrchestrationService(dbModule, loggers, { enablement: importerEnablement });
   const provisioningService = createProvisioningService(registry, dbModule);
   const profileRegistry = createProfileRegistry();
   const namespaceService = createNamespaceService(profileRegistry, dbModule, logger);
@@ -139,6 +142,7 @@ function createRuntime(eventSink: (type: string, payload: unknown) => void) {
     workspaceService,
     orchestration,
     registry,
+    importerEnablement,
     provisioningService,
     profileRegistry,
     namespaceService,

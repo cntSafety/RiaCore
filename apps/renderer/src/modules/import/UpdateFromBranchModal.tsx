@@ -124,7 +124,9 @@ export function UpdateFromBranchModal({
         if (cancelled) return;
         // Use the backend-resolved absolute path: the stored project_dir may be
         // workspace-relative and the renderer has no working directory to anchor it.
-        const projectDir = configView.projectDirAbsolute || configView.projectDir;
+        const storedProjectDir = configView.properties.project_dir;
+        const projectDir = configView.resolvedPaths.project_dir
+          || (typeof storedProjectDir === 'string' ? storedProjectDir : '');
         if (!projectDir) {
           setRepoDetection({ status: 'no_project_dir' });
           return;

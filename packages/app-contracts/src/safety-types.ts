@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import type { SafetyPayload } from './safety-payloads.js';
 // ---------------------------------------------------------------------------
 // Safety domain types re-exported for renderer consumption.
 // These mirror the types in app-core/safety-commands.ts so the renderer
@@ -153,24 +154,9 @@ export interface PropagationMalfunctionData extends ConceptInstanceData {
   occursAtTarget?: { node_id: number; namespace: string; concept: string; name?: string } | null;
 }
 
-export interface CreateMalfunctionParams {
-  namespace: string;
-  name: string;
-  description: string;
-  occursAtNodeId?: number;
-  asil?: string;
-}
+export type CreateMalfunctionParams = SafetyPayload<'safety.createMalfunction'>;
 
-export interface CreateRiskRatingParams {
-  failureModeNodeId: number;
-  // Severity/Occurrence/Detection are optional: FMEA profiles always supply
-  // them, but SOTIF creates a note-only risk rating (residual-risk argument)
-  // and omits them so no S/O/D/RPN is persisted or exported.
-  severity?: string;
-  occurrence?: string;
-  detection?: string;
-  note?: string;
-}
+export type CreateRiskRatingParams = SafetyPayload<'safety.createRiskRating'>;
 
 export interface ReviewItemData extends ConceptInstanceData {
   suspect?: boolean;
@@ -245,7 +231,12 @@ export interface DeleteImpactPreview {
   element: { node_id: number; concept: string; name: string };
   ownedChildren: { node_id: number; concept: string; name: string }[];
   reviewItems: { node_id: number; name: string }[];
-  relationships: { edge_id: number; relationship: string; type: 'intra' | 'cross' }[];
+  relationships: {
+    edge_id: number;
+    relationship: string;
+    type: 'intra' | 'cross';
+    linkedMalfunctionName?: string;
+  }[];
   totalElements: number;
   totalRelationships: number;
 }
@@ -269,14 +260,7 @@ export interface SearchResult {
   hasMore: boolean;
 }
 
-export interface CreateTagParams {
-  /** Create and attach to this existing element in one transaction. */
-  targetNodeId?: number;
-  namespace: string;
-  name: string;
-  description?: string;
-  color?: string;
-}
+export type CreateTagParams = SafetyPayload<'safety.createTag'>;
 
 /**
  * A structural node (component or port) that is the scope root or a direct child of it.
@@ -319,3 +303,18 @@ export interface ScopedPropagationResult {
 }
 
 
+
+/** Engineering meaning of a malfunction-to-requirement link. */
+export type SafetyRequirementRole = 'violation' | 'riskReduction';
+
+/** Requirement usages and definitions accepted by the imported hierarchy picker. */
+export const importedRequirementConcepts = {
+  modelConcepts: ['RequirementUsage', 'RequirementDefinition', 'requirement_usage', 'requirement_definition'],
+  needPrefix: 'need_',
+  documentConcept: 'need_document',
+};
+
+export function isImportedRequirementConcept(concept: string): boolean {
+  const { modelConcepts, needPrefix, documentConcept } = importedRequirementConcepts;
+  return modelConcepts.includes(concept) || (concept.startsWith(needPrefix) && concept !== documentConcept);
+}

@@ -19,6 +19,8 @@
  */
 export interface PersistorStoreParams {
   workingDir: string;
+  /** Renderer post-edit save: an auto-save of this namespace at the current workspace revision can satisfy it. */
+  joinAutoSave?: boolean;
   /** If provided, store only this namespace; leave all other namespace hashes in the manifest unchanged. */
   namespace?: string;
   /**
@@ -59,6 +61,8 @@ export interface StoreResult {
   exported_at: string;
   /** Universe files written in this store (ria-data-relative paths). */
   universe_files_written?: string[];
+  /** Export diagnostics for records omitted from the portable snapshot. */
+  skipped_types?: { namespace: string; kind: 'concept' | 'relationship'; type: string; reason: string; count: number }[];
 }
 
 export interface LoadResult {

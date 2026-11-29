@@ -25,7 +25,7 @@
  */
 
 import type { ArxmlModel } from './arxml-parser.js';
-import type { ConceptBatch, RelationshipBatch } from '@riacore/app-contracts';
+import type { ConceptBatch, RelationshipBatch } from '@riacore/importer-sdk';
 
 // ── Concept Mapping ───────────────────────────────────────────────────────────
 

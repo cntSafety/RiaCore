@@ -17,6 +17,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { useSafetyMetamodel } from '../hooks/safetyMetamodelContext';
+import { RiskRatingSection } from './MalfunctionSections';
 import { Tag, Space, Button, Spin, Tooltip, Select, Input, App } from 'antd';
 import { PlusOutlined, SafetyOutlined, CheckSquareOutlined, SwapOutlined, CloseOutlined, CheckOutlined, FileTextOutlined, BookOutlined, TagOutlined } from '@ant-design/icons';
 import { useState, useCallback, useEffect, useRef } from 'react';
@@ -50,6 +52,7 @@ export function MalfunctionExpandedRow({ fmNodeId, namespace, onSelectElement }:
   const { data: directRequirements, isLoading: directReqLoading } = useDirectRequirementsForFm(fmNodeId);
   const { data: notes, isLoading: notesLoading } = useNotesForFm(fmNodeId);
 
+  const isSotif = useSafetyMetamodel() === 'SOTIF_ANALYSIS';
   const deleteRR = useDeleteRiskRating(fmNodeId);
   const deleteTask = useDeleteSafetyTask(namespace);
   const deleteNote = useDeleteSafetyNote(namespace);
@@ -78,7 +81,9 @@ export function MalfunctionExpandedRow({ fmNodeId, namespace, onSelectElement }:
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
         <SafetyOutlined style={{ color: '#cf1322', fontSize: 11 }} />
         <span style={{ color: '#8c8c8c', width: 80, flexShrink: 0 }}>Risk Rating</span>
-        {riskRating ? (
+        {isSotif || (riskRating && !(rrAttrs?.has_severity && rrAttrs.has_occurrence_level && rrAttrs.has_detection_level)) ? (
+          <RiskRatingSection fmNodeId={fmNodeId} namespace={namespace} workspaceKey={null} />
+        ) : riskRating ? (
           <EditableRiskRating riskRating={riskRating} fmNodeId={fmNodeId} onDelete={() => deleteRR.mutateAsync(riskRating.node_id)} />
         ) : (
           <InlineAddRiskRating fmNodeId={fmNodeId} />
@@ -198,11 +203,11 @@ export function MalfunctionExpandedRow({ fmNodeId, namespace, onSelectElement }:
 // ── Editable Risk Rating (click tags to edit) ───────────────────────────────
 
 function EditableRiskRating({ riskRating, fmNodeId, onDelete }: { riskRating: ConceptInstanceData; fmNodeId: number; onDelete: () => void }) {
-  const { message } = App.useApp();
   const attrs = riskRating.attributes;
   const profile = useSafetyProfileMetadata();
   const qc = useQueryClient();
   const [editField, setEditField] = useState<string | null>(null);
+  const [fieldError, setFieldError] = useState('');
   const savingRef = useRef(false);
 
   const save = useCallback(async (key: string, value: string) => {
@@ -210,20 +215,23 @@ function EditableRiskRating({ riskRating, fmNodeId, onDelete }: { riskRating: Co
     savingRef.current = true;
     try {
       await api.safety.updateRiskRating(riskRating.node_id, { [key]: value });
+      setFieldError('');
+      setEditField(null);
       qc.invalidateQueries({ queryKey: ['safety.riskRating', fmNodeId] });
       qc.invalidateQueries({ queryKey: ['safety.malfunction', fmNodeId] });
     } catch (err: unknown) {
-      message.error(String((err as Error)?.message ?? 'Update failed'));
+      setFieldError(String((err as Error)?.message ?? 'Update failed'));
     } finally {
       savingRef.current = false;
     }
-    setEditField(null);
-  }, [riskRating.node_id, fmNodeId, qc, message]);
+  }, [riskRating.node_id, fmNodeId, qc]);
 
   const renderSelect = (key: string, options: { value: string; label: string }[], color: string) => {
     const val = String(attrs?.[key] ?? '');
     if (editField === key) {
-      return <Select size="small" defaultValue={val} onChange={(v) => save(key, v)} onBlur={() => setEditField(null)}
+      return <Select size="small" defaultValue={val} onChange={(v) => save(key, v)}
+        onBlur={() => { if (!savingRef.current && !fieldError) setEditField(null); }}
+        onKeyDown={event => { if (event.key === 'Escape') { setEditField(null); setFieldError(''); } }}
         options={options} style={{ width: 110, fontSize: 11 }} autoFocus open />;
     }
     return (
@@ -260,6 +268,7 @@ function EditableRiskRating({ riskRating, fmNodeId, onDelete }: { riskRating: Co
           {noteVal || '(add note)'}
         </span>
       )}
+      {fieldError && <span role="alert">{fieldError}</span>}
       <DeleteWithPreview nodeId={riskRating.node_id} onConfirm={onDelete}>
         {(openPreview) => (
           <CloseOutlined onClick={openPreview} style={{ fontSize: 10, color: '#ff4d4f', cursor: 'pointer', marginLeft: 2 }} />
@@ -426,7 +435,7 @@ function EditableRequirementTag({ req, namespace, fmNodeId }: { req: ConceptInst
     if (editField === key) {
       if (key === 'req_asil') {
         return <AsilSelect size="small" value={value} onChange={(v) => save(key, v ?? '')} onBlur={() => setEditField(null)}
-          loading={profile.isLoading} disabled={!!profile.error} style={{ width: 110, fontSize: 11 }} autoFocus open />;
+          loading={profile.isLoading} disabled={!!profile.error} style={{ fontSize: 11 }} autoFocus open />;
       }
       return (
         <Input size="small" defaultValue={value} style={{ width, fontSize: 11 }} autoFocus placeholder={placeholder}

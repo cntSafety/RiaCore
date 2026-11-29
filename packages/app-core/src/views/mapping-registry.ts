@@ -97,7 +97,8 @@ export interface MappingDescriptor {
    * representatives. `element`, `elements`, and `traversal` resolve nodes only;
    * evaluation completes their results with this query, without which a
    * consumer receives a flat bag of representatives and cannot build a tree
-   * (spec-view.md Phase 3.1.1). Takes `nodeIds` and `sourceNamespaces`.
+   * (spec-view.md Phase 3.1.1). Takes `nodeIds` and `sourceEngineNamespaces`
+   * (`sourceNamespaces`, the names, is bound too).
    */
   edgeQueryId?: string;
   /**

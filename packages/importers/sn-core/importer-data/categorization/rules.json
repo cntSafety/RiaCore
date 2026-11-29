@@ -1,0 +1,109 @@
+{
+  "ucm": ">=0.1.0 <0.2.0",
+  "metamodel": {
+    "name": "SN",
+    "versions": [
+      1
+    ]
+  },
+  "concepts": [
+    {
+      "id": "requirement-types",
+      "match": {
+        "concept": "need_base",
+        "includeSubtypes": true,
+        "where": {
+          "not": {
+            "attr": "type",
+            "in": [
+              "spec",
+              "specification",
+              "design"
+            ]
+          }
+        }
+      },
+      "assign": [
+        "ucm:Requirement"
+      ]
+    },
+    {
+      "id": "specification-types",
+      "match": {
+        "concept": "need_base",
+        "includeSubtypes": true,
+        "where": {
+          "attr": "type",
+          "in": [
+            "spec",
+            "specification",
+            "design"
+          ]
+        }
+      },
+      "assign": [
+        "ucm:Specification"
+      ]
+    },
+    {
+      "id": "document",
+      "match": {
+        "concept": "need_document"
+      },
+      "assign": [
+        "ucm:Container",
+        "ucm:Artifact"
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "containment",
+      "match": {
+        "relationship": "*",
+        "containment": true
+      },
+      "assign": [
+        "ucm:rel.Contains"
+      ]
+    },
+    {
+      "id": "custom-links",
+      "match": {
+        "relationship": "*",
+        "containment": false,
+        "sourceConcept": "need_base",
+        "targetConcept": "need_base",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:rel.Traces"
+      ]
+    }
+  ],
+  "project": {
+    "name": {
+      "firstOf": [
+        {
+          "attr": "title"
+        },
+        {
+          "attr": "id"
+        }
+      ]
+    },
+    "qualified_name": {
+      "attr": "stable_path"
+    },
+    "kind": {
+      "concept": true
+    },
+    "identifier": {
+      "attr": "id"
+    },
+    "text": {
+      "attr": "content"
+    }
+  },
+  "unmatched": "ucm:Uncategorized"
+}

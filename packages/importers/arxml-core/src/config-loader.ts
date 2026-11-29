@@ -108,9 +108,16 @@ export function loadImportConfig(configPath?: string): ImportConfig {
     };
   }
 
-  const raw = readFileSync(resolvedPath, 'utf-8');
-  const parsed = parseYaml(raw) ?? {};
+  return configFromLegacyDocument(parseYaml(readFileSync(resolvedPath, 'utf-8')) ?? {});
+}
 
+/**
+ * The defaults `loadImportConfig` applies, for an already parsed flat legacy
+ * YAML document. The run applies them to `RunContext.legacyConfig`, so a
+ * legacy file keeps its former element and file defaults when the core, not
+ * this package, reads the file (plan WP7).
+ */
+export function configFromLegacyDocument(parsed: any): ImportConfig {
   const elements: EnabledCategories = { ...DEFAULT_ENABLED_CATEGORIES };
   if (parsed.elements && typeof parsed.elements === 'object') {
     for (const key of Object.keys(DEFAULT_ENABLED_CATEGORIES) as Array<keyof EnabledCategories>) {

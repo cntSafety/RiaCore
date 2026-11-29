@@ -271,8 +271,11 @@ export function ComponentDiagram({ component }: ComponentDiagramProps) {
             {selectedMF.portName && (
               <Descriptions.Item label="Port">{selectedMF.portName} ({selectedMF.portKind})</Descriptions.Item>
             )}
-            <Descriptions.Item label="Requirements">
+            <Descriptions.Item label="Potentially violated requirements">
               {selectedMF.reqIds.length > 0 ? selectedMF.reqIds.join(', ') : 'None'}
+            </Descriptions.Item>
+            <Descriptions.Item label="Risk reduction requirements">
+              {selectedMF.riskReductionReqIds?.join(', ') || 'None'}
             </Descriptions.Item>
             <Descriptions.Item label="Incoming Propagation">
               {selectedMF.propagatesFromIds.length > 0 ? selectedMF.propagatesFromIds.join(', ') : 'None'}

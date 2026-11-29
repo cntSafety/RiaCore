@@ -25,7 +25,8 @@
  *
  * The worker dispatches every IPC request immediately (`worker.ts` →
  * `handleMessage` is fire-and-forget), so any two channels interleave at every
- * `await`. The `@ladybugdb/core` handle does not tolerate arbitrary overlap:
+ * `await`. The native graph handle (RiaGraph; first observed on the retired
+ * `@ladybugdb/core`) does not tolerate arbitrary overlap:
  * a `CHECKPOINT` (which commits implicitly and reclaims WAL pages) running
  * concurrently with reads on a second connection can fault the process with a
  * Windows access violation (`0xC0000005`, worker exit code 3221225477).

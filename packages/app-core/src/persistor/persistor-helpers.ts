@@ -27,12 +27,15 @@ import { randomBytes } from 'node:crypto';
 import type { IDbModule, DbTransaction } from '../db/db-module.js';
 import type { ImportLogger } from '../infra/logger.js';
 import { parseTable } from './serializer.js';
-import { CANONICAL_REL_TABLES, CANONICAL_NODE_TABLES } from '../db/schema.js';
+import { CANONICAL_REL_TABLES, CANONICAL_NODE_TABLES, getCanonicalNodeTable } from '../db/schema.js';
 import { getTableByName, getTablesByLayer, type TableDef } from './table-registry.js';
 import { serializeTable, serializeRecord } from './serializer.js';
 import { sortCrossNsRelationshipInstances, sortCrossNsInstanceRelEdges } from './persistor-sort.js';
 import type { LoadProgressEvent, OnLoadProgress, NodeKeyAttrMap, EdgeKeyAttrMap } from './persistor-types.js';
 import { LOAD_BATCH_SIZE } from './persistor-types.js';
+import { isReservedRow } from '../namespaces/reserved-namespaces.js';
+import { deleteNamespaceCategorization } from './category-links.js';
+import { dropEngineNamespaceIfExists, findEngineNamespace, inNamespace } from '../namespaces/engine-namespaces.js';
 
 // ── Internal helpers ───────────────────────────────────────────────────────────
 
@@ -71,6 +74,11 @@ export function writeFileAtomic(filePath: string, content: string): void {
 /** Errors that indicate a transient Windows file-lock, not a real failure. */
 const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
+/** True for the sharing-violation codes that `renameWithRetry` retries. */
+export function isTransientRenameError(err: unknown): boolean {
+  return TRANSIENT_RENAME_CODES.has((err as NodeJS.ErrnoException | undefined)?.code ?? '');
+}
+
 /**
  * `fs.renameSync` with a bounded retry for transient sharing violations.
  *
@@ -80,19 +88,28 @@ const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
  * written, so a rewrite-heavy loop hits this regularly even though nothing is
  * wrong. POSIX has no such behaviour, so this loop is a no-op there.
  *
+ * Directory renames are more exposed than file renames: Windows refuses to
+ * rename a directory while any file inside it is open, even with delete
+ * sharing, so a scanner reading one carrier blocks the whole move. Callers
+ * moving directories pass a larger budget.
+ *
  * The retry stays synchronous (busy-wait) to keep `writeFileAtomic` sync, and
  * rethrows the original error once the attempts are exhausted so the caller's
  * cleanup and error contract are unchanged.
  */
-function renameWithRetry(tmpPath: string, filePath: string, attempts = 10): void {
+export function renameWithRetry(
+  from: string,
+  to: string,
+  opts: { attempts?: number; stepMs?: number; maxDelayMs?: number } = {},
+): void {
+  const { attempts = 10, stepMs = 5, maxDelayMs = Number.POSITIVE_INFINITY } = opts;
   for (let attempt = 1; ; attempt++) {
     try {
-      fs.renameSync(tmpPath, filePath);
+      fs.renameSync(from, to);
       return;
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code ?? '';
-      if (attempt >= attempts || !TRANSIENT_RENAME_CODES.has(code)) throw err;
-      sleepSync(attempt * 5);
+      if (attempt >= attempts || !isTransientRenameError(err)) throw err;
+      sleepSync(Math.min(attempt * stepMs, maxDelayMs));
     }
   }
 }
@@ -158,6 +175,12 @@ export function emitProgress(
 /**
  * Issue batched UNWIND queries for a set of rows, at most LOAD_BATCH_SIZE rows per query.
  * Accepts an optional DbTransaction; falls back to dbModule.runQuery if not provided.
+ *
+ * The statement is the caller's. One that creates namespace content carries
+ * the namespace's inline target inside each created node pattern
+ * (`CREATE (:RIA_UNIV_ConceptInstance {…} IN ns_…)`, see
+ * docs/knowledge/persistence/native-namespaces.md); one that creates a global
+ * record carries none.
  */
 export async function batchInsertNodes(
   query: string,
@@ -204,16 +227,12 @@ export const EDGE_BATCH_SIZE = 2000;
  *    2k instances but 95us/edge at 20k — which is what made loading a large
  *    namespace from ria-data take minutes.
  *
- * NOTE — ladybug: the two-MATCH shape is correct on RiaGraph (the default and
- * only shipped engine) but NOT on the `ladybug` fallback, whose planner
- * evaluates the second MATCH once against the first UNWIND row and reuses that
- * binding for every row, wiring every edge in the batch to the first row's
- * target. Verified directly: 50 distinct pairs in one batch produced 50 edges
- * all sharing the first row's target. ladybug needs the comma-joined form and
- * pays the scan cost for it; it is on its way out, so this takes the fast path
- * unconditionally rather than branching per engine.
+ * The two-MATCH shape relies on RiaGraph's planner. The retired `ladybug`
+ * engine evaluated the second MATCH once against the first UNWIND row and wired
+ * every edge in the batch to that row's target (50 distinct pairs produced 50
+ * edges sharing one target).
  */
-function buildEdgeCreateQuery(relTable: string, extraCols: readonly string[] = []): string {
+function buildEdgeCreateQuery(relTable: string, extraCols: readonly string[] = [], engineNamespace?: string): string {
   const relTableDef = CANONICAL_REL_TABLES.find(t => t.name === relTable);
   if (!relTableDef) throw new Error(`Canonical relationship table not found: ${relTable}`);
   const cols = relTableDef.columns ?? [];
@@ -221,10 +240,24 @@ function buildEdgeCreateQuery(relTable: string, extraCols: readonly string[] = [
   const propParts = cols
     .map(col => `${col.name}: ${known.has(col.name) ? `item.${col.name}` : 'null'}`)
     .join(', ');
+  // A member edge is created in its namespace (inline target after the
+  // property map); a global edge (cross-namespace) gets no selector and lands
+  // in GLOBAL. The endpoint MATCHes stay unrestricted: node_id is a global key.
+  const target = relTableDef.namespacePlacement === 'member'
+    ? ` ${inNamespace(requireMemberNamespace(relTable, engineNamespace))}`
+    : '';
   return `UNWIND $rows AS item
      MATCH (src:RIA_UNIV_ConceptInstance {node_id: item.src})
      MATCH (tgt:RIA_UNIV_ConceptInstance {node_id: item.tgt})
-     CREATE (src)-[:${relTable} { ${propParts} }]->(tgt)`;
+     CREATE (src)-[:${relTable} { ${propParts} }${target}]->(tgt)`;
+}
+
+/** The engine namespace a member-table write needs; a missing one is a programming error. */
+function requireMemberNamespace(table: string, engineNamespace: string | undefined): string {
+  if (engineNamespace === undefined || engineNamespace === '') {
+    throw new Error(`${table} rows are namespace members: the write needs the namespace's engine namespace`);
+  }
+  return engineNamespace;
 }
 
 /** A relationship instance after insertion, ready to be wired as a graph edge. */
@@ -237,8 +270,11 @@ export interface InsertedRelationshipInstance {
 }
 
 /**
- * Insert `RIA_UNIV_RelationshipInstance` rows and return them with the
+ * Insert `RIA_UNIV_RelationshipInstance` rows into engine namespace
+ * `engineNamespace` (the owning RiaCore namespace's; see
+ * docs/knowledge/persistence/native-namespaces.md) and return them with the
  * `edge_id` the engine assigned, ready for {@link createInstanceRelEdges}.
+ * Membership is the namespace: a `namespace` field on a row is ignored.
  *
  * `edge_id` is a SERIAL, so it only exists after the CREATE. This returns it
  * from the same statement rather than reading it back afterwards. The previous
@@ -260,17 +296,17 @@ export interface InsertedRelationshipInstance {
 export async function insertRelationshipInstances(
   relRows: Record<string, unknown>[],
   runner: IDbModule | DbTransaction,
+  engineNamespace: string,
   batchSize = LOAD_BATCH_SIZE,
 ): Promise<InsertedRelationshipInstance[]> {
   const query = `UNWIND $rows AS row
 CREATE (ri:RIA_UNIV_RelationshipInstance {
-  namespace:        row.namespace,
   relationship:     row.relationship,
   metamodel:        row.metamodel,
   source_node_id:   row.source_node_id,
   target_node_id:   row.target_node_id,
   attributes:       row.attributes
-})
+} ${inNamespace(requireMemberNamespace('RIA_UNIV_RelationshipInstance', engineNamespace))})
 RETURN ri.edge_id AS edge_id,
        ri.source_node_id AS source_node_id,
        ri.target_node_id AS target_node_id,
@@ -298,6 +334,10 @@ RETURN ri.edge_id AS edge_id,
  * relationship rows.  Derives the edge column list from `CANONICAL_REL_TABLES`
  * rather than hard-coding it, so schema changes propagate automatically.
  *
+ * The edges are members of `engineNamespace`, the engine namespace of the
+ * RiaCore namespace that owns both endpoints (instance edges are
+ * intra-namespace; docs/knowledge/persistence/native-namespaces.md).
+ *
  * Uses batched UNWIND queries (EDGE_BATCH_SIZE rows per query); see
  * {@link buildEdgeCreateQuery} for why the statement has the shape it has.
  */
@@ -310,9 +350,10 @@ export async function createInstanceRelEdges(
     metamodel: string;
   }>,
   runner: IDbModule | DbTransaction,
+  engineNamespace: string,
   batchSize = EDGE_BATCH_SIZE,
 ): Promise<void> {
-  const query = buildEdgeCreateQuery('RIA_UNIV_INSTANCE_REL');
+  const query = buildEdgeCreateQuery('RIA_UNIV_INSTANCE_REL', [], engineNamespace);
 
   for (let i = 0; i < relRows.length; i += batchSize) {
     const rows = relRows.slice(i, i + batchSize).map(r => ({
@@ -329,6 +370,8 @@ export async function createInstanceRelEdges(
 /**
  * Create `RIA_UNIV_CROSSNS_INSTANCE_REL` graph edges for a batch of resolved
  * cross-namespace rows.  Derives the edge column list from `CANONICAL_REL_TABLES`.
+ * The edges are global (no selector): their endpoints keep their own
+ * memberships, and the edge keeps the endpoint namespace names.
  */
 export async function createCrossNsInstanceRelEdges(
   crossNsRows: Array<{
@@ -375,9 +418,20 @@ export function normalizeNodeInsertRow(row: Record<string, unknown>, table: Tabl
   return normalized;
 }
 
-export function buildNodeInsertQuery(table: TableDef): string {
+/**
+ * The UNWIND insert statement for `table`. A namespace member table (concept
+ * instances, relationship records, category links) needs the engine namespace
+ * its rows belong to, written as an inline target; a global table takes none,
+ * and its rows land in GLOBAL.
+ */
+export function buildNodeInsertQuery(table: TableDef, engineNamespace?: string): string {
   const setParts = table.columns.map((c) => `${c}: row.${c}`).join(', ');
-  return `UNWIND $rows AS row CREATE (:${table.name} { ${setParts} })`;
+  const member = getCanonicalNodeTable(table.name)?.namespacePlacement === 'member';
+  if (!member && engineNamespace !== undefined) {
+    throw new Error(`${table.name} is a global table: its rows cannot be written into a namespace`);
+  }
+  const target = member ? ` ${inNamespace(requireMemberNamespace(table.name, engineNamespace))}` : '';
+  return `UNWIND $rows AS row CREATE (:${table.name} { ${setParts} }${target})`;
 }
 
 export interface EdgeImportSpec {
@@ -713,6 +767,11 @@ export async function exportLayer(
       );
     }
 
+    // Reserved namespaces (staging, retired and Git-update generations, plan
+    // WP10) are never snapshot content: drop their rows, the edges that name
+    // them and the records of their scratch sources.
+    rows = rows.filter((row) => !isReservedRow(row));
+
     // For RIA_UNIV_CrossNSRelationshipInstance, use a stable content-based sort
     // instead of the ephemeral edge_id primary key. This prevents false diffs
     // when the DB assigns new edge_ids after a load/store cycle.
@@ -760,6 +819,7 @@ export async function exportLayer(
  */
 export async function deleteNamespace(name: string, dbModule: IDbModule, tx?: DbTransaction): Promise<void> {
   const runner = tx ?? dbModule;
+  await deleteNamespaceCategorization(runner, name);
 
   // Views sourced on this namespace are cascade-deleted below. Their canvas
   // layout records are keyed ('view:<viewName>', '<ns>#<stable_path>'), which
@@ -774,20 +834,24 @@ export async function deleteNamespace(name: string, dbModule: IDbModule, tx?: Db
   );
   const cascadedViewNames = cascadedViewRows.map((row) => String(row.name ?? '')).filter((n) => n.length > 0);
 
+  // Content lives in the namespace's engine namespace
+  // (docs/knowledge/persistence/native-namespaces.md); a name without a row
+  // has no content to delete, only name-keyed records.
+  const engineNamespace = await findEngineNamespace(runner, name);
+  const sel = engineNamespace === null ? null : inNamespace(engineNamespace);
+
   const stmts = [
-    // INSTANCE_REL edges are strictly intra-namespace: both endpoints always belong to the
-    // same namespace. Scoping by source namespace alone is sufficient and safe — using OR on
-    // the target namespace would incorrectly delete edges that belong to other namespaces
-    // whose nodes happen to be the target of a relationship from the deleted namespace.
-    `MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance)
-     WHERE a.namespace = '${e(name)}' DELETE r`,
-    `MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE ri.namespace = '${e(name)}' DELETE ri`,
-    // CROSSNS_INSTANCE_REL edges span two namespaces by definition, so either endpoint
-    // being in the deleted namespace is a valid reason to remove the edge.
-    `MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance)
-     WHERE a.namespace = '${e(name)}' OR b.namespace = '${e(name)}' DELETE r`,
+    ...(sel === null ? [] : [
+      // INSTANCE_REL edges are members of the namespace that owns them.
+      `MATCH (:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL ${sel}]->(:RIA_UNIV_ConceptInstance) DELETE r`,
+      `MATCH (ri:RIA_UNIV_RelationshipInstance ${sel}) DELETE ri`,
+      // CROSSNS_INSTANCE_REL edges are global and span two namespaces by definition,
+      // so either endpoint being in the deleted namespace is a reason to remove the edge.
+      `MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance)
+       WHERE namespace(a) = '${engineNamespace}' OR namespace(b) = '${engineNamespace}' DELETE r`,
+    ]),
     `MATCH (x:RIA_UNIV_CrossNSRelationshipInstance) WHERE x.source_namespace = '${e(name)}' OR x.target_namespace = '${e(name)}' DELETE x`,
-    `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = '${e(name)}' DETACH DELETE ci`,
+    ...(sel === null ? [] : [`MATCH (ci:RIA_UNIV_ConceptInstance ${sel}) DETACH DELETE ci`]),
     `MATCH (nr:RIA_UNIV_NamespaceRelation)-[r:RIA_UNIV_NSR_SOURCE]->()
      WHERE nr.source_namespace = '${e(name)}' OR nr.target_namespace = '${e(name)}' DELETE r`,
     `MATCH (nr:RIA_UNIV_NamespaceRelation)-[r:RIA_UNIV_NSR_TARGET]->()
@@ -826,6 +890,8 @@ export async function deleteNamespace(name: string, dbModule: IDbModule, tx?: Db
   for (const stmt of stmts) {
     await runner.runQuery(stmt);
   }
+  // Restrictive: fails, instead of deleting, if any member row survived.
+  if (engineNamespace !== null) await dropEngineNamespaceIfExists(runner, engineNamespace);
 
   // Only checkpoint when not in a transaction (checkpoint commits implicitly)
   if (!tx) {

@@ -26,7 +26,7 @@ title: Safety Analysis Base Metamodel — Shared Structure
 description: >-
   Shared base for FMEA-style analysis profiles. Composed with a profile overlay
   before parsing; not used standalone.
-version: "1.0.2"
+version: "1.1.1"
 
 prefixes:
   linkml: https://w3id.org/linkml/
@@ -190,6 +190,8 @@ classes:
       - has_risk_rating
       - has_safety_requirements
       - has_direct_requirements
+      - has_risk_reduction_requirement_internal
+      - has_risk_reduction_requirement_external
       - has_safety_tasks
       - propagates_to
       - has_notes
@@ -211,9 +213,9 @@ classes:
 
   requirement:
     description: >-
-      A safety or quality requirement managed in an external requirements
-      management system (e.g. Jama, DOORS, Polarion). The uuid is the canonical
-      SAFETYREQ node identifier.
+      A safety or quality requirement authored in this analysis. It can also
+      reference an external requirements management system by URL. The uuid
+      is the stable identifier of the authored requirement.
     slots:
       - uuid
       - req_name
@@ -274,6 +276,12 @@ classes:
 
 ##############################################################################
 # SLOTS
+#
+# ria_imported_endpoint (category link policy, UCM proposal G7): on slots whose
+# endpoint may be an imported element, the UCM categories that element must
+# carry, in positive DNF (all categories of at least one alternative). Only UCM
+# terms; immediate importer concepts are never named. The alternatives were
+# drafted by an agent from the UCM proposal and await domain review.
 ##############################################################################
 
 slots:
@@ -306,6 +314,10 @@ slots:
   occurs_at:
     domain: malfunction
     range: string
+    annotations:
+      # Any categorized element: the analyst decides where a malfunction occurs.
+      ria_imported_endpoint:
+        value: '{"anyOf": [["ucm:Element"]]}'
     description: >-
       Cross-namespace relationship to the element at which this failure mode
       can manifest. Resolved at runtime via RIA_UNIV_CROSSNS_INSTANCE_REL.
@@ -323,17 +335,38 @@ slots:
     range: string
     multivalued: true
     description: >-
-      Identifiers of requirements linked to this failure mode. Each value
-      references a requirement.uuid in the top-level safety_requirements section.
+      References to requirements authored in this analysis that could be
+      violated if this malfunction occurs.
 
   has_direct_requirements:
     domain: malfunction
     range: string
     multivalued: true
+    annotations:
+      ria_imported_endpoint:
+        value: '{"anyOf": [["ucm:Requirement"], ["ucm:Specification"]]}'
     description: >-
-      Node IDs of requirement elements from imported namespaces linked directly
-      to this malfunction. Stored as RIA_UNIV_CROSSNS_INSTANCE_REL with
-      relationship='has_direct_requirements'.
+      Direct references to imported requirements that could be violated if
+      this malfunction occurs.
+
+  has_risk_reduction_requirement_internal:
+    domain: malfunction
+    range: requirement
+    multivalued: true
+    description: >-
+      References to requirements authored in this analysis that define measures
+      to prevent or detect this malfunction or mitigate its effects.
+
+  has_risk_reduction_requirement_external:
+    domain: malfunction
+    range: string
+    multivalued: true
+    annotations:
+      ria_imported_endpoint:
+        value: '{"anyOf": [["ucm:Requirement"], ["ucm:Specification"]]}'
+    description: >-
+      Direct references to imported requirements that define measures to prevent
+      or detect this malfunction or mitigate its effects.
 
   has_safety_tasks:
     domain: malfunction
@@ -354,6 +387,10 @@ slots:
   has_failure_mode:
     range: malfunction
     multivalued: true
+    annotations:
+      # Same policy as occurs_at, its inverse.
+      ria_imported_endpoint:
+        value: '{"anyOf": [["ucm:Element"]]}'
     description: >-
       Inverse of occurs_at. Associates any element in a source namespace with
       the failure modes that can manifest at it. Resolved via
@@ -362,6 +399,9 @@ slots:
   has_notes:
     range: safety_note
     multivalued: true
+    annotations:
+      ria_imported_endpoint:
+        value: '{"anyOf": [["ucm:Element"]]}'
     description: >-
       Links any analysis element or imported element to its safety notes.
       Intra-namespace: RIA_UNIV_INSTANCE_REL with relationship = 'has_notes'.
@@ -464,6 +504,9 @@ slots:
   has_tag:
     range: tag
     multivalued: true
+    annotations:
+      ria_imported_endpoint:
+        value: '{"anyOf": [["ucm:Element"]]}'
     description: >-
       Links any element to tags for categorization.
       Intra-namespace: RIA_UNIV_INSTANCE_REL with relationship = 'has_tag'.

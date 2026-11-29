@@ -242,7 +242,7 @@ export function generateSafetyOkf(
     for (const [label, refs] of [['Propagates from', mf.propagatesFromIds], ['Propagates to', mf.propagatesToIds]] as const) {
       for (const ref of refs) link(doc, label, malfunctionRefs.get(ref));
     }
-    for (const [label, refs] of [['Safety tasks', mf.taskIds], ['Requirements', mf.reqIds]] as const) {
+    for (const [label, refs] of [['Safety tasks', mf.taskIds], ['Potentially violated requirements', mf.reqIds], ['Risk reduction requirements', mf.riskReductionReqIds ?? []]] as const) {
       for (const ref of refs) link(doc, label, localRefs.get(`${componentId}\0${ref}`));
     }
     for (const [label, list] of [['Functional insufficiencies', mf.functionalInsufficiencies], ['Triggering conditions', mf.triggeringConditions]] as const) {

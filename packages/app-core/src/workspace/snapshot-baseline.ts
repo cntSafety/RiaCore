@@ -35,6 +35,7 @@
  */
 
 import * as fs from 'node:fs';
+import { notReservedNamespace } from '../namespaces/reserved-namespaces.js';
 import * as path from 'node:path';
 import {
   SNAPSHOT_DRIFT_CODE,
@@ -775,6 +776,7 @@ export async function readDirtyNamespaces(dbModule: IDbModule): Promise<string[]
     const rows = await dbModule.runQuery(
       `MATCH (ns:RIA_UNIV_Namespace)
        WHERE ns.content_hash = '' AND ns.namespace_role <> $tempRole
+         AND ${notReservedNamespace('ns.name')}
        RETURN ns.name AS name
        ORDER BY name`,
       { tempRole: TEMP_NAMESPACE_ROLE },

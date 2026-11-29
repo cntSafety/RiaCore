@@ -18,189 +18,102 @@
  *
  */
 /**
- * importer-registry.ts — Resolves importers from config file paths.
+ * importer-registry.ts — importer descriptors resolved through the catalog.
  *
- * For v1, the ARXML importer is the only built-in importer.
- * Detection reads the YAML config and checks for ARXML-specific fields.
+ * The catalog (`importer-catalog.ts`) decides which importers exist and which
+ * one serves a configuration, from `riaimporter.json` package data only. This
+ * registry presents each catalog entry as the `ImporterDescriptor` the
+ * orchestration, provisioning and CLI layers consume. It loads no importer
+ * code: operations run in importer host processes (plan WP7).
+ *
+ * Resolution (importer plug-in plan WP1):
+ *   - `findById` / `findBySourceType` / `findByName` resolve exactly; a source's
+ *     stored importer ID or source type is authoritative;
+ *   - `resolve(configPath)` honours an `importer:` or `sourceType:` key, and
+ *     otherwise returns the catalog's detection *suggestion*.
  */
 
-import { readFileSync, existsSync } from 'node:fs';
-import { basename } from 'node:path';
-import { parse as parseYaml } from 'yaml';
 import type { ImporterDescriptor } from '@riacore/importer-sdk';
-import { arxmlImporterDescriptor } from '@riacore/importer-arxml';
-import { snImporterDescriptor } from '@riacore/importer-sn';
-import { sysmlV2ImporterDescriptor } from '@riacore/importer-sysml-v2';
-import { sysmlTextualImporterDescriptor } from '@riacore/importer-sysml-v2-textual';
-import { cgraphImporterDescriptor, CGRAPH_SOURCE_TYPE } from '@riacore/importer-cgraph';
+import { createImporterCatalog, type IImporterCatalog, type ImporterCatalogEntry } from './importer-catalog.js';
 
 export interface IImporterRegistry {
   resolve(configPath: string): ImporterDescriptor | null;
   listAvailable(): ImporterDescriptor[];
+  /** Legacy descriptor name, manifest ID or source type. */
   findByName(name: string): ImporterDescriptor | null;
   findBySourceType(sourceType: string): ImporterDescriptor | null;
+  /**
+   * Catalog-backed members. Optional in the interface so hosts and tests can
+   * supply a minimal registry; `createImporterRegistry` always provides them.
+   */
+  findById?(id: string): ImporterDescriptor | null;
+  /** One exact version (plan WP16). */
+  findVersion?(id: string, version: string): ImporterDescriptor | null;
+  /** The catalog entry behind a descriptor. */
+  entryFor?(descriptor: ImporterDescriptor): ImporterCatalogEntry | null;
+  readonly catalog?: IImporterCatalog;
 }
 
-/** Fields present in an ARXML import config YAML */
-interface RawConfig {
-  namespace?: unknown;
-  elements?: Record<string, unknown>;
-  files?: { include?: string[]; exclude?: string[] };
-  source_name?: unknown;
-  sourceType?: unknown;
-  format?: unknown;
-  base_url?: unknown;
-}
+/** The registry `createImporterRegistry` returns: every member present. */
+export type CatalogImporterRegistry = Required<IImporterRegistry>;
 
-const ARXML_ELEMENT_KEYS = new Set([
-  'swc_types', 'ports', 'port_interfaces', 'data_types',
-  'swc_behavior', 'bsw_modules', 'connectors', 'communication', 'system', 'ecuc',
-]);
+export function createImporterRegistry(catalog: IImporterCatalog = createImporterCatalog()): CatalogImporterRegistry {
+  const descriptors = new Map<ImporterCatalogEntry, ImporterDescriptor>();
+  const entries = new Map<ImporterDescriptor, ImporterCatalogEntry>();
 
-const CGRAPH_ELEMENT_KEYS = new Set([
-  'call_graph', 'data_access', 'types', 'parameters', 'registration', 'asm_sites',
-  'indirect_calls', 'value_analysis',
-]);
-
-const SYSML_ELEMENT_KEYS = new Set([
-  'structure',
-  'behavior',
-  'features',
-  'memberships',
-  'imports',
-  // legacy keys for backward compat
-  'actions',
-  'literals',
-]);
-
-/**
- * CGraph configs are the least ambiguous of the set: the name is distinctive and
- * the source type is explicit, so this detector is checked first. It never looks
- * at `files.include` — the importer reads fixed collection filenames out of
- * `scan_result_dir` rather than globbing.
- */
-function isCgraphConfig(configPath: string, raw: RawConfig & Record<string, unknown>): boolean {
-  if (basename(configPath).toLowerCase().includes('cgraph')) return true;
-  if (raw.sourceType === CGRAPH_SOURCE_TYPE) return true;
-  if (typeof raw.format === 'string' && raw.format.toLowerCase().includes('cgraph')) return true;
-  // scan_result_dir alone is not decisive — ImportConfigData carries the field
-  // for every source type — so require a CGraph element group alongside it.
-  if (typeof raw['scan_result_dir'] === 'string' && raw.elements && typeof raw.elements === 'object') {
-    const keys = Object.keys(raw.elements);
-    if (keys.some((k) => CGRAPH_ELEMENT_KEYS.has(k))) return true;
-  }
-  return false;
-}
-
-function isArxmlConfig(configPath: string, raw: RawConfig): boolean {
-  // 1. Filename contains "arxml"
-  if (basename(configPath).toLowerCase().includes('arxml')) return true;
-
-  // 2. elements section has ARXML-specific category keys
-  if (raw.elements && typeof raw.elements === 'object') {
-    const keys = Object.keys(raw.elements);
-    if (keys.some((k) => ARXML_ELEMENT_KEYS.has(k))) return true;
+  for (const entry of catalog.list()) {
+    const descriptor: ImporterDescriptor = {
+      // The legacy descriptor name: the first alias, else the source type
+      // (the names the in-process descriptors carried until WP7).
+      name: entry.manifest.aliases?.[0] ?? entry.manifest.sourceType,
+      id: entry.manifest.id,
+      version: entry.manifest.version,
+      sourceType: entry.manifest.sourceType,
+      metamodelPath: entry.metamodelPath,
+      configTemplatePath: entry.configTemplatePath,
+    };
+    descriptors.set(entry, descriptor);
+    entries.set(descriptor, entry);
   }
 
-  // 3. files.include contains .arxml glob patterns
-  const includes = raw.files?.include ?? [];
-  if (includes.some((p) => typeof p === 'string' && p.includes('.arxml'))) return true;
+  const forEntry = (entry: ImporterCatalogEntry | null): ImporterDescriptor | null =>
+    entry ? descriptors.get(entry) ?? null : null;
 
-  return false;
-}
-
-function isSphinxNeedsConfig(configPath: string, raw: RawConfig & Record<string, unknown>): boolean {
-  const filename = basename(configPath).toLowerCase();
-  if (filename.includes('sphinx') || filename.includes('needs')) return true;
-
-  if (raw.sourceType === 'sphinx_needs_json') return true;
-
-  if (typeof raw.format === 'string' && raw.format.toLowerCase().includes('sphinx')) {
-    return true;
-  }
-
-  if (typeof raw['needs_file'] === 'string') return true;
-
-  const includes = raw.files?.include ?? [];
-  if (includes.some((p) => typeof p === 'string' && p.toLowerCase().includes('needs.json'))) return true;
-
-  return false;
-}
-
-function isSysmlTextualConfig(configPath: string, raw: RawConfig): boolean {
-  const filename = basename(configPath).toLowerCase();
-  if (filename.includes('sysml') && (filename.includes('textual') || filename.includes('.sysml'))) return true;
-  if (raw.sourceType === 'sysml_v2_textual') return true;
-  // files.include contains .sysml glob patterns
-  const includes = raw.files?.include ?? [];
-  if (includes.some((p) => typeof p === 'string' && p.includes('.sysml'))) return true;
-  return false;
-}
-
-function isSysmlConfig(configPath: string, raw: RawConfig): boolean {
-  const filename = basename(configPath).toLowerCase();
-  if (filename.includes('sysml')) return true;
-
-  if (raw.sourceType === 'sysml_v2_json') return true;
-
-  if (typeof raw.format === 'string' && raw.format.toLowerCase().includes('sysml')) {
-    return true;
-  }
-
-  if (raw.elements && typeof raw.elements === 'object') {
-    const keys = Object.keys(raw.elements);
-    if (keys.some((k) => SYSML_ELEMENT_KEYS.has(k))) return true;
-  }
-
-  const includes = raw.files?.include ?? [];
-  if (includes.some((p) => typeof p === 'string' && p.includes('.json')) && filename.includes('import')) return true;
-
-  return false;
-}
-
-const BUILT_IN_IMPORTERS: ImporterDescriptor[] = [
-  arxmlImporterDescriptor,
-  snImporterDescriptor,
-  sysmlV2ImporterDescriptor,
-  sysmlTextualImporterDescriptor,
-  cgraphImporterDescriptor,
-];
-
-export function createImporterRegistry(): IImporterRegistry {
   return {
-    resolve(configPath: string): ImporterDescriptor | null {
-      const rawFromFilenameOnly: RawConfig = {};
-      if (isCgraphConfig(configPath, rawFromFilenameOnly as RawConfig & Record<string, unknown>)) return cgraphImporterDescriptor;
-      if (isArxmlConfig(configPath, rawFromFilenameOnly)) return arxmlImporterDescriptor;
-      if (isSysmlTextualConfig(configPath, rawFromFilenameOnly)) return sysmlTextualImporterDescriptor;
-      if (isSysmlConfig(configPath, rawFromFilenameOnly)) return sysmlV2ImporterDescriptor;
-      if (isSphinxNeedsConfig(configPath, rawFromFilenameOnly as RawConfig & Record<string, unknown>)) return snImporterDescriptor;
+    catalog,
 
-      if (!existsSync(configPath)) return null;
-      try {
-        const source = readFileSync(configPath, 'utf-8');
-        const raw = parseYaml(source) as RawConfig;
-        if (isCgraphConfig(configPath, raw as RawConfig & Record<string, unknown>)) return cgraphImporterDescriptor;
-        if (isArxmlConfig(configPath, raw)) return arxmlImporterDescriptor;
-        if (isSphinxNeedsConfig(configPath, raw as RawConfig & Record<string, unknown>)) return snImporterDescriptor;
-        if (isSysmlTextualConfig(configPath, raw)) return sysmlTextualImporterDescriptor;
-        if (isSysmlConfig(configPath, raw)) return sysmlV2ImporterDescriptor;
-      } catch {
-        // unreadable or invalid YAML — no match
-      }
-      return null;
+    resolve(configPath: string): ImporterDescriptor | null {
+      return forEntry(catalog.resolveConfigFile(configPath)?.entry ?? null);
     },
 
+    // One descriptor per importer ID: its newest installed version, the
+    // default for a new source (proposal §2).
     listAvailable(): ImporterDescriptor[] {
-      return [...BUILT_IN_IMPORTERS];
+      const ids = [...new Set(catalog.list().map((entry) => entry.manifest.id))];
+      return ids.map((id) => forEntry(catalog.findById(id))).filter((d): d is ImporterDescriptor => !!d);
     },
 
     findByName(name: string): ImporterDescriptor | null {
-      return BUILT_IN_IMPORTERS.find((d) => d.name === name) ?? null;
+      const byLegacyName = [...descriptors.values()].filter((d) => d.name === name);
+      return (byLegacyName.length ? forEntry(catalog.findById(byLegacyName[0].id ?? '')) ?? byLegacyName[0] : null)
+        ?? forEntry(catalog.findByAnyName(name));
     },
 
     findBySourceType(sourceType: string): ImporterDescriptor | null {
-      return BUILT_IN_IMPORTERS.find((d) => d.sourceType === sourceType) ?? null;
+      return forEntry(catalog.findBySourceType(sourceType));
+    },
+
+    findById(id: string): ImporterDescriptor | null {
+      return forEntry(catalog.findById(id));
+    },
+
+    findVersion(id: string, version: string): ImporterDescriptor | null {
+      return forEntry(catalog.findVersion(id, version));
+    },
+
+    entryFor(descriptor: ImporterDescriptor): ImporterCatalogEntry | null {
+      return entries.get(descriptor)
+        ?? (descriptor.id ? (descriptor.version ? catalog.findVersion(descriptor.id, descriptor.version) : null) ?? catalog.findById(descriptor.id) : null);
     },
   };
 }

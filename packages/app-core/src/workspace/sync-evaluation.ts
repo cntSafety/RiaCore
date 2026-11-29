@@ -34,6 +34,7 @@
  */
 
 import * as fs from 'node:fs';
+import { notReservedNamespace } from '../namespaces/reserved-namespaces.js';
 import * as path from 'node:path';
 import type { AppCoreLogger, IDbModule } from '../db/db-module.js';
 import { SCHEMA_VERSION } from '../db/schema.js';
@@ -398,7 +399,8 @@ export async function evaluateSyncStates(
   const dbNamespaceHashes = new Map<string, string>();
   try {
     const rows = await dbModule.runQuery(
-      'MATCH (n:RIA_UNIV_Namespace) RETURN n.name AS name, n.content_hash AS hash',
+      // Reserved namespaces (plan WP10) are not snapshot content.
+      `MATCH (n:RIA_UNIV_Namespace) WHERE ${notReservedNamespace('n.name')} RETURN n.name AS name, n.content_hash AS hash`,
     );
     for (const row of rows) {
       if (row.name != null) dbNamespaceHashes.set(String(row.name), String(row.hash ?? ''));

@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { readCopiedMalfunction } from './utils/readCopiedMalfunction';
 import { App, Layout, theme, Button, Tooltip } from 'antd';
 import { MenuUnfoldOutlined } from '@ant-design/icons';
 import { useState, useCallback, useRef, useEffect } from 'react';
@@ -133,39 +134,18 @@ export function SafetyEditor({ ns }: SafetyEditorProps) {
   const copiedMalfunction = useWorkspaceStore((s) => s.copiedMalfunction);
   const setCopiedMalfunction = useWorkspaceStore((s) => s.setCopiedMalfunction);
   const pasteMalfunctionFromTree = usePasteMalfunction(workspaceKey, triggerAutoSave);
-  // Re-entrancy guard: a paste is not atomic (it creates the malfunction, then
-  // links tasks/requirements over several write transactions). A double
-  // right-click, or the context-menu and Edit-menu shortcut firing together,
-  // could otherwise start a second paste before the first finishes and create
-  // duplicate copies. A ref guards synchronously, before React state updates.
+  // A context-menu click and a shortcut can request the same copy concurrently.
   const pasteInFlightRef = useRef(false);
 
   const handleCopyMalfunctionFromTree = useCallback(async (node: SelectedTreeElement) => {
     try {
-      const [fm, rr, tasks, reqs, directReqs] = await Promise.all([
-        api.safety.getMalfunction(node.nodeId),
-        api.safety.getRiskRating(node.nodeId),
-        api.safety.getSafetyTasks(node.nodeId),
-        api.safety.getRequirementsForFm(node.nodeId),
-        api.safety.getDirectRequirementsForFm(node.nodeId),
-      ]);
+      const fm = await api.safety.getMalfunction(node.nodeId);
       const name = String(fm.attributes?.has_name ?? node.name ?? `Malfunction ${node.nodeId}`);
-      setCopiedMalfunction({
-        sourceNodeId: node.nodeId,
-        sourceNamespace: ns.name,
-        name,
+      setCopiedMalfunction(await readCopiedMalfunction({
+        sourceNodeId: node.nodeId, sourceNamespace: ns.name, name,
         description: String(fm.attributes?.malfunction_description ?? ''),
         asil: String(fm.attributes?.malfunction_asil ?? '') || undefined,
-        riskRating: rr ? {
-          severity: String(rr.attributes?.has_severity ?? '') || undefined,
-          occurrence: String(rr.attributes?.has_occurrence_level ?? '') || undefined,
-          detection: String(rr.attributes?.has_detection_level ?? '') || undefined,
-          note: String(rr.attributes?.risk_rating_note ?? '') || undefined,
-        } : null,
-        safetyTaskNodeIds: tasks.map((t) => t.node_id),
-        requirementNodeIds: reqs.map((r) => r.node_id),
-        directRequirementNodeIds: directReqs.map((r) => r.node_id),
-      });
+      }));
       void message.success(`"${name}" copied to clipboard`);
     } catch (err) {
       void message.error(String((err as Error)?.message ?? 'Failed to copy malfunction'));
@@ -370,12 +350,6 @@ export function SafetyEditor({ ns }: SafetyEditorProps) {
     return tree.navigateToNodeInScope(target);
   }, []);
 
-  // Clear showDetailsFor when the tree selection changes (user navigated away)
-  const handleTreeSelect = useCallback((element: SelectedTreeElement | null) => {
-    setSelectedTreeElement(element);
-    triggerAutoSave();
-  }, [triggerAutoSave]);
-
   const handleNavigateToReference = useCallback(
     (refNodeId: number, refNamespace: string, refConcept: string, hostNodeId: number, hostNamespace: string) => {
       console.log('[SafetyEditor] handleNavigateToReference called:', { refNodeId, refNamespace, refConcept, hostNodeId, hostNamespace });
@@ -446,7 +420,7 @@ export function SafetyEditor({ ns }: SafetyEditorProps) {
         <div style={{ flex: 1, overflow: 'hidden', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
           <NamespaceTreePanel
             ref={treePanelRef}
-            onSelect={handleTreeSelect}
+            onSelect={setSelectedTreeElement}
             safetyNamespace={ns.name}
             onRequestAddNote={() => setAddNoteRequested(true)}
             onReady={handleTreeReady}

@@ -1,0 +1,33 @@
+{
+  "id": "io.riacore.importer.cgraph",
+  "displayName": "C Code Graph (CGraph)",
+  "version": "1.0.0",
+  "publisher": "RiaCore",
+  "protocol": "ria-importer/1",
+  "engines": { "riacore": ">=0.6.0", "node": ">=24 <25" },
+  "entry": "dist/importer.mjs",
+  "sourceType": "cgraph_graph",
+  "aliases": ["cgraph"],
+  "metamodel": {
+    "name": "CGraphV2",
+    "kind": "static",
+    "version": 1,
+    "writes": { "1": "importer-data/metamodel/cgraph.linkml.yaml" },
+    "supersedes": { "1": ["6617e86876bb73e0b18775ae5902b4335d6ebee6308868c551f06c392330ab31"] }
+  },
+  "categorization": { "path": "importer-data/categorization/rules.json", "ucm": ">=0.1.0 <0.2.0" },
+  "configVersion": 1,
+  "properties": "importer-data/config-schema.json",
+  "configTemplate": "importer-data/config-template/cgraph-import-config.yaml",
+  "detect": {
+    "priority": 10,
+    "configKeys": ["scan_result_dir"],
+    "rules": [
+      { "filenameContains": ["cgraph"] },
+      { "formatContains": "cgraph" },
+      { "stringKeys": ["scan_result_dir"], "elementKeys": ["call_graph", "data_access", "types", "parameters", "registration", "asm_sites", "indirect_calls", "value_analysis"] }
+    ]
+  },
+  "capabilities": { "childProcess": false, "workers": false, "nativeAddons": false },
+  "presentation": { "label": "C Code Graph", "icon": "BranchesOutlined", "color": "#597ef7" }
+}

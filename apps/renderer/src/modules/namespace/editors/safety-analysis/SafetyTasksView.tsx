@@ -227,7 +227,10 @@ function EditTaskModal({ record, namespace, workspaceKey, triggerAutoSave, onClo
       await updateTask.mutateAsync({
         nodeId: task.node_id,
         fmNodeId: 0,
-        updates: { has_name: name, task_description: desc, task_status: status, task_type: type, task_responsible: responsible, task_reference: reference },
+        updates: { has_name: name, task_description: desc, task_responsible: responsible, task_reference: reference,
+          ...(status !== String(task.attributes.task_status ?? profile.taskDefaults.status) && { task_status: status }),
+          ...(type !== String(task.attributes.task_type ?? profile.taskDefaults.type) && { task_type: type }),
+        },
       });
       message.success('Task updated');
       onClose();

@@ -370,7 +370,9 @@ export interface BundleMalfunction {
     from: SafetyElementRef[];
   };
   linked_safety_notes: SafetyElementRef[];
+  /** Requirements potentially violated by the malfunction. */
   linked_safety_requirements: SafetyElementRef[];
+  linked_risk_reduction_requirements?: SafetyElementRef[];
   linked_safety_tasks: SafetyElementRef[];
   /** Risk rating attached to this malfunction, or `null` when none exists. */
   risk_rating: {

@@ -1,0 +1,34 @@
+{
+  "id": "io.riacore.importer.sysml-v2",
+  "displayName": "SysML v2 JSON",
+  "version": "0.2.0",
+  "publisher": "RiaCore",
+  "protocol": "ria-importer/1",
+  "engines": { "riacore": ">=0.6.0", "node": ">=24 <25" },
+  "entry": "dist/importer.mjs",
+  "sourceType": "sysml_v2_json",
+  "aliases": ["sysml_v2"],
+  "metamodel": {
+    "name": "SysMLv2",
+    "kind": "static",
+    "version": 1,
+    "writes": { "1": "importer-data/metamodel/sysml-v2.linkml.yaml" },
+    "supersedes": { "1": ["1cec6dc2b4f271390575ea62445b150a0f39f88ca59b358ea3761769ffdccfca"] }
+  },
+  "categorization": { "path": "importer-data/categorization/rules.json", "ucm": ">=0.1.0 <0.2.0" },
+  "configVersion": 1,
+  "properties": "importer-data/config-schema.json",
+  "configTemplate": "importer-data/config-template/sysml-v2-import-config.yaml",
+  "detect": {
+    "priority": 50,
+    "fileGlobs": ["**/*.json"],
+    "rules": [
+      { "filenameContains": ["sysml"] },
+      { "formatContains": "sysml" },
+      { "elementKeys": ["structure", "behavior", "features", "memberships", "imports", "actions", "literals"] },
+      { "filenameContains": ["import"], "includeContains": ".json" }
+    ]
+  },
+  "capabilities": { "childProcess": false, "workers": false, "nativeAddons": false },
+  "presentation": { "label": "SysML", "icon": "DeploymentUnitOutlined", "color": "#9254de" }
+}

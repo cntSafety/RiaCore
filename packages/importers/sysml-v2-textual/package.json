@@ -7,11 +7,11 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && ria-importer-bundle",
+    "test": "vitest --run --passWithNoTests",
     "lint": "eslint src --ext ts"
   },
   "dependencies": {
-    "@riacore/app-contracts": "workspace:*",
     "@riacore/importer-sdk": "workspace:*",
     "@riacore/sysml-language": "workspace:*",
     "langium": "1.2.1",
@@ -19,6 +19,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.10"
   }
 }

@@ -129,7 +129,15 @@ classes:
       - named_element
     description: cs_operation
 
+  # Common parent of SWC and BSW internal behaviors: both own exclusive areas.
+  internal_behavior:
+    abstract: true
+    mixins:
+      - named_element
+    description: internal_behavior
+
   swc_internal_behavior:
+    is_a: internal_behavior
     mixins:
       - named_element
     description: swc_internal_behavior
@@ -319,6 +327,7 @@ classes:
     description: bsw_module_description
 
   bsw_internal_behavior:
+    is_a: internal_behavior
     mixins:
       - named_element
     description: bsw_internal_behavior
@@ -564,14 +573,15 @@ slots:
 
   # ── Assembly connector port references ─────────────────────────────────────
 
+  # A PR port can be either end of an assembly connector.
   provider_port:
     domain: assembly_connector
-    range:  p_port
+    range:  port_prototype
     description: provider_port
 
   requester_port:
     domain: assembly_connector
-    range:  r_port
+    range:  port_prototype
     description: requester_port
 
   # ── Delegation connector port references ────────────────────────────────────
@@ -698,7 +708,7 @@ slots:
     description: triggers_runnable
 
   has_exclusive_area:
-    domain: swc_internal_behavior
+    domain: internal_behavior
     range:  exclusive_area
     is_containment: true
     description: has_exclusive_area

@@ -17,12 +17,16 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { invalidSafetyInput } from '../safety/safety-input-error.js';
+import { readRegisteredProfileMetadata } from '../profiles/registered-metadata.js';
 import type {
   Result, RelationshipData, AggregatedRelationshipsResult,
   AggregatedRelationshipContainer, AggregatedRelationshipEdge,
 } from '@riacore/app-contracts';
 import type { IDbModule } from '../db/db-module.js';
 import type { ImportLogger } from '../infra/logger.js';
+import { findEngineNamespace, inNamespace, loadNamespaceDirectory, namespaceSelector } from './engine-namespaces.js';
+import { categoryLinkPolicyModeFor, describeLinkPolicyFailure, evaluateCrossNsLink } from '../ucm/link-policy.js';
 
 export type { RelationshipData, AggregatedRelationshipsResult } from '@riacore/app-contracts';
 
@@ -93,6 +97,7 @@ export interface IInstanceService {
     namespace: string,
     concept: string,
     attributes: Record<string, unknown>,
+    options?: { validateProfileValues?: boolean },
   ): Promise<Result<{ node_id: number }>>;
 
   /** Read a single concept instance by node_id. */
@@ -111,6 +116,7 @@ export interface IInstanceService {
   updateInstance(
     nodeId: number,
     attributes: Record<string, unknown>,
+    options?: { validateProfileValues?: boolean; remove?: readonly string[] },
   ): Promise<Result<void>>;
 
   /** Delete a concept instance and cascade-remove all edges. */
@@ -123,7 +129,12 @@ export interface IInstanceService {
     relationship: string,
   ): Promise<Result<{ edge_id: number }>>;
 
-  /** Create a cross-namespace relationship between instances in different namespaces. */
+  /**
+   * Create a cross-namespace relationship between instances in different
+   * namespaces. The category link policy of the authored relationship is
+   * applied to the imported endpoint: in `warn` mode a violation is returned
+   * in `policyWarnings`, in `enforce` mode it refuses the link.
+   */
   createCrossNsRelationship(
     sourceNodeId: number,
     targetNodeId: number,
@@ -131,7 +142,7 @@ export interface IInstanceService {
     metamodel: string,
     sourceNamespace: string,
     targetNamespace: string,
-  ): Promise<Result<{ edge_id: number }>>;
+  ): Promise<Result<{ edge_id: number; policyWarnings?: string[] }>>;
 
   /** Delete an intra-namespace relationship by edge_id. */
   deleteRelationship(edgeId: number): Promise<Result<void>>;
@@ -196,22 +207,68 @@ async function invalidateNamespaceHash(dbModule: IDbModule, namespace: string): 
 }
 
 /**
- * Resolve the namespace of a ConceptInstance by node_id and invalidate its hash.
- * Convenience wrapper for write operations that only have a node_id.
+ * Invalidate the content_hash of the namespace whose content lives in engine
+ * namespace `engineNamespace` (a `namespace(ci)` result).
+ */
+async function invalidateEngineNamespaceHash(dbModule: IDbModule, engineNamespace: unknown): Promise<void> {
+  if (typeof engineNamespace !== 'string' || engineNamespace === '') return;
+  await dbModule.runQuery(
+    `MATCH (ns:RIA_UNIV_Namespace) WHERE ns.engine_namespace = $engineNamespace SET ns.content_hash = ''`,
+    { engineNamespace },
+  );
+}
+
+/**
+ * Resolve the namespace of a ConceptInstance by node_id (its engine namespace
+ * membership) and invalidate its hash. Convenience wrapper for write
+ * operations that only have a node_id.
  */
 async function invalidateHashForNode(dbModule: IDbModule, nodeId: number): Promise<void> {
   const rows = await dbModule.runQuery(
-    `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId}) RETURN ci.namespace AS ns`,
+    `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId}) RETURN namespace(ci) AS engine_namespace`,
     { nodeId },
   );
   if (rows.length > 0) {
-    await invalidateNamespaceHash(dbModule, String(rows[0].ns));
+    await invalidateEngineNamespaceHash(dbModule, rows[0].engine_namespace);
   }
+}
+
+/**
+ * The RiaCore namespace name of a `namespace(x)` result, through one read of
+ * the namespace directory; '' for an element in no known namespace.
+ */
+async function namespaceNamer(dbModule: IDbModule): Promise<(engineNamespace: unknown) => string> {
+  const directory = await loadNamespaceDirectory(dbModule);
+  return (engineNamespace) => directory.nameOf(engineNamespace) ?? '';
 }
 
 // ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
+
+async function validateProfileAttributes(
+  db: IDbModule, metamodel: string, concept: string, attributes: Record<string, unknown>,
+): Promise<Result<void>> {
+  const profile = await readRegisteredProfileMetadata(db, metamodel);
+  const definition = profile.classes.find(item => item.name === concept);
+  if (!definition) return { ok: false, error: `Missing profile class ${metamodel}.${concept}` };
+  for (const [key, value] of Object.entries(attributes)) {
+    const slot = definition.slots.find(item => item.name === key) ?? profile.slots.find(item => item.name === key);
+    if (!slot?.multivalued && (slot?.range === 'string' || slot?.range === 'uri') && typeof value !== 'string') {
+      return invalidSafetyInput(`${concept}.${key}: expected a string`);
+    }
+    const enumeration = profile.enums.find(item => item.name === slot?.range);
+    if (!enumeration) continue;
+    // An empty optional ASIL is the desktop editor's explicit unassigned state.
+    if (!slot?.required && (key === 'req_asil' || key === 'malfunction_asil') && value === '') continue;
+    const allowed = enumeration.permissibleValues.map(item => item.value);
+    const values = slot?.multivalued ? value : [value];
+    if (!Array.isArray(values) || !values.every(item => allowed.some(option => option === item))) {
+      return invalidSafetyInput(`${concept}.${key}: expected one of ${allowed.join(', ')}; received ${JSON.stringify(value)}`);
+    }
+  }
+  return { ok: true, data: undefined };
+}
 
 export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger): IInstanceService {
   return {
@@ -222,13 +279,11 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       namespace: string,
       concept: string,
       attributes: Record<string, unknown>,
+      options?: { validateProfileValues?: boolean },
     ): Promise<Result<{ node_id: number }>> {
-      // 1. Verify namespace exists
-      const nsRows = await dbModule.runQuery(
-        `MATCH (ns:RIA_UNIV_Namespace {name: $namespace}) RETURN ns.name AS name`,
-        { namespace },
-      );
-      if (nsRows.length === 0) {
+      // 1. Verify namespace exists; its engine namespace receives the instance
+      const engineNamespace = await findEngineNamespace(dbModule, namespace);
+      if (engineNamespace === null) {
         return { ok: false, error: `Namespace '${namespace}' not found` };
       }
 
@@ -264,6 +319,11 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
         }
       }
 
+      if (options?.validateProfileValues) {
+        const validation = await validateProfileAttributes(dbModule, metamodel, concept, attributes);
+        if (!validation.ok) return validation;
+      }
+
       // 4. Auto-generate stable_path from uuid if not provided (authored concept instances)
       if (!attributes.stable_path) {
         if (typeof attributes.uuid === 'string' && attributes.uuid) {
@@ -273,15 +333,14 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
         }
       }
 
-      // 5. Create ConceptInstance node
+      // 5. Create ConceptInstance node, a member of the namespace's engine namespace
       const attrsJson = JSON.stringify(attributes);
       const createRows = await dbModule.runQuery(
         `CREATE (ci:RIA_UNIV_ConceptInstance {
-          namespace: '${esc(namespace)}',
           concept: '${esc(concept)}',
           metamodel: '${esc(metamodel)}',
           attributes: '${esc(attrsJson)}'
-        }) RETURN ci.node_id AS nodeId`,
+        } ${inNamespace(engineNamespace)}) RETURN ci.node_id AS nodeId`,
       );
       const nodeId = Number(createRows[0].nodeId);
 
@@ -295,7 +354,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
     async getInstance(nodeId: number): Promise<Result<ConceptInstanceData>> {
       const rows = await dbModule.runQuery(
         `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-         RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept,
+         RETURN ci.node_id AS node_id, namespace(ci) AS engine_namespace, ci.concept AS concept,
                 ci.metamodel AS metamodel, ci.attributes AS attributes`,
         { nodeId },
       );
@@ -303,11 +362,12 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
         return { ok: false, error: `ConceptInstance with node_id ${nodeId} not found` };
       }
       const row = rows[0];
+      const nameOf = await namespaceNamer(dbModule);
       return {
         ok: true,
         data: {
           node_id: Number(row.node_id),
-          namespace: String(row.namespace),
+          namespace: nameOf(row.engine_namespace),
           concept: String(row.concept),
           metamodel: String(row.metamodel),
           attributes: JSON.parse(String(row.attributes || '{}')),
@@ -327,17 +387,19 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       // Not capped: other elements quote the id too (references), and a cap before
       // the exact match could drop the element itself. Reject ambiguous identities
       // instead of selecting an arbitrary object from another namespace.
+      // Every user namespace is searched; reserved ones are not selected.
+      const directory = await loadNamespaceDirectory(dbModule);
       const rows = await dbModule.runQuery(
-        `MATCH (ci:RIA_UNIV_ConceptInstance)
+        `MATCH (ci:RIA_UNIV_ConceptInstance ${namespaceSelector(directory.userEngineNamespaces())})
          WHERE ci.attributes CONTAINS $uuid
-         RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept,
+         RETURN ci.node_id AS node_id, namespace(ci) AS engine_namespace, ci.concept AS concept,
                 ci.metamodel AS metamodel, ci.attributes AS attributes
          ORDER BY node_id`,
         { uuid },
       );
 
       const matches = rows.map(row => ({
-        node_id: Number(row.node_id), namespace: String(row.namespace),
+        node_id: Number(row.node_id), namespace: directory.nameOf(row.engine_namespace) ?? '',
         concept: String(row.concept), metamodel: String(row.metamodel),
         attributes: JSON.parse(String(row.attributes || '{}')) as Record<string, unknown>,
       })).filter(node => node.attributes.stable_path === uuid || node.attributes.uuid === uuid);
@@ -356,27 +418,30 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       namespace: string,
       concept?: string,
     ): Promise<Result<ConceptInstanceData[]>> {
+      // A namespace that does not exist has no instances.
+      const engineNamespace = await findEngineNamespace(dbModule, namespace);
+      if (engineNamespace === null) return { ok: true, data: [] };
+      const sel = inNamespace(engineNamespace);
       let query: string;
       let params: Record<string, unknown>;
 
       if (concept) {
-        query = `MATCH (ci:RIA_UNIV_ConceptInstance)
-                 WHERE ci.namespace = $namespace AND ci.concept = $concept
-                 RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept,
+        query = `MATCH (ci:RIA_UNIV_ConceptInstance ${sel})
+                 WHERE ci.concept = $concept
+                 RETURN ci.node_id AS node_id, ci.concept AS concept,
                         ci.metamodel AS metamodel, ci.attributes AS attributes`;
-        params = { namespace, concept };
+        params = { concept };
       } else {
-        query = `MATCH (ci:RIA_UNIV_ConceptInstance)
-                 WHERE ci.namespace = $namespace
-                 RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept,
+        query = `MATCH (ci:RIA_UNIV_ConceptInstance ${sel})
+                 RETURN ci.node_id AS node_id, ci.concept AS concept,
                         ci.metamodel AS metamodel, ci.attributes AS attributes`;
-        params = { namespace };
+        params = {};
       }
 
       const rows = await dbModule.runQuery(query, params);
       const instances: ConceptInstanceData[] = rows.map((row) => ({
         node_id: Number(row.node_id),
-        namespace: String(row.namespace),
+        namespace,
         concept: String(row.concept),
         metamodel: String(row.metamodel),
         attributes: JSON.parse(String(row.attributes || '{}')),
@@ -391,6 +456,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
     async updateInstance(
       nodeId: number,
       attributes: Record<string, unknown>,
+      options?: { validateProfileValues?: boolean; remove?: readonly string[] },
     ): Promise<Result<void>> {
       // 1. Verify instance exists
       const existRows = await dbModule.runQuery(
@@ -425,8 +491,14 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
         }
       }
 
+      if (options?.validateProfileValues) {
+        const validation = await validateProfileAttributes(dbModule, metamodel, concept, attributes);
+        if (!validation.ok) return validation;
+      }
+
       // 3. Merge attributes (existing preserved, new keys overwrite/add)
       const merged = { ...existingAttrs, ...attributes };
+      for (const key of options?.remove ?? []) delete merged[key];
       const mergedJson = JSON.stringify(merged);
 
       await dbModule.runQuery(
@@ -443,16 +515,16 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
     // deleteInstance
     // -----------------------------------------------------------------------
     async deleteInstance(nodeId: number): Promise<Result<void>> {
-      // 1. Verify instance exists and capture namespace for hash invalidation
+      // 1. Verify instance exists and capture its namespace for hash invalidation
       const existRows = await dbModule.runQuery(
         `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-         RETURN ci.node_id AS node_id, ci.namespace AS namespace`,
+         RETURN ci.node_id AS node_id, namespace(ci) AS engine_namespace`,
         { nodeId },
       );
       if (existRows.length === 0) {
         return { ok: false, error: `ConceptInstance with node_id ${nodeId} not found` };
       }
-      const deletedNamespace = String(existRows[0].namespace);
+      const deletedEngineNamespace = existRows[0].engine_namespace;
 
       // 2. Delete intra-namespace relationship edges
       await dbModule.runQuery(
@@ -493,7 +565,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
         { nodeId },
       );
 
-      await invalidateNamespaceHash(dbModule, deletedNamespace);
+      await invalidateEngineNamespaceHash(dbModule, deletedEngineNamespace);
       return { ok: true, data: undefined };
     },
 
@@ -508,7 +580,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       // 1. Verify both instances exist and are in the same namespace
       const srcRows = await dbModule.runQuery(
         `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-         RETURN ci.namespace AS namespace, ci.concept AS concept, ci.metamodel AS metamodel`,
+         RETURN namespace(ci) AS engine_namespace, ci.concept AS concept, ci.metamodel AS metamodel`,
         { nodeId: sourceNodeId },
       );
       if (srcRows.length === 0) {
@@ -516,16 +588,18 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       }
       const tgtRows = await dbModule.runQuery(
         `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-         RETURN ci.namespace AS namespace, ci.concept AS concept`,
+         RETURN namespace(ci) AS engine_namespace, ci.concept AS concept`,
         { nodeId: targetNodeId },
       );
       if (tgtRows.length === 0) {
         return { ok: false, error: `ConceptInstance with node_id ${targetNodeId} not found` };
       }
 
-      const srcNamespace = String(srcRows[0].namespace);
-      const tgtNamespace = String(tgtRows[0].namespace);
-      if (srcNamespace !== tgtNamespace) {
+      // Engine namespaces map one-to-one to RiaCore namespaces, so comparing
+      // memberships is comparing namespaces.
+      const srcEngineNamespace = String(srcRows[0].engine_namespace ?? '');
+      const tgtEngineNamespace = String(tgtRows[0].engine_namespace ?? '');
+      if (srcEngineNamespace !== tgtEngineNamespace) {
         return { ok: false, error: 'Source and target instances must be in the same namespace' };
       }
 
@@ -569,20 +643,20 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
         }
       }
 
-      // 4. Create RelationshipInstance node
+      // 4. Create RelationshipInstance node in the endpoints' namespace
+      const sel = inNamespace(srcEngineNamespace);
       const riRows = await dbModule.runQuery(
         `CREATE (ri:RIA_UNIV_RelationshipInstance {
-          namespace: '${esc(srcNamespace)}',
           relationship: '${esc(relationship)}',
           metamodel: '${esc(metamodel)}',
           source_node_id: ${sourceNodeId},
           target_node_id: ${targetNodeId},
           attributes: '{}'
-        }) RETURN ri.edge_id AS edgeId`,
+        } ${sel}) RETURN ri.edge_id AS edgeId`,
       );
       const edgeId = Number(riRows[0].edgeId);
 
-      // 5. Create INSTANCE_REL graph edge
+      // 5. Create INSTANCE_REL graph edge, a member of the same namespace
       await dbModule.runQuery(
         `MATCH (src:RIA_UNIV_ConceptInstance), (tgt:RIA_UNIV_ConceptInstance)
          WHERE src.node_id = ${sourceNodeId} AND tgt.node_id = ${targetNodeId}
@@ -590,10 +664,10 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
            edge_instance_id: ${edgeId},
            relationship: '${esc(relationship)}',
            metamodel: '${esc(metamodel)}'
-         }]->(tgt)`,
+         } ${sel}]->(tgt)`,
       );
 
-      await invalidateNamespaceHash(dbModule, srcNamespace);
+      await invalidateEngineNamespaceHash(dbModule, srcEngineNamespace);
       return { ok: true, data: { edge_id: edgeId } };
     },
 
@@ -607,29 +681,34 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       metamodel: string,
       sourceNamespace: string,
       targetNamespace: string,
-    ): Promise<Result<{ edge_id: number }>> {
-      // 1. Verify both instances exist and fetch their attributes for stable ID storage
+    ): Promise<Result<{ edge_id: number; policyWarnings?: string[] }>> {
+      // 1. Verify both instances exist and fetch their attributes for stable ID storage.
+      //    Membership is checked against the named namespaces' engine namespaces;
+      //    a namespace that does not exist has none, so no instance is in it.
+      const directory = await loadNamespaceDirectory(dbModule);
       const srcRows = await dbModule.runQuery(
         `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-         RETURN ci.namespace AS namespace, ci.attributes AS attributes`,
+         RETURN namespace(ci) AS engine_namespace, ci.attributes AS attributes`,
         { nodeId: sourceNodeId },
       );
       if (srcRows.length === 0) {
         return { ok: false, error: `ConceptInstance with node_id ${sourceNodeId} not found` };
       }
-      if (String(srcRows[0].namespace) !== sourceNamespace) {
+      const sourceEngineNamespace = directory.engineOf(sourceNamespace);
+      if (sourceEngineNamespace === undefined || srcRows[0].engine_namespace !== sourceEngineNamespace) {
         return { ok: false, error: `Source instance ${sourceNodeId} is not in namespace '${sourceNamespace}'` };
       }
 
       const tgtRows = await dbModule.runQuery(
         `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-         RETURN ci.namespace AS namespace, ci.attributes AS attributes`,
+         RETURN namespace(ci) AS engine_namespace, ci.attributes AS attributes`,
         { nodeId: targetNodeId },
       );
       if (tgtRows.length === 0) {
         return { ok: false, error: `ConceptInstance with node_id ${targetNodeId} not found` };
       }
-      if (String(tgtRows[0].namespace) !== targetNamespace) {
+      const targetEngineNamespace = directory.engineOf(targetNamespace);
+      if (targetEngineNamespace === undefined || tgtRows[0].engine_namespace !== targetEngineNamespace) {
         return { ok: false, error: `Target instance ${targetNodeId} is not in namespace '${targetNamespace}'` };
       }
 
@@ -652,6 +731,27 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       );
       if (Number(connRows[0].cnt) === 0) {
         return { ok: false, error: `No connection exists between namespaces '${sourceNamespace}' and '${targetNamespace}'. Connect them first.` };
+      }
+
+      // 2b. Category link policy (UCM proposal, G7): which imported elements
+      //     the authored relationship admits, decided by UCM category only.
+      const policyWarnings: string[] = [];
+      let mode: ReturnType<typeof categoryLinkPolicyModeFor>;
+      try {
+        mode = categoryLinkPolicyModeFor(dbModule);
+      } catch (err) {
+        return { ok: false, error: `Category link policy: ${err instanceof Error ? err.message : String(err)}` };
+      }
+      if (mode !== 'off') {
+        const evaluation = await evaluateCrossNsLink(dbModule, {
+          relationship, metamodel, sourceNamespace, targetNamespace, sourceNodeId, targetNodeId,
+        });
+        if (evaluation.applicable && !evaluation.satisfied) {
+          const importedLabel = evaluation.importedNodeId === sourceNodeId ? sourceExternalId : targetExternalId;
+          const message = describeLinkPolicyFailure(relationship, { ...evaluation, importedLabel: importedLabel || undefined });
+          if (mode === 'enforce') return { ok: false, error: `Category link policy: ${message}` };
+          policyWarnings.push(message);
+        }
       }
 
       // 3. Create CrossNSRelationshipInstance node with stable paths for persistor round-trip
@@ -686,7 +786,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       );
 
       await invalidateNamespaceHash(dbModule, sourceNamespace);
-      return { ok: true, data: { edge_id: edgeId } };
+      return { ok: true, data: policyWarnings.length > 0 ? { edge_id: edgeId, policyWarnings } : { edge_id: edgeId } };
     },
 
     // -----------------------------------------------------------------------
@@ -774,6 +874,8 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       }
 
       const results: RelationshipData[] = [];
+      // Connected nodes report their RiaCore namespace name (membership is engine-side).
+      const nameOf = await namespaceNamer(dbModule);
 
       // 2. Outgoing INSTANCE_REL edges.
       // Resolve outgoing edges via the RIA_UNIV_RelationshipInstance node table,
@@ -792,7 +894,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
         const connRows = await dbModule.runQuery(
           `MATCH (ci:RIA_UNIV_ConceptInstance)
            WHERE ci.node_id IN $ids
-           RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept, ci.attributes AS attributes`,
+           RETURN ci.node_id AS node_id, namespace(ci) AS engine_namespace, ci.concept AS concept, ci.attributes AS attributes`,
           { ids: outConnectedIds },
         );
         for (const row of connRows) outConnectedById.set(Number(row.node_id), row);
@@ -810,7 +912,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
           type: 'intra',
           connectedNode: {
             node_id: connectedId,
-            namespace: String(connNode.namespace),
+            namespace: nameOf(connNode.engine_namespace),
             concept: String(connNode.concept),
             ...relationshipNodeLabel(attrs, String(connNode.concept), connectedId),
           },
@@ -821,7 +923,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       const inIntraRows = await dbModule.runQuery(
         `MATCH (src:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance {node_id: $nodeId})
          RETURN r.edge_instance_id AS edge_id, r.relationship AS relationship, r.metamodel AS metamodel,
-                src.node_id AS connected_node_id, src.namespace AS connected_ns, src.concept AS connected_concept,
+                src.node_id AS connected_node_id, namespace(src) AS connected_engine_ns, src.concept AS connected_concept,
                 src.attributes AS connected_attrs`,
         { nodeId },
       );
@@ -835,7 +937,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
           type: 'intra',
           connectedNode: {
             node_id: Number(row.connected_node_id),
-            namespace: String(row.connected_ns),
+            namespace: nameOf(row.connected_engine_ns),
             concept: String(row.connected_concept),
             ...relationshipNodeLabel(attrs, String(row.connected_concept), Number(row.connected_node_id)),
           },
@@ -846,7 +948,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       const outCrossRows = await dbModule.runQuery(
         `MATCH (src:RIA_UNIV_ConceptInstance {node_id: $nodeId})-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
          RETURN r.edge_instance_id AS edge_id, r.relationship AS relationship, r.metamodel AS metamodel,
-                tgt.node_id AS connected_node_id, tgt.namespace AS connected_ns, tgt.concept AS connected_concept,
+                tgt.node_id AS connected_node_id, namespace(tgt) AS connected_engine_ns, tgt.concept AS connected_concept,
                 tgt.attributes AS connected_attrs`,
         { nodeId },
       );
@@ -860,7 +962,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
           type: 'cross',
           connectedNode: {
             node_id: Number(row.connected_node_id),
-            namespace: String(row.connected_ns),
+            namespace: nameOf(row.connected_engine_ns),
             concept: String(row.connected_concept),
             ...relationshipNodeLabel(attrs, String(row.connected_concept), Number(row.connected_node_id)),
           },
@@ -871,7 +973,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       const inCrossRows = await dbModule.runQuery(
         `MATCH (src:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance {node_id: $nodeId})
          RETURN r.edge_instance_id AS edge_id, r.relationship AS relationship, r.metamodel AS metamodel,
-                src.node_id AS connected_node_id, src.namespace AS connected_ns, src.concept AS connected_concept,
+                src.node_id AS connected_node_id, namespace(src) AS connected_engine_ns, src.concept AS connected_concept,
                 src.attributes AS connected_attrs`,
         { nodeId },
       );
@@ -885,7 +987,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
           type: 'cross',
           connectedNode: {
             node_id: Number(row.connected_node_id),
-            namespace: String(row.connected_ns),
+            namespace: nameOf(row.connected_engine_ns),
             concept: String(row.connected_concept),
             ...relationshipNodeLabel(attrs, String(row.connected_concept), Number(row.connected_node_id)),
           },
@@ -906,16 +1008,17 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       const levels = Math.min(AGGREGATION_MAX_DEPTH, Math.max(1, requested));
       const rootRows = await dbModule.runQuery(
         `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-         RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept, ci.attributes AS attributes`,
+         RETURN ci.node_id AS node_id, namespace(ci) AS engine_namespace, ci.concept AS concept, ci.attributes AS attributes`,
         { nodeId },
       );
       if (rootRows.length === 0) {
         return { ok: false, error: `ConceptInstance with node_id ${nodeId} not found` };
       }
+      const nameOf = await namespaceNamer(dbModule);
       const rootAttrs = JSON.parse(String(rootRows[0].attributes || '{}'));
       const root: AggregatedRelationshipContainer = {
         node_id: nodeId,
-        namespace: String(rootRows[0].namespace),
+        namespace: nameOf(rootRows[0].engine_namespace),
         concept: String(rootRows[0].concept),
         ...relationshipNodeLabel(rootAttrs, String(rootRows[0].concept), nodeId),
       };
@@ -1184,7 +1287,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
       const containerAttrRows = containerIds.length > 0
         ? await dbModule.runQuery(
             `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.node_id IN $ids
-             RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept, ci.attributes AS attributes`,
+             RETURN ci.node_id AS node_id, namespace(ci) AS engine_namespace, ci.concept AS concept, ci.attributes AS attributes`,
             { ids: containerIds },
           )
         : [];
@@ -1195,7 +1298,7 @@ export function createInstanceService(dbModule: IDbModule, logger?: ImportLogger
         const parentContainerId = parentById.get(containerId);
         return {
           node_id: containerId,
-          namespace: String(row.namespace),
+          namespace: nameOf(row.engine_namespace),
           concept,
           ...relationshipNodeLabel(attrs, concept, containerId),
           // Omitted rather than set to `undefined` so a `depth: 1` payload is

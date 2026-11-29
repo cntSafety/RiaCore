@@ -18,6 +18,8 @@
  *
  */
 import fs from 'node:fs';
+import { userNamespaceNode } from '../../namespaces/reserved-namespaces.js';
+import { loadNamespaceDirectory, namespaceSelector } from '../../namespaces/engine-namespaces.js';
 import type { DbStats, DbStatus, NamespaceStats } from '@riacore/app-contracts';
 import type { createRegistry } from '../channel-registry.js';
 
@@ -44,10 +46,16 @@ export function registerDbChannels(
       return empty;
     }
 
+    // Reserved namespaces (plan WP10) and Git update scratch namespaces are
+    // not user content; the namespace count and the content counts hide the
+    // same namespaces (isHiddenNamespace). Content is
+    // selected by membership in the user namespaces' engine namespaces
+    // (docs/knowledge/persistence/native-namespaces.md).
+    const user = namespaceSelector((await loadNamespaceDirectory(deps.dbModule)).userEngineNamespaces());
     const [nsRows, nodeRows, edgeRows] = [
-      await deps.dbModule.runQuery('MATCH (n:RIA_UNIV_Namespace) RETURN count(n) AS cnt'),
-      await deps.dbModule.runQuery('MATCH (n:RIA_UNIV_ConceptInstance) RETURN count(n) AS cnt'),
-      await deps.dbModule.runQuery('MATCH (n:RIA_UNIV_RelationshipInstance) RETURN count(n) AS cnt'),
+      await deps.dbModule.runQuery(`MATCH (n:RIA_UNIV_Namespace) WHERE ${userNamespaceNode('n')} RETURN count(n) AS cnt`),
+      await deps.dbModule.runQuery(`MATCH (n:RIA_UNIV_ConceptInstance ${user}) RETURN count(n) AS cnt`),
+      await deps.dbModule.runQuery(`MATCH (n:RIA_UNIV_RelationshipInstance ${user}) RETURN count(n) AS cnt`),
     ];
 
     const stats: DbStats = {
@@ -66,19 +74,23 @@ export function registerDbChannels(
       return [] as NamespaceStats[];
     }
 
-    const rows = await deps.dbModule.runQuery(
-      `MATCH (n:RIA_UNIV_ConceptInstance)
-       RETURN n.namespace AS name, count(n) AS node_count`,
-    );
+    // Counts per engine namespace of the user namespaces, mapped back to
+    // RiaCore names through the directory.
+    const dir = await loadNamespaceDirectory(deps.dbModule);
+    const user = namespaceSelector(dir.userEngineNamespaces());
+    const rows = (await deps.dbModule.runQuery(
+      `MATCH (n:RIA_UNIV_ConceptInstance ${user})
+       RETURN namespace(n) AS engine_namespace, count(n) AS node_count`,
+    )).map((row): Record<string, unknown> => ({ ...row, name: dir.nameOf(row.engine_namespace) }));
     const edgeRows = await deps.dbModule.runQuery(
-      `MATCH (r:RIA_UNIV_RelationshipInstance)
-       RETURN r.namespace AS name, count(r) AS edge_count`,
+      `MATCH (r:RIA_UNIV_RelationshipInstance ${user})
+       RETURN namespace(r) AS engine_namespace, count(r) AS edge_count`,
     );
 
     // Build a map of edge counts per namespace
     const edgeMap = new Map<string, number>();
     for (const row of edgeRows) {
-      const ns = String(row.name ?? '');
+      const ns = dir.nameOf(row.engine_namespace) ?? '';
       if (ns) edgeMap.set(ns, Number(row.edge_count ?? 0));
     }
 

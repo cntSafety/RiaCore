@@ -34,6 +34,7 @@ import { resolveStableIdFromMeta, replaceNodeIdsWithStableIds } from '../persist
 import { parseTable } from '../persistor/serializer.js';
 import { sanitizeDirectoryName } from '../persistor/sanitize-directory.js';
 import type { SerializedNamespace } from './diff-types.js';
+import { inNamespace } from '../namespaces/engine-namespaces.js';
 
 // ── Live namespace loading ─────────────────────────────────────────────────────
 
@@ -48,21 +49,24 @@ export async function loadLiveNamespace(
   // Load attribute metadata (identity attrs per concept type)
   const { nodeKeyAttrs, edgeKeyAttrs } = await loadAttributeMetadata(dbModule);
 
-  // Verify the namespace exists and retrieve its metamodel
+  // Verify the namespace exists and retrieve its metamodel and the engine
+  // namespace its content lives in (docs/knowledge/persistence/native-namespaces.md)
   const nsRows = await dbModule.runQuery(
     `MATCH (ns:RIA_UNIV_Namespace {name: $namespace})
-     RETURN ns.metamodel AS metamodel`,
+     RETURN ns.metamodel AS metamodel, ns.engine_namespace AS engine_namespace`,
     { namespace },
   );
   if (nsRows.length === 0) {
     throw new Error(`Namespace '${namespace}' not found in the live database`);
   }
   const metamodel = String(nsRows[0]?.metamodel ?? '');
+  const sel = inNamespace(String(nsRows[0]?.engine_namespace ?? ''));
 
-  // Query concept instances
+  // Query concept instances. Rows carry the RiaCore name as `namespace`, as the
+  // persistor serializes them.
   const conceptInstances = await dbModule.runQuery(
-    `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $namespace
-     RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept,
+    `MATCH (ci:RIA_UNIV_ConceptInstance ${sel})
+     RETURN ci.node_id AS node_id, $namespace AS namespace, ci.concept AS concept,
             ci.metamodel AS metamodel, ci.attributes AS attributes
      ORDER BY ci.node_id`,
     { namespace },
@@ -70,8 +74,8 @@ export async function loadLiveNamespace(
 
   // Query relationship instances
   const relationshipInstances = await dbModule.runQuery(
-    `MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE ri.namespace = $namespace
-     RETURN ri.namespace AS namespace, ri.relationship AS relationship,
+    `MATCH (ri:RIA_UNIV_RelationshipInstance ${sel})
+     RETURN $namespace AS namespace, ri.relationship AS relationship,
             ri.metamodel AS metamodel, ri.source_node_id AS source_node_id,
             ri.target_node_id AS target_node_id, ri.attributes AS attributes`,
     { namespace },

@@ -46,6 +46,11 @@ export interface PersistorStoreParams {
   allowSnapshotMismatch?: boolean;
 }
 
+/** In-process store scope for publication and auto-save. IPC uses PersistorStoreParams. */
+export interface ScopedStoreParams extends PersistorStoreParams {
+  namespaces?: readonly string[];
+}
+
 export interface LoadProgressEvent {
   phase: 'shared' | 'namespace' | 'concepts' | 'relationships' | 'cross_namespace' | 'finalizing';
   message: string;
@@ -265,7 +270,7 @@ export interface Manifest {
 }
 
 export interface IPersistorService {
-  store(params: PersistorStoreParams): Promise<StoreResult>;
+  store(params: ScopedStoreParams): Promise<StoreResult>;
   load(params: PersistorLoadParams): Promise<LoadResult>;
   repairManifest(params: PersistorRepairParams): Promise<RepairManifestResult>;
 }

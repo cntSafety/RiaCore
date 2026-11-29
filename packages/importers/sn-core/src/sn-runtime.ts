@@ -17,67 +17,85 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import type { ImporterContext, ImporterResult, ImporterRuntime } from '@riacore/importer-sdk';
-import type { ImportDiagnostic } from '@riacore/app-contracts';
+import { defineImporter } from '@riacore/importer-sdk';
+import type { ImportDiagnostic } from '@riacore/importer-sdk';
 import type { SnImportConfig } from './config-loader.js';
-import { resolveNeedsFile } from './config-loader.js';
+import { configFromLegacyDocument, resolveNeedsFile } from './config-loader.js';
 import { parseNeedsFile } from './sn-parser.js';
 import { mapModelToConceptBatches, mapModelToRelationshipBatches } from './sn-mapper.js';
+import { buildSchemaFromModel } from './schema-generator.js';
 
-export function createSnRuntime(): ImporterRuntime {
-  return {
-    async run(context: ImporterContext): Promise<ImporterResult> {
-      const config = context.config as SnImportConfig;
-      const diagnostics: ImportDiagnostic[] = [];
-      const t0 = Date.now();
+/**
+ * The Sphinx-Needs importer definition (`ria-importer/1`). Its metamodel is
+ * `kind: generated`: the run parses the needs file, declares the schema
+ * generated from it as a `metamodelExtension`, and sends batches only after
+ * the host accepted that schema.
+ */
+export const snImporter = defineImporter({
+  async run(context) {
+    // A run started from a flat legacy YAML file keeps that file's former defaults.
+    const config = context.legacyConfig
+      ? configFromLegacyDocument(context.legacyConfig)
+      : context.config as unknown as SnImportConfig;
+    const diagnostics: ImportDiagnostic[] = [];
+    const t0 = Date.now();
 
-      context.onProgress({ phase: 'parsing', message: 'Resolving needs.json file...' });
-      // Already absolute — resolved against the workspace root upstream.
-      const scanDir = context.projectDir;
+    context.progress({ phase: 'parsing', message: 'Resolving needs.json file...' });
+    // Already absolute — resolved against the workspace root upstream.
+    const scanDir = context.projectDir;
 
-      const needsFilePath = resolveNeedsFile(config, scanDir, context.workspaceRoot);
+    // needs_file arrives resolved by the core (context.resolvedPaths).
+    const needsFilePath = resolveNeedsFile(config, scanDir, context.resolvedPaths.needs_file);
 
-      context.onProgress({ phase: 'parsing', message: `Parsing needs file: ${needsFilePath}` });
-      const model = parseNeedsFile(needsFilePath, config.version);
+    context.progress({ phase: 'parsing', message: `Parsing needs file: ${needsFilePath}` });
+    const model = parseNeedsFile(needsFilePath, config.version);
 
-      const conceptBatches = mapModelToConceptBatches(model);
-      const totalConcepts = conceptBatches.reduce((sum, b) => sum + b.items.length, 0);
-      context.onProgress({
-        phase: 'concepts',
-        message: `Creating ${totalConcepts} concept instances...`,
-        current: 0,
-        total: totalConcepts,
-      });
-      const nodeIdMap = await context.writeService.bulkCreateConcepts(context.session, conceptBatches);
+    // The workspace root is passed so the generated schema description names
+    // the needs file relative to the workspace: the description is persisted
+    // into ria-data/meta/ and hashed there.
+    context.progress({ phase: 'metamodel', message: 'Declaring the generated metamodel...' });
+    const { schema } = buildSchemaFromModel(model, config.namespace, context.workspaceRoot);
+    await context.declareMetamodelExtension(schema as unknown as Record<string, unknown>);
 
-      const relResult = mapModelToRelationshipBatches(model);
-      diagnostics.push(...relResult.diagnostics);
-      const totalRels = relResult.batches.reduce((sum, b) => sum + b.items.length, 0);
-      context.onProgress({
-        phase: 'relationships',
-        message: `Creating ${totalRels} relationship instances...`,
-        current: 0,
-        total: totalRels,
-      });
-      const relsCreated = await context.writeService.bulkCreateRelationships(context.session, relResult.batches);
+    const conceptBatches = mapModelToConceptBatches(model);
+    const totalConcepts = conceptBatches.reduce((sum, b) => sum + b.items.length, 0);
+    context.progress({
+      phase: 'concepts',
+      message: `Creating ${totalConcepts} concept instances...`,
+      current: 0,
+      total: totalConcepts,
+    });
+    for (const batch of conceptBatches) await context.emitConcepts(batch);
+    const conceptsWritten = (await context.drain()).concepts.written;
 
-      context.onProgress({ phase: 'finalizing', message: 'Sphinx-Needs import complete.' });
+    const relResult = mapModelToRelationshipBatches(model);
+    diagnostics.push(...relResult.diagnostics);
+    const totalRels = relResult.batches.reduce((sum, b) => sum + b.items.length, 0);
+    context.progress({
+      phase: 'relationships',
+      message: `Creating ${totalRels} relationship instances...`,
+      current: 0,
+      total: totalRels,
+    });
+    for (const batch of relResult.batches) await context.emitRelationships(batch);
+    const relsCreated = (await context.drain()).relationships.written;
 
-      const skipped = new Map<string, number>(model.skippedElements);
-      for (const [k, v] of relResult.skippedElements) skipped.set(k, (skipped.get(k) ?? 0) + v);
+    context.progress({ phase: 'finalizing', message: 'Sphinx-Needs import complete.' });
 
-      return {
-        stats: {
-          conceptsCreated: nodeIdMap.size,
-          relationshipsCreated: relsCreated,
-          errors: diagnostics.filter((d) => d.level === 'error').length,
-          filesProcessed: 1,
-          durationMs: Date.now() - t0,
-        },
-        diagnostics,
-        parsedFiles: [needsFilePath],
-        ...(skipped.size > 0 ? { skippedElements: Object.fromEntries([...skipped.entries()]) } : {}),
-      };
-    },
-  };
-}
+    const skipped = new Map<string, number>(model.skippedElements);
+    for (const [k, v] of relResult.skippedElements) skipped.set(k, (skipped.get(k) ?? 0) + v);
+
+    return {
+      stats: {
+        conceptsCreated: conceptsWritten,
+        relationshipsCreated: relsCreated,
+        errors: diagnostics.filter((d) => d.level === 'error').length,
+        filesProcessed: 1,
+        durationMs: Date.now() - t0,
+      },
+      diagnostics,
+      parsedFiles: [needsFilePath],
+      ...(skipped.size > 0 ? { skippedElements: Object.fromEntries([...skipped.entries()]) } : {}),
+    };
+  },
+});

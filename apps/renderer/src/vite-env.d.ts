@@ -18,6 +18,7 @@
  *
  */
 /// <reference types="vite/client" />
+import type { SafetyRequirementRole } from '@riacore/app-contracts';
 
 interface ImportMetaEnv {
   readonly VITE_RIACORE_WEB_DEV_URL?: string;
@@ -42,6 +43,7 @@ import type {
   RunImportParams,
   ImportRunSummary,
   ImportRunStatus,
+  ActiveImportInfo,
   ImportSourceInfo,
   ImportConfigView,
   SaveImportConfigParams,
@@ -62,6 +64,19 @@ import type {
   LoadProgressPushEvent,
   ProvisionConfigParams,
   ImporterInfo,
+  ImporterDescription,
+  ImporterSettingsList,
+  SetImporterEnabledParams,
+  ApproveImporterParams,
+  SetDeveloperModeParams,
+  AddImporterUserKeyParams,
+  RemoveImporterUserKeyParams,
+  ConfirmImportPublicationParams,
+  PendingImportPublication,
+  SetImporterVersionParams,
+  SetImporterVersionResult,
+  VersionChangePreview,
+  DescribeImporterParams,
   ProfileInfo,
   CreateAuthoredNamespaceParams,
   CreatedNamespaceInfo,
@@ -124,6 +139,8 @@ import type {
   ConnectionEntry,
   DisconnectResult,
   CrossNsLinkSettings,
+  CategoryLinkPolicyMode,
+  CategoryLinkPolicyReport,
   ExportSettings,
   LayoutRecord,
   ViewLayoutSourceRef,
@@ -201,11 +218,15 @@ declare global {
         listSources(): Promise<ImportSourceInfo[]>;
         getConfig(sourceId: string): Promise<ImportConfigView>;
         saveConfig(params: SaveImportConfigParams): Promise<void>;
+        previewVersionChange(params: SetImporterVersionParams): Promise<VersionChangePreview>;
+        setVersion(params: SetImporterVersionParams): Promise<SetImporterVersionResult>;
         runFromSource(params: RunFromSourceParams): Promise<ImportRunSummary>;
+        confirmPublication(params: ConfirmImportPublicationParams): Promise<ImportRunSummary>;
+        listPendingPublications(): Promise<PendingImportPublication[]>;
         exportConfig(params: ExportConfigParams): Promise<string>;
         importConfig(params: ImportConfigParams): Promise<void>;
         getArxmlTree(sourceId: string): Promise<ArxmlTreeData>;
-        getActiveImport(): Promise<{ sourceId: string } | null>;
+        getActiveImport(): Promise<ActiveImportInfo | null>;
         getImpactReport(runId: string): Promise<ImpactReport | null>;
         listOrphanedEntries(params?: { analysisNamespace?: string; targetNodeId?: number }): Promise<OrphanedEntryWithContext[]>;
         reconnectOrphanedEntry(params: { entry: OrphanedEntry; newImportedNodeId: number }): Promise<number>;
@@ -235,6 +256,14 @@ declare global {
       importers: {
         provisionConfig(params: ProvisionConfigParams): Promise<string>;
         listAvailable(): Promise<ImporterInfo[]>;
+        describe(params: DescribeImporterParams): Promise<ImporterDescription>;
+        listSettings(): Promise<ImporterSettingsList>;
+        setEnabled(params: SetImporterEnabledParams): Promise<ImporterSettingsList>;
+        approve(params: ApproveImporterParams): Promise<ImporterSettingsList>;
+        revokeApproval(params: ApproveImporterParams): Promise<ImporterSettingsList>;
+        setDeveloperMode(params: SetDeveloperModeParams): Promise<ImporterSettingsList>;
+        addUserKey(params: AddImporterUserKeyParams): Promise<ImporterSettingsList>;
+        removeUserKey(params: RemoveImporterUserKeyParams): Promise<ImporterSettingsList>;
       };
       profiles: {
         listAvailable(): Promise<ProfileInfo[]>;
@@ -252,6 +281,11 @@ declare global {
       crossNsLinkSettings: {
         getSettings(): Promise<CrossNsLinkSettings>;
         saveSettings(settings: CrossNsLinkSettings): Promise<void>;
+      };
+      linkPolicy: {
+        getMode(): Promise<CategoryLinkPolicyMode>;
+        setMode(params: { mode: CategoryLinkPolicyMode }): Promise<void>;
+        check(params: { namespace?: string }): Promise<CategoryLinkPolicyReport>;
       };
       exportSettings: {
         getSettings(): Promise<ExportSettings>;
@@ -275,7 +309,7 @@ declare global {
         getChildren(params: { namespace: string; parentNodeId?: number; offset?: number; limit?: number; showAll?: boolean; scopeNamespace?: string; includeDefinitionMembers?: boolean }): Promise<GetChildrenResponse>;
         getAncestorPath(params: { namespace: string; nodeId: number }): Promise<number[]>;
         getNodeLocation(params: { namespace: string; nodeId: number; showAll?: boolean; includeDefinitionMembers?: boolean }): Promise<TreeNodeLocation>;
-        search(params: { query: string; offset?: number; limit?: number }): Promise<SearchResult>;
+        search(params: import('@riacore/app-contracts').IpcChannelMap['namespaces.search']['input']): Promise<SearchResult>;
         previewDeleteImpact(namespace: string): Promise<NamespaceDeleteImpactPreview>;
         delete(namespace: string): Promise<void>;
         getSyncStatus(params: { namespace: string; workingDir: string }): Promise<NamespaceSyncStatus>;
@@ -287,10 +321,10 @@ declare global {
       safety: {
         getMalfunctions(params: { namespace: string }): Promise<ConceptInstanceData[]>;
         getMalfunction(params: { nodeId: number }): Promise<MalfunctionData>;
-        createMalfunction(params: CreateMalfunctionParams): Promise<{ node_id: number }>;
+        createMalfunction(params: CreateMalfunctionParams): Promise<{ node_id: number } & { policyWarnings?: string[] }>;
         updateMalfunction(params: { nodeId: number; updates: Record<string, unknown> }): Promise<void>;
         deleteMalfunction(params: { nodeId: number }): Promise<void>;
-        attachOccursAt(params: { failureModeNodeId: number; targetNodeId: number }): Promise<{ edge_id: number }>;
+        attachOccursAt(params: { failureModeNodeId: number; targetNodeId: number }): Promise<{ edge_id: number } & { policyWarnings?: string[] }>;
         detachOccursAt(params: { failureModeNodeId: number; targetNodeId: number }): Promise<void>;
         moveOccursAt(params: { failureModeNodeId: number; oldTargetNodeId: number; newTargetNodeId: number }): Promise<void>;
         addPropagation(params: { sourceFailureModeNodeId: number; targetFailureModeNodeId: number }): Promise<{ edge_id: number }>;
@@ -299,7 +333,7 @@ declare global {
         getPropagationsForComponent(params: { structuralNodeId: number; safetyNamespace?: string }): Promise<ScopedPropagationResult>;
         createRiskRating(params: CreateRiskRatingParams): Promise<{ node_id: number }>;
         getRiskRating(params: { failureModeNodeId: number }): Promise<ConceptInstanceData | null>;
-        updateRiskRating(params: { nodeId: number; updates: Record<string, unknown> }): Promise<void>;
+        updateRiskRating(params: import('@riacore/app-contracts').SafetyPayload<'safety.updateRiskRating'>): Promise<void>;
         deleteRiskRating(params: { nodeId: number }): Promise<void>;
         createSafetyTask(params: { namespace: string; name: string; description: string; status: string; type: string; responsible?: string; reference?: string }): Promise<{ node_id: number }>;
         linkSafetyTaskToFm(params: { failureModeNodeId: number; safetyTaskNodeId: number }): Promise<{ edge_id: number }>;
@@ -326,13 +360,13 @@ declare global {
         getMalfunctionsForTriggeringCondition(params: { triggeringConditionNodeId: number }): Promise<ConceptInstanceData[]>;
         updateTriggeringCondition(params: { nodeId: number; updates: Record<string, unknown> }): Promise<void>;
         deleteTriggeringCondition(params: { nodeId: number }): Promise<void>;
-        createRequirement(params: { namespace: string; name: string; reqId: string; reqText: string; asil?: string; linkedToUrl?: string }): Promise<{ node_id: number }>;
+        createRequirement(params: { namespace: string; name: string; reqId: string; reqText: string; asil?: string; linkedToUrl?: string; failureModeNodeId?: number; role?: SafetyRequirementRole }): Promise<{ node_id: number }>;
         getRequirement(params: { nodeId: number }): Promise<ConceptInstanceData>;
         getRequirements(params: { namespace: string }): Promise<ConceptInstanceData[]>;
-        unlinkRequirementFromFm(params: { failureModeNodeId: number; requirementNodeId: number }): Promise<void>;
+        unlinkRequirementFromFm(params: { failureModeNodeId: number; requirementNodeId: number; role?: SafetyRequirementRole }): Promise<void>;
         updateRequirement(params: { nodeId: number; updates: Record<string, unknown> }): Promise<void>;
         deleteRequirement(params: { nodeId: number }): Promise<void>;
-        createSafetyNote(params: { namespace: string; noteText: string; targetNodeId: number }): Promise<{ node_id: number }>;
+        createSafetyNote(params: { namespace: string; noteText: string; targetNodeId: number }): Promise<{ node_id: number } & { policyWarnings?: string[] }>;
         getSafetyNote(params: { nodeId: number }): Promise<ConceptInstanceData>;
         getSafetyNotes(params: { namespace: string }): Promise<ConceptInstanceData[]>;
         updateSafetyNote(params: { nodeId: number; updates: Record<string, unknown> }): Promise<void>;
@@ -346,14 +380,14 @@ declare global {
         deleteReviewItem(params: { nodeId: number }): Promise<void>;
         getMalfunctionsForElement(params: { targetNodeId: number }): Promise<ConceptInstanceData[]>;
         getMalfunctionsForElements(params: { targetNodeIds: number[]; safetyNamespace?: string }): Promise<Record<number, ConceptInstanceData[]>>;
-        getMalfunctionsForRequirement(params: { requirementNodeId: number }): Promise<ConceptInstanceData[]>;
+        getMalfunctionsForRequirement(params: { requirementNodeId: number; role?: SafetyRequirementRole }): Promise<ConceptInstanceData[]>;
         getMalfunctionForTask(params: { safetyTaskNodeId: number }): Promise<ConceptInstanceData | null>;
-        getRequirementsForFm(params: { failureModeNodeId: number }): Promise<ConceptInstanceData[]>;
-        linkRequirementToFm(params: { failureModeNodeId: number; requirementNodeId: number }): Promise<{ edge_id: number }>;
+        getRequirementsForFm(params: { failureModeNodeId: number; role?: SafetyRequirementRole }): Promise<ConceptInstanceData[]>;
+        linkRequirementToFm(params: { failureModeNodeId: number; requirementNodeId: number; role?: SafetyRequirementRole }): Promise<{ edge_id: number }>;
         getNotesForFm(params: { failureModeNodeId: number }): Promise<ConceptInstanceData[]>;
         createNoteForFm(params: { failureModeNodeId: number; namespace: string; noteText: string }): Promise<{ node_id: number }>;
         getNotesForElement(params: { elementNodeId: number }): Promise<ConceptInstanceData[]>;
-        createNoteForElement(params: { elementNodeId: number; namespace: string; noteText: string }): Promise<{ node_id: number }>;
+        createNoteForElement(params: { elementNodeId: number; namespace: string; noteText: string }): Promise<{ node_id: number } & { policyWarnings?: string[] }>;
         previewDeleteImpact(params: { nodeId: number }): Promise<import('@riacore/app-contracts').DeleteImpactPreview>;
         getInstance(params: { nodeId: number }): Promise<ConceptInstanceData>;
         getRelationships(params: { nodeId: number }): Promise<RelationshipData[]>;
@@ -370,10 +404,11 @@ declare global {
         linkTagCrossNs(params: { tagNodeId: number; importedElementNodeId: number }): Promise<{ edge_id: number }>;
         unlinkTagCrossNs(params: { tagNodeId: number; importedElementNodeId: number }): Promise<void>;
         getTagsForImportedElement(params: { importedElementNodeId: number }): Promise<ConceptInstanceData[]>;
-        linkDirectRequirementToFm(params: { failureModeNodeId: number; requirementNodeId: number }): Promise<{ edge_id: number }>;
-        unlinkDirectRequirementFromFm(params: { failureModeNodeId: number; requirementNodeId: number }): Promise<void>;
-        getDirectRequirementsForFm(params: { failureModeNodeId: number }): Promise<ConceptInstanceData[]>;
-        searchRequirementsAcrossNamespaces(params: { query: string }): Promise<ConceptInstanceData[]>;
+        linkDirectRequirementToFm(params: { failureModeNodeId: number; requirementNodeId: number; role?: SafetyRequirementRole }): Promise<{ edge_id: number } & { policyWarnings?: string[] }>;
+        unlinkDirectRequirementFromFm(params: { failureModeNodeId: number; requirementNodeId: number; role?: SafetyRequirementRole }): Promise<void>;
+        getDirectRequirementsForFm(params: { failureModeNodeId: number; role?: SafetyRequirementRole }): Promise<ConceptInstanceData[]>;
+        listImportedRequirementSources(params: import('@riacore/app-contracts').SafetyPayload<'safety.listImportedRequirementSources'>): Promise<string[]>;
+        searchRequirementsAcrossNamespaces(params: import('@riacore/app-contracts').SafetyPayload<'safety.searchRequirementsAcrossNamespaces'>): Promise<ConceptInstanceData[]>;
         exportSphinxNeeds(params: { namespace: string; outputDir: string; includeRiskRatings?: boolean }): Promise<{ exportedFiles: string[]; outputDir: string }>;
         exportOkf(params: { namespace: string; outputDir: string; includeRiskRatings?: boolean }): Promise<{ exportedFiles: string[]; outputDir: string }>;
         exportXlsx(params: { namespace: string; outputPath: string }): Promise<{ outputPath: string }>;

@@ -22,8 +22,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 /**
- * A shipped metamodel registered for use as a view's immediate metamodel only
- * (docs/coreSpecs/RiaViews.md). Distinct from {@link IProfileRegistry}, whose
+ * A shipped metamodel registered for views or core categorization.
+ * Distinct from {@link IProfileRegistry}, whose
  * `AuthoredProfileDescriptor` hardcodes `namespaceRole: 'authored'` and exists
  * to create authored namespaces from profiles — a built-in metamodel creates no
  * namespace at all.
@@ -68,6 +68,12 @@ function resolveProfilesRoot(): string {
 const PROFILES_ROOT = resolveProfilesRoot();
 
 const BUILT_IN_METAMODELS: BuiltInMetamodelDescriptor[] = [
+  {
+    metamodelName: 'RIA_UCM',
+    version: '0.1.0',
+    description: 'Core-owned universal categorical vocabulary for imported analysis content.',
+    metamodelPath: path.join(PROFILES_ROOT, 'ucm', 'ucm.linkml.yaml'),
+  },
   {
     metamodelName: 'COMMON_MODEL',
     version: '1.0.0',

@@ -17,7 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import type { ConceptBatch, RelationshipBatch, ImportDiagnostic } from '@riacore/app-contracts';
+import type { ConceptBatch, RelationshipBatch, ImportDiagnostic } from '@riacore/importer-sdk';
 import type { ParsedNeedsModel } from './sn-parser.js';
 import { parseLinkToken } from './sn-parser.js';
 

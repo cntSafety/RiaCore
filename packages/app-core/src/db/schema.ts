@@ -17,7 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import { type GraphDatabase, type GraphEngineBinding, ladybugBinding } from './graph-engine.js';
+import type { GraphDatabase, GraphEngineBinding } from './graph-engine.js';
 
 export type SchemaLayer = 'meta' | 'sourcemaster' | 'universe' | 'cross_namespace';
 
@@ -26,12 +26,24 @@ export interface CanonicalColumnDef {
   type: 'STRING' | 'BOOLEAN' | 'INT64' | 'DOUBLE' | 'SERIAL';
 }
 
+/**
+ * Where a table's rows live in RiaGraph's namespaces
+ * (docs/knowledge/persistence/native-namespaces.md):
+ *  - `member`: a row belongs to its RiaCore namespace's engine namespace
+ *    (table policy IN ALL NAMESPACES);
+ *  - `global` (the default): the row lives in GLOBAL, enforced by the
+ *    table policy IN GLOBAL.
+ */
+export type NamespacePlacement = 'member' | 'global';
+
 export interface CanonicalNodeTableDef {
   name: string;
   layer: SchemaLayer;
   primaryKey: string;
   columns: CanonicalColumnDef[];
   jsonColumns: string[];
+  /** Default `global`. */
+  namespacePlacement?: NamespacePlacement;
 }
 
 export interface CanonicalRelTableDef {
@@ -40,8 +52,24 @@ export interface CanonicalRelTableDef {
   fromTable: string;
   toTable: string;
   columns?: CanonicalColumnDef[];
+  /** Default `global`. */
+  namespacePlacement?: NamespacePlacement;
 }
 
+// 1.7.0: metamodel schema identities (importer plug-in plan WP9).
+//   1. RIA_META_Metamodel gains schema_id, family, family_version and
+//      owner_importer: the immutable schema identity a registration binds and
+//      the linear version of its family. Version 1 keeps today's registered
+//      name, so concept/relationship IDs and instance metamodel values are
+//      unchanged; version n >= 2 registers as <name>@<n>.
+//   2. RIA_META_Schema (meta layer, ria-data/meta/RIA_META_Schema.json) keeps
+//      one record per schemaId with its inputs, digests and canonical
+//      descriptor, retained while a metamodel row or an import run refers to it.
+//   3. RIA_SRC_ImportRun gains schema_id, the identity the run wrote.
+//   Older snapshots load with those fields empty; the workspace-open
+//   conversion (importers/metamodel-identity-conversion.ts) fills them in.
+//   A minor bump: every 1.5.x/1.6.x snapshot stays readable.
+//
 // 1.6.0: the shared-layer sync contract.
 //   1. manifest.cross_namespace_hashes is a new required hash carrier, so the
 //      serialized cross-namespace layer is protected like every other layer.
@@ -70,9 +98,19 @@ export interface CanonicalRelTableDef {
 // `./schema-compat.ts` — see `MIN_READABLE_SCHEMA_VERSION` and
 // `classifySchemaCompatibility`. Suspension applies only within the supported
 // range; outside it the snapshot is refused before anything is read or deleted.
-// When bumping this value, check whether the floor moves with it: it does
-// whenever the new version makes an older on-disk layout unparseable.
-export const SCHEMA_VERSION = '1.6.0';
+// 2.0.0 starts the RiaCore v0.7 workspace generation. Earlier generations
+// require explicit migration before this build can use them.
+export const SCHEMA_VERSION = '2.0.0';
+/**
+ * The layout of the live DATABASE, recorded in RIA_META_SchemaVersion and
+ * compared on open. It is not the snapshot version: native namespaces
+ * (docs/knowledge/persistence/native-namespaces.md) change only how the
+ * database stores namespace membership, so ria-data keeps `SCHEMA_VERSION`,
+ * its format and its hashes. A database recorded as exactly
+ * `SCHEMA_VERSION` uses the attribute layout and is upgraded in place
+ * (`db/namespace-layout-upgrade.ts`).
+ */
+export const DB_LAYOUT_VERSION = `${SCHEMA_VERSION}+native-ns.1`;
 export const DB_SCHEMA_VERSION_TABLE = 'RIA_META_SchemaVersion';
 export const DB_SCHEMA_VERSION_NODE_ID = 'ria-core';
 
@@ -88,6 +126,35 @@ export const CANONICAL_NODE_TABLES: CanonicalNodeTableDef[] = [
       { name: 'description', type: 'STRING' },
       { name: 'long_name', type: 'STRING' },
       { name: 'profile_metadata', type: 'STRING' },
+      // Schema identity (1.7.0). Empty for metamodels no importer owns
+      // (built-in and profile metamodels) and for unconverted rows.
+      { name: 'schema_id', type: 'STRING' },
+      { name: 'family', type: 'STRING' },
+      { name: 'family_version', type: 'INT64' },
+      { name: 'owner_importer', type: 'STRING' },
+    ],
+  },
+  {
+    // One record per immutable schema identity (1.7.0, plan WP9). `kind` is
+    // `static`, `generated` or `legacy` (a pre-1.7.0 registration whose
+    // descriptor is unknown; the rows themselves are its durable form).
+    name: 'RIA_META_Schema',
+    layer: 'meta',
+    primaryKey: 'schema_id',
+    jsonColumns: ['descriptor'],
+    columns: [
+      { name: 'schema_id', type: 'STRING' },
+      { name: 'encoding', type: 'STRING' },
+      { name: 'kind', type: 'STRING' },
+      { name: 'owner_importer', type: 'STRING' },
+      { name: 'family', type: 'STRING' },
+      { name: 'family_version', type: 'INT64' },
+      { name: 'source_id', type: 'STRING' },
+      { name: 'base_digest', type: 'STRING' },
+      { name: 'extension_digest', type: 'STRING' },
+      { name: 'descriptor_digest', type: 'STRING' },
+      { name: 'rows_digest', type: 'STRING' },
+      { name: 'descriptor', type: 'STRING' },
     ],
   },
   {
@@ -179,16 +246,19 @@ export const CANONICAL_NODE_TABLES: CanonicalNodeTableDef[] = [
       { name: 'namespace_role', type: 'STRING' },
       { name: 'namespace_owning_application', type: 'STRING' },
       { name: 'content_hash', type: 'STRING' },
+      // The RiaGraph engine namespace holding this namespace's content
+      // (ns_<16 hex>, generated, database-local, never serialized).
+      { name: 'engine_namespace', type: 'STRING' },
     ],
   },
   {
     name: 'RIA_UNIV_ConceptInstance',
     layer: 'universe',
+    namespacePlacement: 'member',
     primaryKey: 'node_id',
     jsonColumns: ['attributes'],
     columns: [
       { name: 'node_id', type: 'SERIAL' },
-      { name: 'namespace', type: 'STRING' },
       { name: 'concept', type: 'STRING' },
       { name: 'metamodel', type: 'STRING' },
       { name: 'attributes', type: 'STRING' },
@@ -197,11 +267,11 @@ export const CANONICAL_NODE_TABLES: CanonicalNodeTableDef[] = [
   {
     name: 'RIA_UNIV_RelationshipInstance',
     layer: 'universe',
+    namespacePlacement: 'member',
     primaryKey: 'edge_id',
     jsonColumns: ['attributes'],
     columns: [
       { name: 'edge_id', type: 'SERIAL' },
-      { name: 'namespace', type: 'STRING' },
       { name: 'relationship', type: 'STRING' },
       { name: 'metamodel', type: 'STRING' },
       { name: 'source_node_id', type: 'INT64' },
@@ -210,13 +280,26 @@ export const CANONICAL_NODE_TABLES: CanonicalNodeTableDef[] = [
     ],
   },
   {
+    name: 'RIA_UNIV_CategorizationSnapshot',
+    layer: 'universe',
+    primaryKey: 'namespace',
+    jsonColumns: ['snapshot'],
+    columns: [
+      { name: 'namespace', type: 'STRING' },
+      { name: 'snapshot', type: 'STRING' },
+    ],
+  },
+  {
     name: 'RIA_UNIV_CategoryLink',
     layer: 'universe',
+    namespacePlacement: 'member',
     primaryKey: 'link_id',
-    jsonColumns: [],
+    jsonColumns: ['normalized_attributes'],
     columns: [
       { name: 'link_id', type: 'SERIAL' },
       { name: 'node_id', type: 'INT64' },
+      { name: 'stable_path', type: 'STRING' },
+      { name: 'normalized_attributes', type: 'STRING' },
       { name: 'category_metamodel', type: 'STRING' },
       { name: 'category', type: 'STRING' },
     ],
@@ -224,11 +307,17 @@ export const CANONICAL_NODE_TABLES: CanonicalNodeTableDef[] = [
   {
     name: 'RIA_UNIV_RelCategoryLink',
     layer: 'universe',
+    namespacePlacement: 'member',
     primaryKey: 'link_id',
-    jsonColumns: [],
+    jsonColumns: ['normalized_attributes'],
     columns: [
       { name: 'link_id', type: 'SERIAL' },
       { name: 'edge_id', type: 'INT64' },
+      { name: 'stable_path', type: 'STRING' },
+      { name: 'relationship', type: 'STRING' },
+      { name: 'source_stable_path', type: 'STRING' },
+      { name: 'target_stable_path', type: 'STRING' },
+      { name: 'normalized_attributes', type: 'STRING' },
       { name: 'category_metamodel', type: 'STRING' },
       { name: 'category', type: 'STRING' },
     ],
@@ -358,6 +447,8 @@ export const CANONICAL_NODE_TABLES: CanonicalNodeTableDef[] = [
       { name: 'stats', type: 'STRING' },
       { name: 'triggered_by', type: 'STRING' },
       { name: 'config_snapshot', type: 'STRING' },
+      // The schema identity the run wrote (1.7.0); empty for older runs.
+      { name: 'schema_id', type: 'STRING' },
     ],
   },
 ];
@@ -366,9 +457,18 @@ export function getCanonicalNodeTable(name: string): CanonicalNodeTableDef | und
   return CANONICAL_NODE_TABLES.find((t) => t.name === name);
 }
 
+/**
+ * The table-membership clause: member tables admit every namespace (the
+ * default, written explicitly), global tables only GLOBAL, so the engine
+ * refuses a metadata row written into a named namespace.
+ */
+export function namespacePolicyClause(placement: NamespacePlacement | undefined): string {
+  return placement === 'member' ? ' IN ALL NAMESPACES ' : ' IN GLOBAL ';
+}
+
 export function buildNodeTableDdlFromCanonical(table: CanonicalNodeTableDef): string {
   const columnDefs = table.columns.map((column) => `    ${column.name} ${column.type}`).join(',\n');
-  return `CREATE NODE TABLE IF NOT EXISTS ${table.name}(\n${columnDefs},\n    PRIMARY KEY(${table.primaryKey})\n  )`;
+  return `CREATE NODE TABLE IF NOT EXISTS ${table.name}${namespacePolicyClause(table.namespacePlacement)}(\n${columnDefs},\n    PRIMARY KEY(${table.primaryKey})\n  )`;
 }
 
 export const CANONICAL_REL_TABLES: CanonicalRelTableDef[] = [
@@ -385,6 +485,7 @@ export const CANONICAL_REL_TABLES: CanonicalRelTableDef[] = [
   {
     name: 'RIA_UNIV_INSTANCE_REL',
     layer: 'universe',
+    namespacePlacement: 'member',
     fromTable: 'RIA_UNIV_ConceptInstance',
     toTable: 'RIA_UNIV_ConceptInstance',
     columns: [
@@ -427,11 +528,11 @@ export const CANONICAL_REL_TABLES: CanonicalRelTableDef[] = [
 export function buildRelTableDdlFromCanonical(table: CanonicalRelTableDef): string {
   const relColumns = table.columns ?? [];
   if (relColumns.length === 0) {
-    return `CREATE REL TABLE IF NOT EXISTS ${table.name}(\n    FROM ${table.fromTable} TO ${table.toTable}\n  )`;
+    return `CREATE REL TABLE IF NOT EXISTS ${table.name}${namespacePolicyClause(table.namespacePlacement)}(\n    FROM ${table.fromTable} TO ${table.toTable}\n  )`;
   }
 
   const columnDefs = relColumns.map((column) => `    ${column.name} ${column.type}`).join(',\n');
-  return `CREATE REL TABLE IF NOT EXISTS ${table.name}(\n    FROM ${table.fromTable} TO ${table.toTable},\n${columnDefs}\n  )`;
+  return `CREATE REL TABLE IF NOT EXISTS ${table.name}${namespacePolicyClause(table.namespacePlacement)}(\n    FROM ${table.fromTable} TO ${table.toTable},\n${columnDefs}\n  )`;
 }
 
 // All DDL statements in dependency order:
@@ -452,7 +553,7 @@ const DDL_STATEMENTS: string[] = [
  *
  * `engine` is the binding `database` was opened with (see graph-engine.ts).
  */
-export async function initializeSchema(database: GraphDatabase, engine: GraphEngineBinding = ladybugBinding): Promise<void> {
+export async function initializeSchema(database: GraphDatabase, engine: GraphEngineBinding): Promise<void> {
   const conn = new engine.Connection(database);
   try {
     for (const ddl of DDL_STATEMENTS) {
@@ -465,7 +566,7 @@ export async function initializeSchema(database: GraphDatabase, engine: GraphEng
   }
 }
 
-export async function ensureDbSchemaVersionSeed(database: GraphDatabase, engine: GraphEngineBinding = ladybugBinding): Promise<void> {
+export async function ensureDbSchemaVersionSeed(database: GraphDatabase, engine: GraphEngineBinding): Promise<void> {
   const conn = new engine.Connection(database);
   try {
     const raw = await conn.query(
@@ -482,7 +583,7 @@ export async function ensureDbSchemaVersionSeed(database: GraphDatabase, engine:
       const createRaw = await conn.query(
         `CREATE (:${DB_SCHEMA_VERSION_TABLE} {
           id: '${DB_SCHEMA_VERSION_NODE_ID}',
-          schema_version: '${SCHEMA_VERSION}',
+          schema_version: '${DB_LAYOUT_VERSION}',
           created_at: '${now}',
           updated_at: '${now}'
         })`

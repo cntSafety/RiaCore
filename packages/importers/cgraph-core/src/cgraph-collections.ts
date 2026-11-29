@@ -34,7 +34,7 @@
 
 import { createReadStream, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import type { ConceptBatch, RelationshipBatch } from '@riacore/app-contracts';
+import type { ConceptBatch, RelationshipBatch } from '@riacore/importer-sdk';
 
 export interface CollectionReadIssue {
   /** 1-based line number within the collection file. */

@@ -33,9 +33,9 @@
  * functions, but `owns_file` crosses from component to file.
  */
 
-import type { ImporterRuntime, ImporterContext, ImporterResult } from '@riacore/importer-sdk';
-import { resolveWorkspacePath } from '@riacore/importer-sdk';
-import type { ImportDiagnostic, ConceptBatch, RelationshipBatch } from '@riacore/app-contracts';
+import { defineImporter, resolveWorkspacePath } from '@riacore/importer-sdk';
+import type { OperationContext } from '@riacore/importer-sdk';
+import type { ImportDiagnostic, ConceptBatch, RelationshipBatch } from '@riacore/importer-sdk';
 import { normalizeElementSelection, resolveSelection } from './cgraph-selection.js';
 import type { CgraphImportConfig } from './cgraph-config.js';
 import {
@@ -81,7 +81,7 @@ const MAX_LOGGED_DIAGNOSTIC_DETAILS_PER_RULE = 20;
  * importer that is the advisory repository root, not the input. Anchoring is
  * still the workspace root — never the config file's directory.
  */
-export function resolveScanResultDir(context: ImporterContext, config: CgraphImportConfig): string {
+export function resolveScanResultDir(context: Pick<OperationContext, 'workspaceRoot' | 'projectDir'>, config: CgraphImportConfig): string {
   return resolveWorkspacePath(context.workspaceRoot, config.scan_result_dir, context.projectDir);
 }
 
@@ -201,9 +201,20 @@ export function describeValueAnalysis(manifest: CgraphManifest): string[] {
   });
 }
 
-export function createCgraphRuntime(): ImporterRuntime {
-  return {
-    async run(context: ImporterContext): Promise<ImporterResult> {
+/**
+ * The CGraph importer definition (`ria-importer/1`). Its preflight reads the
+ * output manifest and gates the schema version before the host touches the
+ * namespace.
+ */
+export const cgraphImporter = defineImporter({
+    preflight(context) {
+      // The CGraph input is `scan_result_dir`, resolved by the core; without it
+      // the source directory is the output directory.
+      const outputDir = context.resolvedPaths.scan_result_dir ?? context.projectDir;
+      gateSchemaVersion(readManifest(outputDir));
+    },
+
+    async run(context) {
       const t0 = Date.now();
       const raw = (context.config ?? {}) as Partial<CgraphImportConfig> & { elements?: unknown };
       const config: CgraphImportConfig = {
@@ -226,7 +237,7 @@ export function createCgraphRuntime(): ImporterRuntime {
       // Orchestration preflight has already run both before namespace
       // replacement; this read is for the counts, and it re-gates so the
       // runtime is also correct when driven directly in a test.
-      context.onProgress({ phase: 'parsing', message: 'Reading CGraph manifest...' });
+      context.progress({ phase: 'parsing', message: 'Reading CGraph manifest...' });
       const manifest = readManifest(scanResultDir);
       const gate = gateSchemaVersion(manifest);
       if (gate.warning) {
@@ -342,7 +353,7 @@ export function createCgraphRuntime(): ImporterRuntime {
         }
         readNodes += collection.batch.items.length;
 
-        context.onProgress({
+        context.progress({
           phase: 'parsing',
           message: `Read ${readNodes} CGraph node(s)...`,
           current: readNodes,
@@ -350,25 +361,24 @@ export function createCgraphRuntime(): ImporterRuntime {
         });
       }
 
-      context.onProgress({
+      context.progress({
         phase: 'concepts',
         message: `Creating ${readNodes} CGraph concept instance(s)...`,
         current: 0,
         total: readNodes,
       });
-      const nodeIdMap = conceptBatches.length > 0
-        ? await context.writeService.bulkCreateConcepts(context.session, conceptBatches)
-        : new Map<string, number>();
-      context.onProgress({
+      for (const batch of conceptBatches) await context.emitConcepts(batch);
+      const conceptsWritten = (await context.drain()).concepts.written;
+      context.progress({
         phase: 'concepts',
-        message: `Created ${nodeIdMap.size} CGraph concept instance(s)`,
-        current: nodeIdMap.size,
+        message: `Created ${conceptsWritten} CGraph concept instance(s)`,
+        current: conceptsWritten,
         total: readNodes,
       });
 
-      if (nodeIdMap.size !== readNodes) {
+      if (conceptsWritten !== readNodes) {
         const message =
-          `Wrote ${nodeIdMap.size} concept instance(s) from ${readNodes} record(s). ` +
+          `Wrote ${conceptsWritten} concept instance(s) from ${readNodes} record(s). ` +
           'Relationships whose endpoints are among the missing nodes will be dropped.';
         context.logger.error(message);
         diagnostics.push({ level: 'error', message });
@@ -378,13 +388,15 @@ export function createCgraphRuntime(): ImporterRuntime {
       // Endpoints are validated against what was actually written, not against
       // what was read, so a node the write service rejected cannot leave an
       // edge pointing at nothing.
-      const writtenPaths = nodeIdMap.size > 0 ? new Set(nodeIdMap.keys()) : knownPaths;
+      // The reader rejects duplicate paths, so the paths read are the paths
+      // sent; the host reports how many it wrote.
+      const writtenPaths = knownPaths;
       const relationshipBatches: RelationshipBatch[] = [];
       let readEdges = 0;
 
       // Stable paths of the deselected concepts a selected slot can reach. An
       // edge dropped for one of these was removed by the user's selection, not
-      // lost, and reconciliation must be able to tell the two apart (RIA-GAP-125).
+      // lost, and reconciliation must be able to tell the two apart (RIA-GAP-153).
       const excludedConcepts = excludedEndpointConcepts(selection.concepts, selection.slots);
       const excludedPaths = new Map<string, string>();
       for (const concept of excludedConcepts) {
@@ -453,7 +465,7 @@ export function createCgraphRuntime(): ImporterRuntime {
         importedEdgeCounts[slot] = collection.batch.items.length;
         readEdges += collection.batch.items.length;
 
-        context.onProgress({
+        context.progress({
           phase: 'parsing',
           message: `Read ${readEdges} CGraph edge(s)...`,
           current: readEdges,
@@ -461,16 +473,15 @@ export function createCgraphRuntime(): ImporterRuntime {
         });
       }
 
-      context.onProgress({
+      context.progress({
         phase: 'relationships',
         message: `Creating ${readEdges} CGraph relationship instance(s)...`,
         current: 0,
         total: readEdges,
       });
-      const relationshipsCreated = relationshipBatches.length > 0
-        ? await context.writeService.bulkCreateRelationships(context.session, relationshipBatches)
-        : 0;
-      context.onProgress({
+      for (const batch of relationshipBatches) await context.emitRelationships(batch);
+      const relationshipsCreated = (await context.drain()).relationships.written;
+      context.progress({
         phase: 'relationships',
         message: `Created ${relationshipsCreated} CGraph relationship instance(s)`,
         current: relationshipsCreated,
@@ -483,7 +494,7 @@ export function createCgraphRuntime(): ImporterRuntime {
       // a pointer has no named object — so a reviewer reading an absence in the
       // graph needs them, but one entry per occurrence would bury everything
       // else in the report.
-      context.onProgress({ phase: 'finalizing', message: 'Collecting generator diagnostics...' });
+      context.progress({ phase: 'finalizing', message: 'Collecting generator diagnostics...' });
       const generatorDiagnostics = await readGeneratorDiagnostics(diagnosticsPath(scanResultDir));
       if (generatorDiagnostics.length > 0) {
         const byRule = new Map<string, { count: number; severity: string; details: string[] }>();
@@ -544,11 +555,11 @@ export function createCgraphRuntime(): ImporterRuntime {
         diagnostics.push({ level: 'error', message });
       }
 
-      context.onProgress({ phase: 'finalizing', message: 'CGraph import complete.' });
+      context.progress({ phase: 'finalizing', message: 'CGraph import complete.' });
 
       return {
         stats: {
-          conceptsCreated: nodeIdMap.size,
+          conceptsCreated: conceptsWritten,
           relationshipsCreated,
           errors: diagnostics.filter((d) => d.level === 'error').length,
           // The translation units the generator compiled, not the JSONL
@@ -563,5 +574,4 @@ export function createCgraphRuntime(): ImporterRuntime {
         ...(Object.keys(skippedElements).length > 0 ? { skippedElements } : {}),
       };
     },
-  };
-}
+});

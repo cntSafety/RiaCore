@@ -31,17 +31,21 @@ const GIT_CHANNEL_META = { requiresWorkspace: false, category: 'git' } as const;
 const RIA_GITIGNORE_CONTENT = `# RIACore workspace — runtime files (not for version control)
 db
 db.wal
+db.publication.json
 logs/
 *.tmp
 *.lock
 node_modules/
 `;
 
-const RIA_GITIGNORE_REQUIRED = ['db', 'db.wal', 'logs/'];
+// db.publication.json: the publication journal (importer plug-in plan WP12),
+// local to the database it belongs to. `db` and `db.wal` are the files of the
+// retired ladybug engine: left in old workspaces, they stay ignored.
+const RIA_GITIGNORE_REQUIRED = ['db', 'db.wal', 'db.publication.json', 'logs/'];
 
 async function ensureGitignore(repoDir: string): Promise<{ created: boolean; updated: boolean }> {
   const gitignorePath = path.join(repoDir, '.gitignore');
-  // Database files of a non-default graph engine (RiaGraph, dual mode); none for ladybug.
+  // The RiaGraph database and the retired shadow-mode bookkeeping.
   const engineEntries = extraGitignoreEntries(repoDir);
 
   if (!fs.existsSync(gitignorePath)) {

@@ -54,6 +54,7 @@ import { filterToSubtree } from './subtree-filter.js';
 import type { SerializedNamespace } from './diff-types.js';
 import { extractNodeName } from '../dispatch/utils/node-name.js';
 import { resolveStableIdFromMeta } from '../persistor/stable-id.js';
+import { loadNamespaceDirectory, namespaceSelector } from '../namespaces/engine-namespaces.js';
 
 // ── Large-dataset threshold ────────────────────────────────────────────────────
 
@@ -292,6 +293,14 @@ async function enrichCrossNsLabels(
     return attrs;
   }
 
+  // Targets are searched in every user namespace; reserved ones are not selected.
+  let userNamespaces: string;
+  try {
+    userNamespaces = namespaceSelector((await loadNamespaceDirectory(dbModule)).userEngineNamespaces());
+  } catch {
+    return; // Non-critical: labels stay empty if the directory cannot be read
+  }
+
   // Resolve each target node individually (cross-NS target counts are typically small)
   const targetInfoMap = new Map<string, EndpointInfo>();
   for (const stableId of targetIds) {
@@ -299,7 +308,7 @@ async function enrichCrossNsLabels(
       // Not capped before the exact stable_path match below (elements that
       // reference the id contain it too); ordered, so the match is engine-independent.
       const rows = await dbModule.runQuery(
-        `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.attributes CONTAINS $stableId
+        `MATCH (ci:RIA_UNIV_ConceptInstance ${userNamespaces}) WHERE ci.attributes CONTAINS $stableId
          RETURN ci.concept AS concept, ci.metamodel AS metamodel, ci.attributes AS attributes, ci.node_id AS nodeId
          ORDER BY nodeId`,
         { stableId },

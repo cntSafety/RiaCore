@@ -44,7 +44,15 @@ import { registerBuiltInMappings } from './builtin-mappings.js';
 import { COMMON_MODEL_METAMODEL, isPermittedOwnership } from './common-model-rules.js';
 import { loadCatalog, resolveQuery, resolveQuerySeries, WRITE_STATEMENT_PATTERN, type ResolvedQuery } from './query-catalog.js';
 import { createOrReplaceNamespace } from '../importers/import-write-service.js';
-import { batchInsertNodes, createInstanceRelEdges, createCrossNsInstanceRelEdges } from '../persistor/persistor-helpers.js';
+import { batchInsertNodes, createCrossNsInstanceRelEdges } from '../persistor/persistor-helpers.js';
+import {
+  inNamespace,
+  isEngineNamespaceId,
+  loadNamespaceDirectory,
+  requireEngineNamespace,
+  type NamespaceDirectory,
+} from '../namespaces/engine-namespaces.js';
+import { isReservedNamespaceName, reservedNamespaceMessage } from '@riacore/app-contracts';
 
 export interface IViewService {
   listViews(): Promise<Result<ViewDefinition[]>>;
@@ -168,6 +176,9 @@ const EXPLICIT_RELATIONSHIP_GUARD = /ALL\s*\(\s*rel\s+IN\s+rels\s*\(/i;
  */
 const SINGLE_HOP_PATTERN = /RIA_UNIV_INSTANCE_REL\*\s*1\.\.1\s/;
 
+/** Rows per edge-creation statement when materializing a view (as EDGE_BATCH_SIZE in persistor-helpers.ts). */
+const MATERIALIZE_EDGE_BATCH_SIZE = 2000;
+
 function err(message: string): { ok: false; error: string } {
   return { ok: false, error: message };
 }
@@ -222,6 +233,22 @@ function mappingSourceMismatch(descriptor: MappingDescriptor, namespace: string,
 }
 
 /**
+ * The RiaCore namespace name for a catalog row's namespace value.
+ *
+ * Shipped catalog queries select content by engine namespace
+ * (`namespace(ci) IN $sourceEngineNamespaces`) and project `namespace(ci)`,
+ * because content carries no `namespace` property
+ * (docs/knowledge/persistence/native-namespaces.md). The engine identifier is
+ * database-local and never leaves evaluation, so it is mapped back to the
+ * RiaCore name here. Any other value (a query that already returns a name) is
+ * kept as it is.
+ */
+function sourceNamespaceName(value: unknown, directory: NamespaceDirectory): string {
+  const text = String(value ?? '');
+  return isEngineNamespaceId(text) ? directory.nameOf(text) ?? '' : text;
+}
+
+/**
  * Reads a representative's source references from a catalog row.
  *
  * The direct case — one source, no property path, which is every representative
@@ -229,17 +256,17 @@ function mappingSourceMismatch(descriptor: MappingDescriptor, namespace: string,
  * only by an abstracted representative, which may stand for zero or several
  * source elements and may carry property paths.
  */
-function readSourceReferences(row: Record<string, unknown>): SourceReference[] {
+function readSourceReferences(row: Record<string, unknown>, directory: NamespaceDirectory): SourceReference[] {
   const json = String(row.sources_json ?? '');
   if (json !== '') {
     const parsed = JSON.parse(json) as Array<{ namespace: string; node_id: number; property_path?: string }>;
     return parsed.map((source) => ({
-      namespace: source.namespace,
+      namespace: sourceNamespaceName(source.namespace, directory),
       nodeId: Number(source.node_id),
       propertyPath: source.property_path,
     }));
   }
-  const namespace = String(row.source_namespace ?? '');
+  const namespace = sourceNamespaceName(row.source_namespace, directory);
   if (namespace === '') return [];
   const propertyPath = String(row.source_property_path ?? '');
   return [{
@@ -672,6 +699,11 @@ export function createViewService(
     skipNameCheckAgainst?: string,
   ): Promise<string | null> {
     if (!name) return 'View name must be non-empty';
+    // Views and namespaces share one name space, and no view may name or read
+    // a reserved namespace (plan WP10).
+    if (isReservedNamespaceName(name)) return reservedNamespaceMessage(name);
+    const reservedSource = sources.find((source) => isReservedNamespaceName(source));
+    if (reservedSource) return reservedNamespaceMessage(reservedSource);
     if (name !== skipNameCheckAgainst && (await namespaceOrViewNameTaken(name))) {
       return `A view or namespace named '${name}' already exists`;
     }
@@ -1037,8 +1069,15 @@ export function createViewService(
         // only some of them would report an edge whose endpoint was never
         // projected.
         const conceptGroups = await resolveConceptGroups(mapping.conceptGroups, view.sources, target.namespaceMetamodels);
+        // Content is selected by engine namespace: shipped entries take
+        // `$sourceEngineNamespaces` (the sources' engine namespaces, resolved
+        // here because a catalog statement must stay parametric); the names stay
+        // bound as `$sourceNamespaces` for entries that need them.
+        const directory = await loadNamespaceDirectory(dbModule);
+        const sourceEngineNamespaces = directory.engineNamespacesOf(view.sources);
         const queryParams: Record<string, unknown> = {
           sourceNamespaces: view.sources,
+          sourceEngineNamespaces,
           elementNodeId: params.elementNodeId ?? null,
           elementNodeIds: params.elementNodeIds ?? null,
           representativeIds: params.representativeIds ?? null,
@@ -1095,7 +1134,7 @@ export function createViewService(
                   id: String(row.id),
                   concept: shaped.concept,
                   attributes: shaped.attributes,
-                  sources: readSourceReferences(row),
+                  sources: readSourceReferences(row, directory),
                   categories: [],
                 });
               } catch (parseErr) {
@@ -1244,6 +1283,7 @@ export function createViewService(
                 const edgeParams = {
                   nodeIds,
                   sourceNamespaces: view.sources,
+                  sourceEngineNamespaces,
                   ...conceptGroups,
                 };
                 for (const resolvedEdges of edgeSeries) {
@@ -1383,6 +1423,8 @@ export function createViewService(
           namespaceOwningApplication: 'Views',
           replaceExisting: false,
         });
+        // Materialized content is a member of the new namespace's engine namespace.
+        const targetSel = inNamespace(await requireEngineNamespace(dbModule, targetNamespace));
 
         // Assign a fresh uuid/stable_path to every materialized concept instance
         // (Authored node stable_path rule — CoreArchPrinciples.md), and keep a
@@ -1393,7 +1435,6 @@ export function createViewService(
           const uuid = crypto.randomUUID();
           repIdToUuid.set(rep.id, uuid);
           return {
-            namespace: targetNamespace,
             concept: rep.concept,
             metamodel: view.metamodel,
             attributes: JSON.stringify({ ...rep.attributes, uuid, stable_path: uuid }),
@@ -1403,15 +1444,14 @@ export function createViewService(
         if (conceptRows.length > 0) {
           await batchInsertNodes(
             `UNWIND $rows AS row
-             CREATE (:RIA_UNIV_ConceptInstance {namespace: row.namespace, concept: row.concept, metamodel: row.metamodel, attributes: row.attributes})`,
+             CREATE (:RIA_UNIV_ConceptInstance {concept: row.concept, metamodel: row.metamodel, attributes: row.attributes} ${targetSel})`,
             conceptRows,
             dbModule,
           );
         }
 
         const insertedRows = await dbModule.runQuery(
-          `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $ns RETURN ci.node_id AS node_id, ci.attributes AS attributes`,
-          { ns: targetNamespace },
+          `MATCH (ci:RIA_UNIV_ConceptInstance ${targetSel}) RETURN ci.node_id AS node_id, ci.attributes AS attributes`,
         );
         const uuidToNodeId = new Map<string, number>();
         for (const row of insertedRows) {
@@ -1429,35 +1469,43 @@ export function createViewService(
         // Each relationship between representatives becomes a relationship
         // instance in the target namespace.
         let relationshipsWritten = 0;
-        const relRows: Array<{ namespace: string; relationship: string; metamodel: string; source_node_id: number; target_node_id: number; attributes: string }> = [];
+        const relRows: Array<{ relationship: string; metamodel: string; source_node_id: number; target_node_id: number; attributes: string }> = [];
         for (const rel of relationships) {
           const sourceNodeId = repIdToNodeId.get(rel.sourceRepresentativeId);
           const targetNodeId = repIdToNodeId.get(rel.targetRepresentativeId);
           if (sourceNodeId === undefined || targetNodeId === undefined) continue;
           relRows.push({
-            namespace: targetNamespace, relationship: rel.relationship, metamodel: view.metamodel,
+            relationship: rel.relationship, metamodel: view.metamodel,
             source_node_id: sourceNodeId, target_node_id: targetNodeId, attributes: '{}',
           });
         }
         if (relRows.length > 0) {
           await batchInsertNodes(
             `UNWIND $rows AS row
-             CREATE (:RIA_UNIV_RelationshipInstance {namespace: row.namespace, relationship: row.relationship, metamodel: row.metamodel, source_node_id: row.source_node_id, target_node_id: row.target_node_id, attributes: row.attributes})`,
+             CREATE (:RIA_UNIV_RelationshipInstance {relationship: row.relationship, metamodel: row.metamodel, source_node_id: row.source_node_id, target_node_id: row.target_node_id, attributes: row.attributes} ${targetSel})`,
             relRows,
             dbModule,
           );
           const edgeIdRows = await dbModule.runQuery(
-            `MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE ri.namespace = $ns
+            `MATCH (ri:RIA_UNIV_RelationshipInstance ${targetSel})
              RETURN ri.source_node_id AS source_node_id, ri.target_node_id AS target_node_id, ri.edge_id AS edge_id, ri.relationship AS relationship, ri.metamodel AS metamodel`,
-            { ns: targetNamespace },
           );
-          await createInstanceRelEdges(
-            edgeIdRows.map((r) => ({
-              source_node_id: Number(r.source_node_id), target_node_id: Number(r.target_node_id),
-              edge_id: Number(r.edge_id), relationship: String(r.relationship), metamodel: String(r.metamodel),
-            })),
-            dbModule,
-          );
+          // The graph edges are members of the target namespace too. Each
+          // endpoint is its own primary-key MATCH (see buildEdgeCreateQuery in
+          // persistor-helpers.ts for why that shape).
+          const edgeRows = edgeIdRows.map((r) => ({
+            src: Number(r.source_node_id), tgt: Number(r.target_node_id),
+            edge_instance_id: Number(r.edge_id), relationship: String(r.relationship), metamodel: String(r.metamodel),
+          }));
+          for (let offset = 0; offset < edgeRows.length; offset += MATERIALIZE_EDGE_BATCH_SIZE) {
+            await dbModule.runQuery(
+              `UNWIND $rows AS item
+               MATCH (src:RIA_UNIV_ConceptInstance {node_id: item.src})
+               MATCH (tgt:RIA_UNIV_ConceptInstance {node_id: item.tgt})
+               CREATE (src)-[:RIA_UNIV_INSTANCE_REL {edge_instance_id: item.edge_instance_id, relationship: item.relationship, metamodel: item.metamodel} ${targetSel}]->(tgt)`,
+              { rows: edgeRows.slice(offset, offset + MATERIALIZE_EDGE_BATCH_SIZE) },
+            );
+          }
           relationshipsWritten = relRows.length;
         }
 

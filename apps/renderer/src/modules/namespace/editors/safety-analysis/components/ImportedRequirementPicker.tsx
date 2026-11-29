@@ -21,57 +21,38 @@ import { lazy, Suspense, useState, useCallback, useRef, useMemo, useEffect } fro
 import { Input, Popover, Button, List, Tag, Spin, Empty, Typography, theme, App } from 'antd';
 import type { InputRef } from 'antd';
 import { SearchOutlined, LinkOutlined, InfoCircleOutlined, ApartmentOutlined } from '@ant-design/icons';
-import type { ConceptInstanceData } from '@riacore/app-contracts';
-import { useMalfunction, useSearchRequirementsAcrossNamespaces } from '../hooks/useSafetyQueries';
+import { isImportedRequirementConcept, type ConceptInstanceData, type SafetyRequirementRole } from '@riacore/app-contracts';
+import { useMalfunction, useImportedRequirementSources, useSearchRequirementsAcrossNamespaces } from '../hooks/useSafetyQueries';
 import { useLinkDirectRequirementToFm } from '../hooks/useSafetyMutations';
-import { useNamespaceConnections, useConnectMutation } from '../../../../../hooks/useNamespaceConnections';
-import { useCrossNsLinkSettings } from '../../../../../hooks/useCrossNsLinkSettings';
+import { useNamespaceConnections } from '../../../../../hooks/useNamespaceConnections';
+import { useImporterCatalog } from '../../../../../hooks/useImporterCatalog';
+import { importedSourceBadge } from '../../../../../lib/namespaceTypeDecoration';
 import type { SelectedTreeElement } from '../types';
 
 const GenericModelBrowserModal = lazy(() => import('../../generic/GenericModelBrowserModal').then(m => ({ default: m.GenericModelBrowserModal })));
-
-/** Parent requirements remain eligible even when they have children. */
-function isImportedRequirement(concept: string): boolean {
-  return ['RequirementUsage', 'RequirementDefinition', 'requirement_usage', 'requirement_definition'].includes(concept)
-    || (concept.startsWith('need_') && concept !== 'need_document');
-}
 
 type RequirementTarget = Pick<ConceptInstanceData, 'node_id' | 'namespace'>;
 
 interface ImportedRequirementPickerProps {
   fmNodeId: number;
+  role?: SafetyRequirementRole;
+  inline?: { onLinked: () => void; onPendingChange: (pending: boolean) => void };
   linkedNodeIds: Set<number>;
-  /**
-   * Namespace the malfunction itself lives in. This is the connection
-   * *target* (authored side) for any match whose namespace isn't connected
-   * yet — see `CrossNsLinkSettings`.
-   */
   malfunctionNamespace: string;
 }
 
 function getLabel(req: ConceptInstanceData): string {
   const a = req.attributes as Record<string, unknown>;
-  return String(a.title ?? a.name ?? a.has_name ?? a.id ?? a.elementId ?? req.node_id);
+  const name = a.title ?? a.name ?? a.has_name ?? a.declared_name ?? a.qualified_name;
+  return String(name ?? (getElementId(req) || req.node_id));
 }
 
 function getElementId(req: ConceptInstanceData): string {
   const a = req.attributes as Record<string, unknown>;
-  return String(a.id ?? a.elementId ?? '');
+  return String(a.id ?? a.element_id ?? a.elementId ?? a.sysml_id ?? a.req_id ?? '');
 }
 
-function getNamespaceBadgeColor(concept: string): string {
-  if (concept.startsWith('need_')) return 'blue';
-  if (concept === 'RequirementUsage' || concept === 'RequirementDefinition') return 'purple';
-  return 'default';
-}
-
-function getNamespaceBadgeText(req: ConceptInstanceData): string {
-  if (req.concept.startsWith('need_')) return 'sphinx-needs';
-  if (req.concept === 'RequirementUsage' || req.concept === 'RequirementDefinition') return 'sysml-v2';
-  return req.namespace;
-}
-
-export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunctionNamespace }: ImportedRequirementPickerProps) {
+export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunctionNamespace, role, inline }: ImportedRequirementPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [browseOpen, setBrowseOpen] = useState(false);
@@ -84,23 +65,20 @@ export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunction
     const timer = setTimeout(() => inputRef.current?.focus(), 100);
     return () => clearTimeout(timer);
   }, [open]);
-  const link = useLinkDirectRequirementToFm();
-  const connect = useConnectMutation();
-  const { message, modal } = App.useApp();
+  const link = useLinkDirectRequirementToFm(undefined, role);
+  const { message } = App.useApp();
   const { token } = theme.useToken();
+  const importers = useImporterCatalog();
 
-  const { data: results, isFetching, isError, error } = useSearchRequirementsAcrossNamespaces(query);
   const { data: connectionGraph, isError: connectionError } = useNamespaceConnections();
-  const { data: linkSettings, isError: settingsError } = useCrossNsLinkSettings();
   const malfunction = useMalfunction(browseOpen ? fmNodeId : undefined);
-  const unconnectedMode = linkSettings?.unconnectedNamespaceMode ?? 'prompt';
 
   // Namespaces already connected (imported -> this malfunction's authored namespace).
   const connectedNamespaces = useMemo(() => {
     const names = (connectionGraph?.connections ?? [])
       .filter((c) => c.target === malfunctionNamespace)
       .map((c) => c.source);
-    return new Set(names);
+    return new Set(names.sort());
   }, [connectionGraph, malfunctionNamespace]);
 
   const isConnected = useCallback(
@@ -108,21 +86,22 @@ export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunction
     [connectedNamespaces],
   );
 
-  // In "restrict" mode, only ever show matches that can be linked immediately.
-  const visibleResults = useMemo(() => {
-    if (!results || unconnectedMode !== 'restrict') return results;
-    return results.filter(isConnected);
-  }, [results, unconnectedMode, isConnected]);
+  const { data: results, isFetching, isError, error } = useSearchRequirementsAcrossNamespaces(
+    query, malfunctionNamespace, [...connectedNamespaces], role,
+  );
+  const visibleResults = results?.filter(req => isConnected(req) && isImportedRequirementConcept(req.concept));
 
-  const browseNamespaces = useMemo(() => (connectionGraph?.imported ?? [])
-    .filter(ns => unconnectedMode !== 'restrict' || connectedNamespaces.has(ns.name))
-    .sort((a, b) => Number(connectedNamespaces.has(b.name)) - Number(connectedNamespaces.has(a.name)) || a.name.localeCompare(b.name))
-    .map(ns => ({ value: ns.name, label: ns.name })), [connectionGraph, connectedNamespaces, unconnectedMode]);
+  const browseSources = useImportedRequirementSources(
+    malfunctionNamespace, [...connectedNamespaces], !!connectionGraph && (!!inline || open || browseOpen),
+  );
+  const browseNamespaces = (browseSources.data ?? [])
+    .filter(name => connectedNamespaces.has(name))
+    .map(name => ({ value: name, label: name }));
   const activeBrowseNamespace = browseNamespaces.some(ns => ns.value === browseNamespace)
     ? browseNamespace : browseNamespaces[0]?.value ?? '';
   const selectionDisabledReason = (element: SelectedTreeElement): string | undefined => {
     if (!browseNamespaces.some(ns => ns.value === element.namespace)) return 'This source is no longer available for linking.';
-    if (!isImportedRequirement(element.concept)) return 'Select a requirement; documents and other elements cannot be linked.';
+    if (!isImportedRequirementConcept(element.concept)) return 'Select a requirement; documents and other elements cannot be linked.';
     if (linkedNodeIds.has(element.nodeId)) return 'This requirement is already linked.';
     return undefined;
   };
@@ -139,45 +118,29 @@ export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunction
     setOpen(false);
     setQuery('');
     setBrowseOpen(false);
-  }, [link, fmNodeId]);
+    inline?.onLinked();
+  }, [link, fmNodeId, inline]);
 
-  const finishSelection = () => { selectingRef.current = false; setSelecting(false); };
+  const setSelectionPending = (pending: boolean) => {
+    selectingRef.current = pending;
+    setSelecting(pending);
+    inline?.onPendingChange(pending);
+  };
+  const finishSelection = () => setSelectionPending(false);
   const handleSelect = (req: RequirementTarget) => {
     if (selectingRef.current || linkedNodeIds.has(req.node_id)) return;
-    if (!isConnected(req) && unconnectedMode === 'restrict') return;
-    selectingRef.current = true;
-    setSelecting(true);
-
-    if (isConnected(req)) {
-      performLink(req).catch((err: unknown) => {
-        message.error(String((err as Error)?.message ?? 'Failed to link requirement'));
-      }).finally(finishSelection);
-      return;
-    }
-
-    modal.confirm({
-      title: 'Connect namespaces?',
-      content: `"${req.namespace}" isn't connected to this analysis yet. Connect it and link the requirement? Declining creates neither the connection nor the link.`,
-      okText: 'Connect & Link',
-      cancelText: 'Cancel',
-      onCancel: finishSelection,
-      onOk: async () => {
-        try {
-          await connect.mutateAsync({ sourceNamespace: req.namespace, targetNamespace: malfunctionNamespace });
-          await performLink(req);
-        } catch (err) {
-          message.error(String((err as Error)?.message ?? 'Failed to connect and link requirement'));
-        } finally {
-          finishSelection();
-        }
-      },
-    });
+    if (!isConnected(req)) return;
+    setSelectionPending(true);
+    performLink(req).catch((err: unknown) => {
+      message.error(String((err as Error)?.message ?? 'Failed to link requirement'));
+    }).finally(finishSelection);
   };
 
   const content = (
-    <div style={{ width: 380, maxWidth: 'calc(100vw - 64px)' }}>
+    <div style={inline ? undefined : { width: 380, maxWidth: 'calc(100vw - 64px)' }}>
       <Input
         ref={inputRef}
+        autoFocus={!!inline}
         size="small"
         prefix={<SearchOutlined style={{ color: '#8c8c8c' }} />}
         placeholder="Search by ID or name (min 2 chars)"
@@ -194,18 +157,10 @@ export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunction
         </Typography.Text>
       ) : query.trim().length < 2 ? (
         <Typography.Text type="secondary" style={{ fontSize: 12, padding: '8px 0', display: 'block' }}>
-          Type to search across imported namespaces
+          Search requirements connected to this analysis
         </Typography.Text>
       ) : !visibleResults || visibleResults.length === 0 ? (
-        results && results.length > 0 ? (
-          <Empty
-            description="Matches exist, but their namespaces aren't connected to this analysis yet. Change this in Settings → Imported Requirement Linking."
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            style={{ margin: '8px 0' }}
-          />
-        ) : (
-          <Empty description="No requirements found" image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ margin: '8px 0' }} />
-        )
+        <Empty description="No matching requirements found" image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ margin: '8px 0' }} />
       ) : (
         <List
           size="small"
@@ -213,48 +168,42 @@ export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunction
           style={{ maxHeight: 280, overflowY: 'auto' }}
           renderItem={(req) => {
             const already = linkedNodeIds.has(req.node_id);
-            const connected = isConnected(req);
+            const badge = req.concept.startsWith('need_') ? undefined : importedSourceBadge(req.metamodel, req.namespace, importers);
             return (
-              <List.Item
-                style={{
-                  cursor: already ? 'default' : 'pointer',
-                  opacity: already ? 0.5 : 1,
-                  padding: '4px 8px',
-                  borderRadius: 4,
-                }}
-                onClick={() => !already && handleSelect(req)}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%' }}>
-                  <Tag color={getNamespaceBadgeColor(req.concept)} style={{ fontSize: 10, margin: 0 }}>
-                    {getNamespaceBadgeText(req)}
-                  </Tag>
+              <List.Item style={{ padding: 0 }}>
+                <Button
+                  type="text"
+                  block
+                  disabled={already || selecting}
+                  onClick={() => handleSelect(req)}
+                  style={{ justifyContent: 'flex-start', gap: 6, padding: '4px 8px', height: 'auto' }}
+                >
+                  {badge && <Tag color={badge.color} style={{ fontSize: 10, margin: 0 }}>{badge.text}</Tag>}
                   <span style={{ fontSize: 12, fontWeight: 500, flexShrink: 0 }}>{getElementId(req)}</span>
                   <span style={{ fontSize: 12, color: token.colorTextSecondary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {getLabel(req)}
                   </span>
                   {already && <Tag style={{ marginLeft: 'auto', fontSize: 10 }}>Linked</Tag>}
-                  {!already && !connected && (
-                    <Tag color="orange" style={{ marginLeft: 'auto', fontSize: 10 }}>Not connected</Tag>
-                  )}
-                </div>
+                </Button>
               </List.Item>
             );
           }}
         />
       )}
       <div style={{ borderTop: `1px solid ${token.colorBorderSecondary}`, marginTop: 8, paddingTop: 8 }}>
-        <Button icon={<ApartmentOutlined />} block disabled={!connectionGraph || !linkSettings || selecting} onClick={() => {
+        <Button icon={<ApartmentOutlined />} block disabled={!connectionGraph || !browseSources.data || selecting} onClick={() => {
           setOpen(false);
+          setBrowseNamespace('');
           setBrowseOpen(true);
         }}>Browse requirement hierarchy…</Button>
-        {(connectionError || settingsError) && <Typography.Text type="danger">Could not load imported sources or linking settings.</Typography.Text>}
+        {(connectionError || browseSources.isError) && <Typography.Text type="danger">Could not load connected import sources.</Typography.Text>}
       </div>
     </div>
   );
 
   return (
     <>
-    <Popover
+    {inline ? content : <Popover
       open={open}
       onOpenChange={handleOpen}
       content={content}
@@ -265,22 +214,9 @@ export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunction
             trigger="hover"
             placement="topLeft"
             content={
-              <div style={{ fontSize: 12, lineHeight: '20px', maxWidth: 300 }}>
-                <Typography.Text style={{ display: 'block', marginBottom: 6, fontSize: 12 }}>
-                  Searches requirement-type elements across imported namespaces:
-                </Typography.Text>
-                <div style={{ marginBottom: 3 }}>
-                  <Tag color="blue" style={{ fontSize: 10, margin: '0 4px 0 0' }}>sphinx-needs</Tag>
-                  all need types (need_req, need_spec, need_impl, …)
-                </div>
-                <div style={{ marginBottom: 8 }}>
-                  <Tag color="purple" style={{ fontSize: 10, margin: '0 4px 0 0' }}>sysml-v2</Tag>
-                  RequirementUsage, RequirementDefinition
-                </div>
-                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                  Does not include safety-authored surrogate requirements.
-                </Typography.Text>
-              </div>
+              <Typography.Text style={{ fontSize: 12 }}>
+                Search connected requirements by ID or name.
+              </Typography.Text>
             }
           >
             <InfoCircleOutlined style={{ fontSize: 12, color: token.colorTextQuaternary, cursor: 'help' }} />
@@ -293,7 +229,7 @@ export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunction
       <Button size="small" type="dashed" icon={<LinkOutlined />} style={{ fontSize: 11, height: 22 }}>
         Link Imported
       </Button>
-    </Popover>
+    </Popover>}
     {browseOpen && (
       <Suspense fallback={<Spin description="Opening requirement browser…"><div style={{ minHeight: 40 }} /></Spin>}>
         <GenericModelBrowserModal
@@ -301,6 +237,7 @@ export function ImportedRequirementPicker({ fmNodeId, linkedNodeIds, malfunction
           onClose={() => setBrowseOpen(false)}
           namespace={activeBrowseNamespace}
           selection={{
+            analysisNamespace: malfunctionNamespace,
             targetLabel: String(malfunction.data?.attributes.has_name ?? `Malfunction #${fmNodeId}`),
             namespaces: browseNamespaces,
             onNamespaceChange: setBrowseNamespace,

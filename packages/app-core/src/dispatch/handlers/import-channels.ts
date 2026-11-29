@@ -17,12 +17,14 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { createPersistorService, requireCompleteStore } from '../../persistor/persistor.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { afterImportPersisted } from './import-store-hooks.js';
 import * as crypto from 'node:crypto';
-import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
-import type { ImportSourceInfo, ImportConfigView, ImportConfigData, DiffSummary, NamespaceDiffResult, ArxmlTreeData } from '@riacore/app-contracts';
-import { describeDiffSummaryCounts } from '@riacore/app-contracts';
+import type { ImportSourceInfo, ImportConfigView, DiffSummary, NamespaceDiffResult, ArxmlTreeData, ImporterConfigEnvelope, ImporterPropertySchema } from '@riacore/app-contracts';
+import { describeDiffSummaryCounts, isImporterConfigEnvelope, migrateImporterConfigEnvelope, pathPropertyKeys, propertySchemaProblems, validateImporterProperties } from '@riacore/app-contracts';
+import { parse as parseYaml } from 'yaml';
 import type { IGitService } from '@riacore/git-service';
 import { normalizeStoredPath, resolveWorkspacePath, toWorkspaceRelative } from '@riacore/importer-sdk';
 import type { createRegistry } from '../channel-registry.js';
@@ -30,6 +32,52 @@ import { e } from '../utils/cypher.js';
 import { deleteNamespace } from '../../persistor/persistor-helpers.js';
 import { createDiffService } from '../../diff/diff-service.js';
 import { createImportLogger } from '../../infra/logger.js';
+import type { IImporterRegistry } from '../../importers/importer-registry.js';
+import { resolveDeclaredPaths } from '../../importers/generic-preflight.js';
+import {
+  configDataJson,
+  configYaml,
+  envelopeForInstalledImporter,
+  importerNamedByDocument,
+  mergeSchemaSnapshot,
+  multiEnumMapWithDefaults,
+  readConfigYamlText,
+  readStoredConfigData,
+  sourceConfigBinding,
+  boundVersionOf,
+  stringProperty,
+  unknownImporterError,
+  type SourceConfigBinding,
+} from '../../importers/source-config.js';
+import { compareImporterVersions } from '../../importers/importer-version.js';
+import { namespaceFamilyVersion } from '../../importers/orchestration-service.js';
+import { notReservedNamespace } from '../../namespaces/reserved-namespaces.js';
+import { activeRuns, holdActiveRun } from '../../importers/active-runs.js';
+import { dbModuleOwner } from '../../db/exclusive-scope.js';
+import { findEngineNamespace, inNamespace } from '../../namespaces/engine-namespaces.js';
+import { reservedNamespaceName } from '@riacore/app-contracts';
+import type { IDbModule } from '../../db/db-module.js';
+
+/**
+ * Remove a Git update's scratch namespace with its source record and the
+ * import runs of that source. Best-effort: the update has already succeeded or
+ * failed by the time it runs, and the cleanup step at workspace open removes
+ * any leftover by its role.
+ */
+async function discardScratchNamespace(dbModule: IDbModule, namespace: string): Promise<void> {
+  try { await deleteNamespace(namespace, dbModule); } catch { /* best-effort */ }
+  try {
+    await dbModule.runQuery(
+      `MATCH (r:RIA_SRC_ImportRun)-[:RIA_SRC_RUN_FOR]->(s:RIA_SRC_Source)
+       WHERE s.target_namespace = $ns DETACH DELETE r`,
+      { ns: namespace },
+    );
+    await dbModule.runQuery(
+      `MATCH (s:RIA_SRC_Source) WHERE s.target_namespace = $ns DETACH DELETE s`,
+      { ns: namespace },
+    );
+  } catch { /* best-effort */ }
+}
 
 // ── Source config helpers ──────────────────────────────────────────────────────
 
@@ -57,6 +105,11 @@ interface SourceConfigMeta {
   lastImportBranch?: string;
   /** Full commit hash at the time of the last successful git-based import. */
   lastImportCommitId?: string;
+  /**
+   * Snapshot of the importer property schema the configuration was saved
+   * against (importer plug-in plan WP3). Written with every configuration.
+   */
+  propertySchema?: unknown;
 }
 
 /**
@@ -169,16 +222,10 @@ async function recordGitImportProvenance(
  * instead of throwing. This is the one behavioural difference from the ref-based
  * flows, which legitimately fail hard when git is unavailable.
  */
-async function recordWorkingTreeProvenance(
-  deps: {
-    dbModule: { runQuery(q: string, p?: Record<string, unknown>): Promise<Record<string, unknown>[]> };
-    gitService?: IGitService;
-  },
-  sourceId: string,
+async function resolveWorkingTreeProvenance(
+  deps: { gitService?: IGitService },
   projectDir: string,
-  workingDir: string,
-  configRaw: unknown,
-): Promise<void> {
+): Promise<{ branch: string | null; commitId: string | null }> {
   let branch: string | null = null;
   let commitId: string | null = null;
 
@@ -194,10 +241,7 @@ async function recordWorkingTreeProvenance(
       if (commitResult.ok && commitResult.data) commitId = commitResult.data.hash;
     }
   }
-
-  await recordGitImportProvenance(
-    deps.dbModule, sourceId, branch, commitId, workingDir, configRaw,
-  );
+  return { branch, commitId };
 }
 
 function parseSourceConfigMeta(raw: unknown): SourceConfigMeta {
@@ -285,36 +329,17 @@ function toStoredConfigPath(workspaceRoot: string, configPath: string): string {
   return workspaceRoot ? toWorkspaceRelative(workspaceRoot, configPath) : configPath;
 }
 
-function buildImportConfigDataFromYaml(
-  sourceType: string,
-  parsed: Record<string, unknown>,
-  fallback: { namespace?: string; sourceName?: string },
-): ImportConfigData {
-  const files = (parsed.files ?? {}) as { include?: unknown[]; exclude?: unknown[] };
-  const isArxml = sourceType === 'arxml_file' || sourceType === 'arxml';
-
-  return {
-    namespace: typeof parsed.namespace === 'string' && parsed.namespace.length > 0
-      ? parsed.namespace
-      : (fallback.namespace ?? ''),
-    source_name: typeof parsed.source_name === 'string' && parsed.source_name.length > 0
-      ? parsed.source_name
-      : (fallback.sourceName ?? fallback.namespace ?? ''),
-    sourceType,
-    project_dir: typeof parsed.project_dir === 'string' && parsed.project_dir.length > 0
-      ? parsed.project_dir
-      : undefined,
-    scan_result_dir: typeof parsed.scan_result_dir === 'string' && parsed.scan_result_dir.length > 0
-      ? parsed.scan_result_dir
-      : undefined,
-    files_include: Array.isArray(files.include)
-      ? files.include.map(String)
-      : (isArxml ? ['**/*.arxml'] : []),
-    files_exclude: Array.isArray(files.exclude) ? files.exclude.map(String) : [],
-    elements: (parsed.elements && typeof parsed.elements === 'object')
-      ? parsed.elements as Record<string, boolean>
-      : {},
-  };
+/** Resolve an existing envelope exactly; only legacy documents use a default version. */
+function bindingForStoredConfig(registry: IImporterRegistry | undefined, sourceType: string, stored: unknown): SourceConfigBinding {
+  let document = stored;
+  if (typeof document === 'string') {
+    try { document = JSON.parse(document); } catch { document = null; }
+  }
+  const named = importerNamedByDocument(document) ?? sourceType;
+  const version = boundVersionOf(document);
+  const binding = sourceConfigBinding(registry, named, version);
+  if (!binding) throw unknownImporterError(version ? `${named}@${version}` : named);
+  return binding;
 }
 
 /**
@@ -346,14 +371,14 @@ export async function ensureSourceConfigData(
   row: Record<string, unknown>,
   missingConfigMessage: string,
   workspaceRoot?: string,
-): Promise<{ configData: ImportConfigData; configPath?: string }> {
+  registry?: IImporterRegistry,
+): Promise<{ configData: ImporterConfigEnvelope; configPath?: string; binding: SourceConfigBinding }> {
   const configDataRaw = row['s.config_data'] ? String(row['s.config_data']) : '';
+  const fallback = { namespace: String(row['s.target_namespace'] ?? ''), sourceName: String(row['s.name'] ?? '') };
   if (configDataRaw) {
+    let parsed: unknown;
     try {
-      return {
-        configData: JSON.parse(configDataRaw) as ImportConfigData,
-        configPath: getSourceConfigPath(row, workspaceRoot),
-      };
+      parsed = JSON.parse(configDataRaw);
     } catch (error) {
       // `console.warn`, not a workspace logger, and that is a considered choice:
       // this function takes a structural `dbModule`, not `ServiceDependencies`,
@@ -377,6 +402,15 @@ export async function ensureSourceConfigData(
       );
       // Fall through to YAML re-hydration below.
     }
+    if (parsed !== undefined) {
+      // The stored record is an envelope, or a flat blob written before the
+      // envelope. A flat blob is converted in memory here; the load-time
+      // conversion and the next write persist it.
+      // The source's bound version (plan WP17), not the newest installed one.
+      const binding = bindingForStoredConfig(registry, String(row['s.source_type'] ?? ''), parsed);
+      const { envelope } = readStoredConfigData(configDataRaw, binding, fallback);
+      return { configData: envelope, configPath: getSourceConfigPath(row, workspaceRoot), binding };
+    }
   }
 
   const configPath = getSourceConfigPath(row, workspaceRoot);
@@ -384,38 +418,37 @@ export async function ensureSourceConfigData(
     throw new Error(missingConfigMessage);
   }
 
-  let parsed: Record<string, unknown>;
+  let yamlText: string;
   try {
-    const raw = fs.readFileSync(configPath, 'utf-8');
-    parsed = parseYaml(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') {
-      throw new Error('YAML did not parse to an object');
-    }
+    yamlText = fs.readFileSync(configPath, 'utf-8');
+  } catch {
+    throw new Error(missingConfigMessage);
+  }
+  const binding = bindingForStoredConfig(registry, String(row['s.source_type'] ?? ''), parseYaml(yamlText));
+  let configData: ImporterConfigEnvelope;
+  try {
+    ({ envelope: configData } = readConfigYamlText(yamlText, binding, fallback));
   } catch {
     throw new Error(missingConfigMessage);
   }
 
-  const sourceType = String(row['s.source_type'] ?? parsed.sourceType ?? '');
-  const configData = buildImportConfigDataFromYaml(sourceType, parsed, {
-    namespace: String(row['s.target_namespace'] ?? parsed.namespace ?? ''),
-    sourceName: String(row['s.name'] ?? parsed.source_name ?? ''),
-  });
-
-  const configDataJson = JSON.stringify(configData);
   // Persist the relative form; keep the absolute one for the return value, which
   // callers hand to the orchestration service and to `fs`.
   const storedConfigPath = toStoredConfigPath(workspaceRoot ?? '', configPath);
-  const sourceMetaJson = serializeSourceConfigMeta(row['s.config'], { configPath: storedConfigPath });
+  const sourceMetaJson = serializeSourceConfigMeta(row['s.config'], {
+    configPath: storedConfigPath,
+    propertySchema: binding.schema,
+  });
   const now = new Date().toISOString();
   await dbModule.runQuery(
     `MATCH (s:RIA_SRC_Source) WHERE s.source_id = '${e(sourceId)}'
-     SET s.config_data = '${e(configDataJson)}',
+     SET s.config_data = '${e(configDataJson(configData))}',
          s.config_path = '${e(storedConfigPath)}',
          s.config = '${e(sourceMetaJson)}',
          s.updated_at = '${e(now)}'`,
   );
 
-  return { configData, configPath };
+  return { configData, configPath, binding };
 }
 
 function parseAttributes(raw: unknown): Record<string, unknown> {
@@ -424,6 +457,50 @@ function parseAttributes(raw: unknown): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+/**
+ * Parse a configuration file the user imports into a source: an envelope or a
+ * flat legacy file. Refuses a file for another importer or bound version,
+ * and malformed property values; missing required values
+ * are accepted, because readiness is reported separately.
+ */
+export function parseImportedConfigYaml(
+  text: string,
+  binding: SourceConfigBinding,
+  fallback: { namespace?: string; sourceName?: string },
+  registry?: IImporterRegistry,
+): ImporterConfigEnvelope {
+  let parsedDoc: unknown;
+  try {
+    parsedDoc = parseYaml(text);
+  } catch (err) {
+    throw new Error(`Failed to parse YAML: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const named = importerNamedByDocument(parsedDoc);
+  if (named) {
+    const namedBinding = sourceConfigBinding(registry, named);
+    if (namedBinding && namedBinding.importer.id !== binding.importer.id) {
+      throw new Error(`The file configures importer '${namedBinding.importer.id}', but this source uses '${binding.importer.id}'.`);
+    }
+  }
+  let envelope: ImporterConfigEnvelope;
+  try {
+    ({ envelope } = readConfigYamlText(text, binding, fallback));
+  } catch (err) {
+    throw new Error(`Failed to parse YAML: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (envelope.importer.version && envelope.importer.version !== binding.importer.version) {
+    throw new Error(`The file configures importer version ${envelope.importer.version}, but this source is bound to ${binding.importer.version}. ` +
+      'Change the source version with imports.setVersion (ria import set-version) before importing its configuration.');
+  }
+  const installed = envelopeForInstalledImporter(envelope, binding).envelope;
+  const malformed = validateImporterProperties(binding.schema, installed.properties).errors
+    .filter((err) => err.kind !== 'required' && err.kind !== 'constraint');
+  if (malformed.length > 0) {
+    throw new Error(`The configuration has invalid values: ${malformed.map((err) => err.message).join('; ')}`);
+  }
+  return installed;
 }
 
 // ── Channel registration ───────────────────────────────────────────────────────
@@ -460,7 +537,8 @@ function requireWithinRepo(absPath: string, repoDir: string, label: string): str
 
 /**
  * Checks out the source files at a specific git ref to a temporary directory,
- * and returns an ImportConfigData with the paths remapped to that temp dir.
+ * and returns the configuration envelope with its path properties remapped to
+ * that temp dir.
  *
  * The git repository is auto-detected from the import source's `project_dir`
  * by walking up the directory tree to find a `.git` directory. This means
@@ -469,18 +547,19 @@ function requireWithinRepo(absPath: string, repoDir: string, label: string): str
  *   - Source data in a separate repo (external project repo)
  *   - Source data in the same repo as the RIA workspace
  *
- * All path operations (sparse-checkout patterns, temp-dir remapping) are
- * performed relative to the auto-detected repository root.
+ * Every `path` property the importer declares and the configuration sets is
+ * checked out and remapped (plan WP3: by schema, not by a list of field
+ * names). All path operations (sparse-checkout patterns, temp-dir remapping)
+ * are performed relative to the auto-detected repository root.
  */
 async function checkoutSourceToRef(
   gitService: IGitService,
   ref: string,
-  configData: ImportConfigData,
-  sourceType: string,
-  defaultInclude: string[],
+  configData: ImporterConfigEnvelope,
+  binding: SourceConfigBinding,
   workspaceRoot: string,
-): Promise<{ overriddenConfigData: ImportConfigData; checkedOutTempDir: string; gitRoot: string }> {
-  const configuredProjectDir = typeof configData.project_dir === 'string' ? configData.project_dir : '';
+): Promise<{ overriddenConfigData: ImporterConfigEnvelope; checkedOutTempDir: string; gitRoot: string }> {
+  const configuredProjectDir = stringProperty(configData, 'project_dir') ?? '';
 
   if (!configuredProjectDir) {
     throw new Error(`Source has no file paths (project_dir) configured — cannot load from a git ref.`);
@@ -502,21 +581,16 @@ async function checkoutSourceToRef(
   }
   const gitRoot = repoRootResult.data;
 
-  const scanResultDir = typeof configData.scan_result_dir === 'string' && configData.scan_result_dir
-    ? resolveWorkspacePath(workspaceRoot, configData.scan_result_dir)
-    : undefined;
-  const needsFile = typeof configData.needs_file === 'string' && configData.needs_file
-    ? resolveWorkspacePath(workspaceRoot, configData.needs_file)
-    : undefined;
-
-  const pathsToCheckout: string[] = [];
-  const relProjectDir = requireWithinRepo(projectDir, gitRoot, 'project_dir');
-  const relScanResultDir = scanResultDir ? requireWithinRepo(scanResultDir, gitRoot, 'scan_result_dir') : undefined;
-  const relNeedsFile = needsFile ? requireWithinRepo(needsFile, gitRoot, 'needs_file') : undefined;
-
-  pathsToCheckout.push(relProjectDir);
-  if (relScanResultDir) pathsToCheckout.push(relScanResultDir);
-  if (relNeedsFile) pathsToCheckout.push(relNeedsFile);
+  // project_dir first, then the other declared path properties in schema order.
+  const pathKeys = ['project_dir', ...pathPropertyKeys(binding.schema).filter((k) => k !== 'project_dir')];
+  const relativeByKey = new Map<string, string>();
+  for (const key of pathKeys) {
+    const value = stringProperty(configData, key);
+    if (!value) continue;
+    const absolute = key === 'project_dir' ? projectDir : resolveWorkspacePath(workspaceRoot, value);
+    relativeByKey.set(key, requireWithinRepo(absolute, gitRoot, key));
+  }
+  const pathsToCheckout = [...relativeByKey.values()];
 
   const checkoutResult = await gitService.checkoutCommitToTemp({
     repoDir: gitRoot,
@@ -536,22 +610,34 @@ async function checkoutSourceToRef(
   const tempDir = checkoutResult.data;
 
   const remapAbs = (relPosixPath: string): string => path.join(tempDir, relPosixPath);
+  const properties = { ...configData.properties };
+  for (const [key, rel] of relativeByKey) properties[key] = remapAbs(rel);
 
   return {
-    overriddenConfigData: {
-      namespace:       String(configData.namespace ?? ''),
-      source_name:     String(configData.source_name ?? ''),
-      project_dir:     remapAbs(relProjectDir),
-      scan_result_dir: relScanResultDir ? remapAbs(relScanResultDir) : undefined,
-      needs_file:      relNeedsFile ? remapAbs(relNeedsFile) : undefined,
-      files_include:   Array.isArray(configData.files_include) ? configData.files_include.map(String) : defaultInclude,
-      files_exclude:   Array.isArray(configData.files_exclude) ? configData.files_exclude.map(String) : [],
-      elements:        (configData.elements && typeof configData.elements === 'object') ? configData.elements as Record<string, boolean> : {},
-      sourceType,
-    },
+    overriddenConfigData: { ...configData, properties },
     checkedOutTempDir: tempDir,
     gitRoot,
   };
+}
+
+/**
+ * Live written counts of the held run for `sourceId` (`<type>::<namespace>`),
+ * read from the in-memory active-run registry — no database query. A Git
+ * update holds its scratch namespace for the original target and runs the
+ * import with the scratch namespace as target, so the inner run is followed.
+ */
+function activeImportWritten(
+  db: IDbModule,
+  sourceId: string,
+): { concepts: number; relationships: number } | undefined {
+  const separator = sourceId.indexOf('::');
+  if (separator < 0) return undefined;
+  const target = sourceId.slice(separator + 2);
+  const runs = activeRuns(dbModuleOwner(db)).filter((r) => r.phase === 'running');
+  const outer = runs.find((r) => r.target === target);
+  if (!outer) return undefined;
+  const inner = outer.namespace ? runs.find((r) => r.target === outer.namespace) : undefined;
+  return (inner ?? outer).written;
 }
 
 /**
@@ -568,6 +654,7 @@ export function registerImportChannels(
     if (!deps.orchestration) throw new Error('Import orchestration not configured');
     const result = await deps.orchestration.runImport(payload);
     if (!result.ok) throw new Error(result.error);
+    await afterImportPersisted(deps, payload.workingDir, result.data);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: 'imports' });
 
@@ -586,7 +673,8 @@ export function registerImportChannels(
   registry.register('imports.listSources', async (_payload, deps, _ctx) => {
     const sourceRows = await deps.dbModule.runQuery(
       `MATCH (s:RIA_SRC_Source)
-       WHERE NOT EXISTS {
+       WHERE ${notReservedNamespace('s.target_namespace')}
+         AND NOT EXISTS {
          MATCH (ns:RIA_UNIV_Namespace)
          WHERE ns.name = s.target_namespace
            AND ns.namespace_role = 'supervised_update_temp'
@@ -598,7 +686,8 @@ export function registerImportChannels(
               s.target_metamodel AS targetMetamodel,
               s.importer_version AS importerVersion,
               s.updated_at AS updatedAt,
-              s.config AS config`,
+              s.config AS config,
+              s.config_data AS configData`,
     );
 
     const runRows = await deps.dbModule.runQuery(
@@ -617,10 +706,80 @@ export function registerImportChannels(
       }
     }
 
-    return sourceRows.map((r): ImportSourceInfo => {
+    // The importer's status per source (plans WP13, WP16, WP17). A source is
+    // bound to one exact version (its envelope's importer.version); its status is
+    // that version's effective state, `missing` when that version is not
+    // installed, or an offer (newer-version-available, metamodel-update-available).
+    // A package that is installed
+    // but unusable reports why (blocked by policy, conflicted); without any
+    // package for its source type the status is `missing`.
+    const statusRoot = (await currentWorkspaceRoot(deps)) || null;
+    const entries = deps.importerEnablement ? await deps.importerEnablement.list(undefined, statusRoot) : null;
+    const scan = deps.importerEnablement && entries ? deps.importerEnablement.scan(statusRoot) : null;
+    const importerStatusOf = async (sourceType: string, boundVersion: string, namespace: string): Promise<Pick<ImportSourceInfo, 'importerStatus' | 'importerStatusMessage'>> => {
+      if (!entries || !scan) return {};
+      const descriptor = scan.registry.findBySourceType(sourceType);
+      if (!descriptor?.id) {
+        const unusable = scan.records.filter((r) => r.names.includes(sourceType) && r.status !== 'usable');
+        const status = unusable.find((r) => r.status === 'blocked-by-policy') ? 'blocked-by-policy'
+          : unusable.find((r) => r.status === 'conflicted') ? 'conflicted' : null;
+        const reason = deps.importerEnablement?.unavailableReason?.(statusRoot, { sourceType });
+        return status
+          ? { importerStatus: status, importerStatusMessage: reason ?? `The importer for '${sourceType}' cannot be used.` }
+          : { importerStatus: 'missing', importerStatusMessage: reason ?? `No installed importer serves source type '${sourceType}'.` };
+      }
+      const versions = entries.filter((e) => e.importerId === descriptor.id);
+      // Plan WP17: a bound source is judged by exactly its version.
+      const entry = boundVersion
+        ? versions.find((e) => e.version === boundVersion && e.state.enabled) ?? versions.find((e) => e.version === boundVersion)
+        : versions.find((e) => e.version === descriptor.version);
+      if (!entry) {
+        return {
+          importerStatus: 'missing',
+          importerStatusMessage: boundVersion
+            ? `The source is bound to ${descriptor.id}@${boundVersion}, which is not installed (installed: ${versions.map((e) => e.version).join(', ')}).`
+            : `No installed importer serves source type '${sourceType}'.`,
+        };
+      }
+      const state = entry.state;
+      if (state.enabled) {
+        // Plan WP17: offers, never changes. A newer enabled version, then a
+        // newer metamodel version the bound one writes.
+        const newer = versions
+          .filter((e) => e.state.enabled && compareImporterVersions(e.version, entry.version) > 0)
+          .sort((a, b) => compareImporterVersions(b.version, a.version))[0];
+        if (newer) {
+          return {
+            importerStatus: 'newer-version-available',
+            importerStatusMessage: `Importer ${newer.importerId}@${newer.version} is installed; this source keeps ${entry.version} until you change it.`,
+          };
+        }
+        const catalogEntry = scan.catalog.findVersion(entry.importerId, entry.version);
+        if (catalogEntry) {
+          const current = await namespaceFamilyVersion(deps.dbModule, catalogEntry, namespace).catch(() => null);
+          const newest = catalogEntry.manifest.metamodel.version;
+          if (current !== null && newest > current) {
+            return {
+              importerStatus: 'metamodel-update-available',
+              importerStatusMessage: `${catalogEntry.manifest.metamodel.name} version ${newest} is available; the namespace keeps version ${current} until you update it.`,
+            };
+          }
+        }
+        return { importerStatus: 'ok' };
+      }
+      const status = state.reason === 'blocked-by-policy' || state.reason === 'awaiting-approval' || state.reason === 'conflicted'
+        ? state.reason : 'disabled';
+      return { importerStatus: status, ...(state.message ? { importerStatusMessage: state.message } : {}) };
+    };
+
+    const statuses = await Promise.all(sourceRows.map((r) => importerStatusOf(
+      String(r.sourceType ?? ''), boundVersionOf(r.configData) ?? String(r.importerVersion ?? ''), String(r.targetNamespace ?? ''),
+    )));
+    return sourceRows.map((r, index): ImportSourceInfo => {
       const run = latestRun.get(String(r.sourceId ?? ''));
       const sourceMeta = parseSourceConfigMeta(r.config);
       return {
+        ...statuses[index],
         sourceId:        String(r.sourceId ?? ''),
         name:            String(r.name ?? ''),
         sourceType:      String(r.sourceType ?? ''),
@@ -638,6 +797,8 @@ export function registerImportChannels(
   }, { requiresWorkspace: true, category: 'imports' });
 
   // ── imports.getConfig ────────────────────────────────────────────────────────
+  // The renderer's view of the stored envelope: core fields by name, the
+  // importer's properties by schema key (WP4 retired the per-field view).
   registry.register('imports.getConfig', async (payload, deps, _ctx) => {
     const { sourceId } = payload;
     const rows = await deps.dbModule.runQuery(
@@ -650,76 +811,120 @@ export function registerImportChannels(
     // Resolved before the ensure call, which needs it to turn the stored
     // relative config path back into an absolute one.
     const workspaceRoot = await currentWorkspaceRoot(deps);
-    const { configData, configPath } = await ensureSourceConfigData(
+    let stored: unknown;
+    try { stored = JSON.parse(String(row['s.config_data'] ?? '')); } catch { /* ordinary recovery handles corrupt records */ }
+    if (isImporterConfigEnvelope(stored) && stored.importer.version
+      && !sourceConfigBinding(deps.registry, stored.importer.id, stored.importer.version)) {
+      // A missing package cannot describe or migrate this source. Its saved
+      // values and schema still support inspection and explicit version recovery.
+      const snapshot = parseSourceConfigMeta(row['s.config']).propertySchema;
+      let propertySchema: ImporterPropertySchema | undefined;
+      try {
+        if (propertySchemaProblems(snapshot as ImporterPropertySchema).length === 0) propertySchema = snapshot as ImporterPropertySchema;
+      } catch { /* damaged snapshots fall back to raw stored values */ }
+      const configPath = getSourceConfigPath(row, workspaceRoot);
+      return {
+        sourceId, sourceType: String(row['s.source_type'] ?? ''),
+        namespace: stored.core.namespace, sourceName: stored.core.source_name ?? stored.core.namespace,
+        properties: stored.properties, resolvedPaths: {},
+        importerId: stored.importer.id, importerVersion: stored.importer.version, configVersion: stored.configVersion,
+        ...(propertySchema ? { propertySchema } : {}), ...(configPath ? { configPath } : {}),
+        readOnlyReason: `Importer ${stored.importer.id}@${stored.importer.version} is not available. ` +
+          'This configuration is read-only; install that exact version or change the source version through the version-change preview.',
+      } satisfies ImportConfigView;
+    }
+    const { configData, configPath, binding } = await ensureSourceConfigData(
       deps.dbModule, sourceId, row,
       `Source '${sourceId}' has no config_data. Re-provision or use 'config import' to load configuration.`,
-      workspaceRoot,
+      workspaceRoot, deps.registry,
     );
+    // Shown in the installed importer's property layout. A configuration saved
+    // by a newer importer is shown as stored; saving it is refused.
+    const envelope = migrateImporterConfigEnvelope(configData, binding.schema).envelope;
+    const properties: Record<string, unknown> = { ...envelope.properties };
+    for (const p of binding.schema.properties) {
+      const value = properties[p.key];
+      if (p.type === 'multiEnum') {
+        // A boolean map over the options; declared default options show as
+        // set for keys the stored map does not mention.
+        properties[p.key] = multiEnumMapWithDefaults(value, p);
+      } else if (p.type === 'globList' || p.type === 'stringList') {
+        if (!Array.isArray(value)) properties[p.key] = Array.isArray(p.default) ? p.default.map(String) : [];
+      } else if (value === undefined && p.default !== undefined) {
+        properties[p.key] = p.default;
+      }
+    }
 
-    const sourceType = String(row['s.source_type'] ?? configData.sourceType ?? '');
-    const isArxml = sourceType === 'arxml_file' || sourceType === 'arxml';
-
-    const DEFAULT_ELEMENTS: Record<string, boolean> = {
-      swc_types: true, ports: true, port_interfaces: true, data_types: true,
-      swc_behavior: true, bsw_modules: true, connectors: true,
-      communication: true, system: true, ecuc: true,
-    };
-    const elements: Record<string, boolean> = isArxml
-      ? { ...DEFAULT_ELEMENTS, ...(configData.elements ?? {}) }
-      : (configData.elements ?? {});
-
-    // Resolve the stored (possibly workspace-relative) project_dir once, here, so
-    // the renderer can hand a real filesystem path to git/fs channels. The stored
-    // value is returned unchanged alongside it for editing.
-    const storedProjectDir = configData.project_dir ?? '';
+    // Each set path property resolved once, here, so the renderer can hand a
+    // real filesystem path to git/fs channels. The stored values are returned
+    // unchanged alongside for editing.
+    const resolvedPaths = workspaceRoot ? resolveDeclaredPaths(binding.schema, properties, workspaceRoot) : {};
 
     const view: ImportConfigView = {
       sourceId,
-      sourceType,
-      namespace:     configData.namespace ?? String(row['s.target_namespace'] ?? ''),
-      sourceName:    configData.source_name ?? String(row['s.name'] ?? ''),
-      projectDir:    storedProjectDir,
-      projectDirAbsolute: storedProjectDir && workspaceRoot
-        ? resolveWorkspacePath(workspaceRoot, storedProjectDir)
-        : storedProjectDir,
-      scanResultDir: configData.scan_result_dir,
-      needsFile:     configData.needs_file,
-      filesInclude:  Array.isArray(configData.files_include) ? configData.files_include.map(String) : (isArxml ? ['**/*.arxml'] : []),
-      filesExclude:  Array.isArray(configData.files_exclude) ? configData.files_exclude.map(String) : [],
-      elements,
+      sourceType:    String(row['s.source_type'] ?? binding.sourceType),
+      namespace:     envelope.core.namespace || String(row['s.target_namespace'] ?? ''),
+      sourceName:    envelope.core.source_name || String(row['s.name'] ?? ''),
+      properties,
+      resolvedPaths,
+      importerId:    envelope.importer.id,
+      importerVersion: envelope.importer.version,
+      configVersion: envelope.configVersion,
       ...(configPath ? { configPath } : {}),
     };
     return view;
   }, { requiresWorkspace: true, category: 'imports' });
 
   // ── imports.saveConfig ───────────────────────────────────────────────────────
+  // Merges the submitted values into the stored envelope: every property the
+  // importer declares is taken from the request's `properties` by key (absent
+  // means unset), and every other stored property is kept, so a save never
+  // drops a value the form does not show.
   registry.register('imports.saveConfig', async (payload, deps, _ctx) => {
     const params = payload;
     const rows = await deps.dbModule.runQuery(
-      `MATCH (s:RIA_SRC_Source) WHERE s.source_id = $sourceId RETURN s.config AS config`,
+      `MATCH (s:RIA_SRC_Source) WHERE s.source_id = $sourceId
+       RETURN s.config AS config, s.config_data AS configData, s.source_type AS sourceType`,
       { sourceId: params.sourceId },
     );
     if (!rows.length) throw new Error(`No source found: ${params.sourceId}`);
+    const sourceType = String(rows[0].sourceType || params.sourceType || '');
+    // A save keeps the source's bound version (plan WP17).
+    const binding = bindingForStoredConfig(deps.registry, sourceType, rows[0].configData);
+
+    let stored: ImporterConfigEnvelope = {
+      importer: { ...binding.importer },
+      configVersion: binding.configVersion,
+      core: { namespace: params.namespace, source_name: params.sourceName },
+      properties: {},
+    };
+    const storedRaw = rows[0].configData ? String(rows[0].configData) : '';
+    if (storedRaw) {
+      try {
+        stored = readStoredConfigData(storedRaw, binding).envelope;
+      } catch {
+        // A corrupt record is replaced by the submitted values, as before.
+      }
+    }
+    const base = envelopeForInstalledImporter(stored, binding).envelope;
 
     // Store path fields exactly as entered, normalising separators only. Whether
     // a path is relative or absolute is the user's choice, decided when they pick
     // a folder (the picker returns a workspace-relative path) or when they type
-    // one. Saving must never re-anchor it.
-    const projectDir = normalizeStoredPath(params.projectDir);
-    const scanResultDir = normalizeStoredPath(params.scanResultDir) || undefined;
-    const needsFile = normalizeStoredPath(params.needsFile) || undefined;
-
-    const configData = JSON.stringify({
-      namespace: params.namespace,
-      source_name: params.sourceName,
-      sourceType: params.sourceType,
-      project_dir: projectDir,
-      scan_result_dir: scanResultDir,
-      needs_file: needsFile,
-      files_include: params.filesInclude,
-      files_exclude: params.filesExclude,
-      elements: params.elements,
-    });
+    // one. Saving must never re-anchor it. An empty path is unset.
+    const properties = { ...base.properties };
+    const submittedProperties = params.properties ?? {};
+    for (const p of binding.schema.properties) {
+      let value = submittedProperties[p.key];
+      if (p.type === 'path' && typeof value === 'string') value = normalizeStoredPath(value) || undefined;
+      if (value === undefined || value === null) delete properties[p.key];
+      else properties[p.key] = value;
+    }
+    const envelope: ImporterConfigEnvelope = {
+      ...base,
+      core: { namespace: params.namespace, source_name: params.sourceName },
+      properties,
+    };
 
     // `params.configPath` arrives absolute — `imports.getConfig` resolves it for
     // the renderer. Persist the relative form so the round trip through the UI
@@ -732,6 +937,7 @@ export function registerImportChannels(
     const sourceMetaJson = serializeSourceConfigMeta(rows[0].config, {
       configPath: storedConfigPath,
       configDirty: true,
+      propertySchema: binding.schema,
     });
 
     const configPathSet = storedConfigPath
@@ -741,40 +947,24 @@ export function registerImportChannels(
     const now = new Date().toISOString();
     await deps.dbModule.runQuery(
       `MATCH (s:RIA_SRC_Source) WHERE s.source_id = '${e(params.sourceId)}'
-       SET s.config_data = '${e(configData)}',
+       SET s.config_data = '${e(configDataJson(envelope))}',
            s.config = '${e(sourceMetaJson)}',
            s.name = '${e(params.sourceName)}',
            s.updated_at = '${e(now)}'${configPathSet}`,
     );
 
-    // Keep the YAML file on disk in sync with the DB record.
-    // The file is the secondary artifact (DB is primary), but it must reflect
-    // the saved values so that re-running via CLI or re-opening the config
-    // drawer shows the correct project_dir / source_name / etc.
-    // Resolved, not stored form — this one is handed to `fs`.
+    // Keep the YAML file on disk in sync with the DB record. The file is the
+    // secondary artifact (DB is primary) and a direct serialization of the
+    // envelope, so re-running via CLI or re-opening the config drawer shows the
+    // saved values. Resolved, not stored form — this one is handed to `fs`.
     const storedYamlPath = params.configPath ?? parseSourceConfigMeta(rows[0].config).configPath;
     const yamlPath = storedYamlPath
       ? resolveWorkspacePath(workspaceRoot || process.cwd(), storedYamlPath)
       : undefined;
     if (yamlPath) {
-      const yamlDoc: Record<string, unknown> = {
-        namespace: params.namespace,
-        source_name: params.sourceName,
-      };
-      if (projectDir) yamlDoc.project_dir = projectDir;
-      if (scanResultDir) yamlDoc.scan_result_dir = scanResultDir;
-      if (needsFile) yamlDoc.needs_file = needsFile;
-      const include = Array.isArray(params.filesInclude) ? params.filesInclude : [];
-      const exclude = Array.isArray(params.filesExclude) ? params.filesExclude : [];
-      if (include.length > 0 || exclude.length > 0) {
-        yamlDoc.files = { include, exclude };
-      }
-      if (params.elements && typeof params.elements === 'object' && Object.keys(params.elements).length > 0) {
-        yamlDoc.elements = params.elements;
-      }
       try {
         fs.mkdirSync(path.dirname(yamlPath), { recursive: true });
-        fs.writeFileSync(yamlPath, stringifyYaml(yamlDoc), 'utf-8');
+        fs.writeFileSync(yamlPath, configYaml(envelope), 'utf-8');
       } catch (err) {
         // YAML write is best-effort — DB record is the primary artifact.
         // Log but do not fail the save operation.
@@ -821,23 +1011,23 @@ export function registerImportChannels(
       } catch { /* ignore */ }
     }
 
-    const conceptRows = await deps.dbModule.runQuery(
-      `MATCH (ci:RIA_UNIV_ConceptInstance)
-       WHERE ci.namespace = $namespace
+    // The target namespace's content (docs/knowledge/persistence/native-namespaces.md);
+    // a target namespace that does not exist (yet) has none.
+    const engineNamespace = namespace ? await findEngineNamespace(deps.dbModule, namespace) : null;
+    const sel = engineNamespace === null ? null : inNamespace(engineNamespace);
+
+    const conceptRows = sel === null ? [] : await deps.dbModule.runQuery(
+      `MATCH (ci:RIA_UNIV_ConceptInstance ${sel})
        RETURN ci.node_id AS nodeId,
               ci.concept AS concept,
               ci.attributes AS attributes`,
-      { namespace },
     );
 
-    const relRows = await deps.dbModule.runQuery(
-      `MATCH (src:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(dst:RIA_UNIV_ConceptInstance)
-       WHERE src.namespace = $namespace
-         AND dst.namespace = $namespace
-         AND (r.relationship STARTS WITH 'contains_' OR r.relationship STARTS WITH 'has_')
+    const relRows = sel === null ? [] : await deps.dbModule.runQuery(
+      `MATCH (src:RIA_UNIV_ConceptInstance ${sel})-[r:RIA_UNIV_INSTANCE_REL]->(dst:RIA_UNIV_ConceptInstance ${sel})
+       WHERE r.relationship STARTS WITH 'contains_' OR r.relationship STARTS WITH 'has_'
        RETURN src.node_id AS srcId,
               dst.node_id AS dstId`,
-      { namespace },
     );
 
     const nodeById = new Map<number, { concept: string; attributes: Record<string, unknown> }>();
@@ -884,6 +1074,7 @@ export function registerImportChannels(
   }, { requiresWorkspace: true, category: 'imports' });
 
   // ── imports.exportConfig ─────────────────────────────────────────────────────
+  // Writes the stored envelope as YAML, unchanged: export is lossless.
   registry.register('imports.exportConfig', async (payload, deps, _ctx) => {
     const { sourceId, outputPath } = payload;
     const rows = await deps.dbModule.runQuery(
@@ -896,31 +1087,9 @@ export function registerImportChannels(
     const { configData } = await ensureSourceConfigData(
       deps.dbModule, sourceId, rows[0],
       `No config_data on source '${sourceId}'. Save config first.`,
-      await currentWorkspaceRoot(deps),
+      await currentWorkspaceRoot(deps), deps.registry,
     );
-    const yamlDoc: Record<string, unknown> = {
-      namespace: configData.namespace,
-      source_name: configData.source_name,
-    };
-
-    if (typeof configData.project_dir === 'string' && configData.project_dir.length > 0) {
-      yamlDoc.project_dir = configData.project_dir;
-    }
-    if (typeof configData.scan_result_dir === 'string' && configData.scan_result_dir.length > 0) {
-      yamlDoc.scan_result_dir = configData.scan_result_dir;
-    }
-
-    const include = Array.isArray(configData.files_include) ? configData.files_include : [];
-    const exclude = Array.isArray(configData.files_exclude) ? configData.files_exclude : [];
-    if (include.length > 0 || exclude.length > 0) {
-      yamlDoc.files = { include, exclude };
-    }
-
-    if (configData.elements && typeof configData.elements === 'object' && Object.keys(configData.elements).length > 0) {
-      yamlDoc.elements = configData.elements;
-    }
-
-    const yamlContent = stringifyYaml(yamlDoc);
+    const yamlContent = configYaml(configData);
 
     let writePath: string;
     if (outputPath) {
@@ -945,14 +1114,20 @@ export function registerImportChannels(
   }, { requiresWorkspace: true, category: 'imports' });
 
   // ── imports.importConfig ─────────────────────────────────────────────────────
+  // Reads an envelope YAML file, or a flat legacy one, into the source. A file
+  // for another importer or bound version, or one with
+  // malformed property values is refused with field-level messages.
   registry.register('imports.importConfig', async (payload, deps, _ctx) => {
     const { sourceId, filePath } = payload;
     const rows = await deps.dbModule.runQuery(
-      `MATCH (s:RIA_SRC_Source) WHERE s.source_id = $sourceId RETURN s.source_type AS sourceType, s.config AS config`,
+      `MATCH (s:RIA_SRC_Source) WHERE s.source_id = $sourceId
+       RETURN s.source_type AS sourceType, s.config AS config, s.config_data AS configData,
+              s.target_namespace AS namespace, s.name AS name`,
       { sourceId },
     );
     if (!rows.length) throw new Error(`No source found: ${sourceId}`);
     const sourceType = String(rows[0].sourceType ?? '');
+    const binding = bindingForStoredConfig(deps.registry, sourceType, rows[0].configData);
 
     if (!fs.existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
     let raw: string;
@@ -963,40 +1138,22 @@ export function registerImportChannels(
       throw new Error(`Cannot read file ${filePath}: ${message}`);
     }
 
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = parseYaml(raw) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== 'object') throw new Error('YAML did not parse to an object');
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new Error(`Failed to parse YAML: ${message}`);
-    }
-
-    const files = (parsed.files ?? {}) as { include?: unknown[]; exclude?: unknown[] };
-    const configData = JSON.stringify({
-      namespace: parsed.namespace ?? '',
-      source_name: parsed.source_name ?? '',
-      sourceType,
-      project_dir: parsed.project_dir ?? '',
-      scan_result_dir: parsed.scan_result_dir ?? undefined,
-      needs_file: typeof parsed.needs_file === 'string' && parsed.needs_file.trim().length > 0
-        ? parsed.needs_file
-        : undefined,
-      files_include: Array.isArray(files.include) ? files.include.map(String) : [],
-      files_exclude: Array.isArray(files.exclude) ? files.exclude.map(String) : [],
-      elements: (parsed.elements && typeof parsed.elements === 'object') ? parsed.elements : {},
-    });
+    const envelope = parseImportedConfigYaml(raw, binding, {
+      namespace: String(rows[0].namespace ?? ''),
+      sourceName: String(rows[0].name ?? ''),
+    }, deps.registry);
 
     const storedConfigPath = toStoredConfigPath(await currentWorkspaceRoot(deps), filePath);
     const sourceMetaJson = serializeSourceConfigMeta(rows[0].config, {
       configPath: storedConfigPath,
       configDirty: true,
+      propertySchema: binding.schema,
     });
 
     const now = new Date().toISOString();
     await deps.dbModule.runQuery(
       `MATCH (s:RIA_SRC_Source) WHERE s.source_id = '${e(sourceId)}'
-       SET s.config_data = '${e(configData)}',
+       SET s.config_data = '${e(configDataJson(envelope))}',
            s.config = '${e(sourceMetaJson)}',
            s.config_path = '${e(storedConfigPath)}',
            s.updated_at = '${e(now)}'`,
@@ -1024,9 +1181,11 @@ export function registerImportChannels(
 
   // ── Active import channels ────────────────────────────────────────────────────
 
-  registry.register('imports.getActiveImport', async (_payload, _deps, ctx) => {
+  registry.register('imports.getActiveImport', async (_payload, deps, ctx) => {
     const sourceId = ctx.getActiveImportSourceId();
-    return sourceId ? { sourceId } : null;
+    if (!sourceId) return null;
+    const written = activeImportWritten(deps.dbModule, sourceId);
+    return written ? { sourceId, written } : { sourceId };
   }, { requiresWorkspace: true, category: 'imports' });
 
   registry.register('imports.runFromSource', async (payload, deps, ctx) => {
@@ -1054,42 +1213,38 @@ export function registerImportChannels(
         sourceId,
         rows[0],
         `No config_data on source '${sourceId}'. Re-provision or use 'config import'.`,
-        workingDir,
+        workingDir, deps.registry,
       );
       if (!deps.orchestration) throw new Error('Import orchestration not configured');
 
-      const sourceType = String(rows[0]['s.source_type'] ?? configData.sourceType ?? '');
-      const defaultInclude = sourceType === 'arxml_file' || sourceType === 'arxml' ? ['**/*.arxml'] : [];
-
+      // The stored envelope, as is: the orchestration migrates it and applies
+      // the schema defaults (plan WP3).
+      // Refresh git provenance from the working tree being imported once the
+      // run is published. A plain run reads whatever is checked out, so any
+      // branch/commit recorded by an earlier branch-based run is then wrong
+      // and must not be left in place. A run awaiting confirmation (plan
+      // WP13) records it when the user confirms; a discarded one never does.
+      //
+      // The working tree is read before the run and the provenance is written
+      // inside the publication, before its snapshot is persisted, so the
+      // publication's store includes it and no second store is needed.
+      const configuredProjectDir = stringProperty(configData, 'project_dir') ?? '';
+      const provenance = await resolveWorkingTreeProvenance(
+        deps,
+        configuredProjectDir ? resolveWorkspacePath(workingDir, configuredProjectDir) : '',
+      );
       const result = await deps.orchestration.runImport({
         configPath: configPath ?? '',
         workingDir,
         triggeredBy: 'gui',
-        configData: {
-          namespace:       String(configData.namespace ?? ''),
-          source_name:     String(configData.source_name ?? ''),
-          project_dir:     typeof configData.project_dir === 'string' ? configData.project_dir : '',
-          scan_result_dir: typeof configData.scan_result_dir === 'string' ? configData.scan_result_dir : undefined,
-          needs_file:      typeof configData.needs_file === 'string' ? configData.needs_file : undefined,
-          files_include:   Array.isArray(configData.files_include) ? configData.files_include.map(String) : defaultInclude,
-          files_exclude:   Array.isArray(configData.files_exclude) ? configData.files_exclude.map(String) : [],
-          elements:        (configData.elements && typeof configData.elements === 'object') ? configData.elements as Record<string, boolean> : {},
-          sourceType,
-        },
+        configData,
+      }, {
+        beforePersist: (db) => recordGitImportProvenance(
+          db, sourceId, provenance.branch, provenance.commitId, workingDir, rows[0]['s.config'],
+        ),
       });
       if (!result.ok) throw new Error(result.error);
-
-      // Refresh git provenance from the working tree we just imported. A plain
-      // run reads whatever is checked out, so any branch/commit recorded by an
-      // earlier branch-based run is now wrong and must not be left in place.
-      const configuredProjectDir = typeof configData.project_dir === 'string' ? configData.project_dir : '';
-      await recordWorkingTreeProvenance(
-        deps,
-        sourceId,
-        configuredProjectDir ? resolveWorkspacePath(workingDir, configuredProjectDir) : '',
-        workingDir,
-        rows[0]['s.config'],
-      );
+      await afterImportPersisted(deps, workingDir, result.data);
 
       return result.data;
     } finally {
@@ -1175,19 +1330,16 @@ export function registerImportChannels(
       );
       if (!rows.length) throw new Error(`No source found: ${sourceId}`);
 
-      const { configData, configPath } = await ensureSourceConfigData(
+      const { configData, configPath, binding } = await ensureSourceConfigData(
         deps.dbModule, sourceId, rows[0],
         `No config_data on source '${sourceId}'. Re-provision or use 'config import'.`,
-        workingDir,
+        workingDir, deps.registry,
       );
       if (!deps.orchestration) throw new Error('Import orchestration not configured');
       if (!deps.gitService) throw new Error('Git service not available');
 
-      const sourceType = String(rows[0]['s.source_type'] ?? configData.sourceType ?? '');
-      const defaultInclude = sourceType === 'arxml_file' || sourceType === 'arxml' ? ['**/*.arxml'] : [];
-
       const { overriddenConfigData, checkedOutTempDir, gitRoot } = await checkoutSourceToRef(
-        deps.gitService, ref, configData, sourceType, defaultInclude, workingDir,
+        deps.gitService, ref, configData, binding, workingDir,
       );
       tempDir = checkedOutTempDir;
 
@@ -1198,6 +1350,9 @@ export function registerImportChannels(
         resolvedCommitId = commitResult.data.hash;
       }
 
+      // Provenance is recorded once the run is published: right away, or when
+      // the user confirms a run whose importer was disabled while it ran
+      // (plan WP13).
       const result = await deps.orchestration.runImport({
         configPath: configPath ?? '',
         workingDir,
@@ -1207,21 +1362,23 @@ export function registerImportChannels(
         // directory and must NOT be persisted to the source's config_data in
         // the DB. The canonical project_dir (already stored) must be preserved.
         preserveStoredConfigData: true,
+      }, {
+        // Inside the publication, before its snapshot is persisted (see
+        // imports.runFromSource).
+        beforePersist: (db) => recordGitImportProvenance(
+          db, sourceId, ref, resolvedCommitId, workingDir, rows[0]['s.config'],
+        ),
+        afterPublish: async () => {
+          const logger = deps.loggers.workspace(workingDir);
+          try {
+            logger.info('Import completed from git ref', { sourceId, branch: ref, commitId: resolvedCommitId });
+          } finally {
+            logger.close();
+          }
+        },
       });
       if (!result.ok) throw new Error(result.error);
-
-      // Log and record provenance after a successful import
-      const logger = deps.loggers.workspace(workingDir);
-      logger.info('Import completed from git ref', {
-        sourceId,
-        branch: ref,
-        commitId: resolvedCommitId,
-        namespace: result.data.namespace,
-      });
-
-      await recordGitImportProvenance(
-        deps.dbModule, sourceId, ref, resolvedCommitId, workingDir, rows[0]['s.config'],
-      );
+      await afterImportPersisted(deps, workingDir, result.data);
 
       return result.data;
     } finally {
@@ -1264,15 +1421,15 @@ export function registerImportChannels(
 
     if (!deps.gitService) throw new Error('Git service not available');
 
-    const { configData, configPath } = await ensureSourceConfigData(
+    const { configData, configPath, binding } = await ensureSourceConfigData(
       deps.dbModule, sourceId, rows[0],
       `No config_data on source '${sourceId}'. Re-provision or use 'config import'.`,
-      workingDir,
+      workingDir, deps.registry,
     );
 
     // Discover the repo root via the source's project_dir, resolved to an
     // absolute path first (config values may be workspace-relative).
-    const configuredProjectDir = typeof configData.project_dir === 'string' ? configData.project_dir : '';
+    const configuredProjectDir = stringProperty(configData, 'project_dir') ?? '';
     if (!configuredProjectDir) throw new Error(`Source '${sourceId}' has no project_dir configured.`);
     const projectDir = resolveWorkspacePath(workingDir, configuredProjectDir);
 
@@ -1289,26 +1446,40 @@ export function registerImportChannels(
     }
     const latestCommitId = latestCommitResult.data.hash;
 
-    // If already up to date, return early
+    // A previous attempt may have advanced the DB provenance before its store failed.
+    // The equality fast path also has to confirm the portable snapshot.
+    const persistUpdate = async () => {
+      const persistor = deps.persistorService ?? createPersistorService(deps.dbModule, deps.loggers.workspace(workingDir));
+      requireCompleteStore(await persistor.store({ workingDir }));
+    };
     if (lastCommitId && lastCommitId === latestCommitId) {
+      await persistUpdate();
       return { upToDate: true as const, branch: lastBranch, latestCommitId };
     }
 
     // New commit available — run import into a temp namespace to preserve
     // original data if the import fails. On success, auto-apply all changes.
+    // The temp namespace carries a reserved name (plan WP10), so no listing,
+    // search, view, check or snapshot export sees it.
     const logger = deps.loggers.workspace(workingDir);
     ctx.setActiveImportSourceId(sourceId);
-    const originalNamespace = String(configData.namespace ?? '');
+    const originalNamespace = configData.core.namespace;
     if (!originalNamespace) throw new Error('Source config has no target namespace');
     const suffix = crypto.randomBytes(4).toString('hex');
-    const tempNamespace = `${originalNamespace}__upd_${suffix}`;
+    const tempNamespace = reservedNamespaceName('update', suffix);
+    // The scratch namespace is held for the whole update (plan WP13), so an
+    // explicit cleanup cannot delete it between the import and the merge.
+    const scratchHold = holdActiveRun(deps.dbModule, {
+      namespace: tempNamespace,
+      target: originalNamespace,
+      importerId: binding.importer.id,
+      version: binding.importer.version,
+      phase: 'running',
+    });
     let tempDir: string | undefined;
     try {
-      const sourceType = String(rows[0]['s.source_type'] ?? configData.sourceType ?? '');
-      const defaultInclude = sourceType === 'arxml_file' || sourceType === 'arxml' ? ['**/*.arxml'] : [];
-
       const { overriddenConfigData, checkedOutTempDir } = await checkoutSourceToRef(
-        deps.gitService, lastBranch, configData, sourceType, defaultInclude, workingDir,
+        deps.gitService, lastBranch, configData, binding, workingDir,
       );
       tempDir = checkedOutTempDir;
 
@@ -1324,21 +1495,19 @@ export function registerImportChannels(
         workingDir,
         triggeredBy: 'gui',
         namespaceRole: 'supervised_update_temp',
-        configData: { ...overriddenConfigData, namespace: tempNamespace },
+        configData: { ...overriddenConfigData, core: { ...overriddenConfigData.core, namespace: tempNamespace } },
         preserveStoredConfigData: true,
+        // The scratch content is diffed against and merged into the original
+        // namespace, so it is written in the original's metamodel (name,
+        // version and schema identity).
+        metamodelOf: originalNamespace,
       });
       if (!result.ok) {
         logger.error('imports.updateFromImportedBranch: importer failed — original data preserved', {
           error: result.error, tempNamespace,
         });
         // Best-effort cleanup of the failed temp namespace + source record
-        try { await deleteNamespace(tempNamespace, deps.dbModule); } catch { /* best-effort */ }
-        try {
-          await deps.dbModule.runQuery(
-            `MATCH (s:RIA_SRC_Source) WHERE s.target_namespace = $ns DETACH DELETE s`,
-            { ns: tempNamespace },
-          );
-        } catch { /* best-effort */ }
+        await discardScratchNamespace(deps.dbModule, tempNamespace);
         throw new Error(result.error);
       }
       logger.info('imports.updateFromImportedBranch: import into temp namespace complete', {
@@ -1360,13 +1529,7 @@ export function registerImportChannels(
         logger.error('imports.updateFromImportedBranch: diff failed — cleaning up temp', {
           tempNamespace, error: String(diffErr),
         });
-        try { await deleteNamespace(tempNamespace, deps.dbModule); } catch { /* best-effort */ }
-        try {
-          await deps.dbModule.runQuery(
-            `MATCH (s:RIA_SRC_Source) WHERE s.target_namespace = $ns DETACH DELETE s`,
-            { ns: tempNamespace },
-          );
-        } catch { /* best-effort */ }
+        await discardScratchNamespace(deps.dbModule, tempNamespace);
         throw diffErr;
       }
       // Cross-NS counts are always 0 here by construction — this flow passes
@@ -1396,13 +1559,7 @@ export function registerImportChannels(
         logger.error('imports.updateFromImportedBranch: merge apply failed', {
           error: String(mergeErr),
         });
-        try { await deleteNamespace(tempNamespace, deps.dbModule); } catch { /* best-effort */ }
-        try {
-          await deps.dbModule.runQuery(
-            `MATCH (s:RIA_SRC_Source) WHERE s.target_namespace = $ns DETACH DELETE s`,
-            { ns: tempNamespace },
-          );
-        } catch { /* best-effort */ }
+        await discardScratchNamespace(deps.dbModule, tempNamespace);
         throw mergeErr;
       }
       logger.info('imports.updateFromImportedBranch: merge applied', {
@@ -1410,18 +1567,13 @@ export function registerImportChannels(
       });
 
       // Step 4: Clean up temp namespace
-      try { await deleteNamespace(tempNamespace, deps.dbModule); } catch { /* best-effort */ }
-      try {
-        await deps.dbModule.runQuery(
-          `MATCH (s:RIA_SRC_Source) WHERE s.target_namespace = $ns DETACH DELETE s`,
-          { ns: tempNamespace },
-        );
-      } catch { /* best-effort */ }
+      await discardScratchNamespace(deps.dbModule, tempNamespace);
 
       // Step 5: Record provenance
       await recordGitImportProvenance(
         deps.dbModule, sourceId, lastBranch, latestCommitId, workingDir, rows[0]['s.config'],
       );
+      await persistUpdate();
       logger.info('imports.updateFromImportedBranch: complete', {
         sourceId, branch: lastBranch, commitId: latestCommitId, previousCommitId: lastCommitId,
       });
@@ -1434,6 +1586,7 @@ export function registerImportChannels(
         runSummary: result.data,
       };
     } finally {
+      scratchHold.release();
       ctx.setActiveImportSourceId(null);
       if (tempDir) {
         try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best-effort */ }

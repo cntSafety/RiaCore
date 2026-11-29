@@ -22,6 +22,7 @@
  * git-friendly JSON files in `{workingDir}/ria-data/`.
  */
 
+import { scopedDbModule } from '../db/exclusive-scope.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { IDbModule } from '../db/db-module.js';
@@ -33,6 +34,7 @@ import { replaceNodeIdsWithStableIds, resolveStableIdFromMeta } from './stable-i
 import { computeNamespaceHashFromFileContents, computeUniverseFileHash } from './hash-computer.js';
 import { sanitizeDirectoryName, detectDirectoryConflicts } from './sanitize-directory.js';
 import type {
+  ScopedStoreParams,
   PersistorStoreParams,
   StoreResult,
   Manifest,
@@ -50,6 +52,26 @@ import { e, exportLayer, loadAttributeMetadata, writeFileAtomic } from './persis
 import { sortConceptInstances, sortRelationshipInstances } from './persistor-sort.js';
 import { computeMetaHash, computeNamespaceHashFromFiles } from './persistor.js';
 import { originFromManifest, writeSnapshotOrigin } from './snapshot-origin.js';
+import { checkDiskReserve, describeDiskShortfall, isDiskFullError } from '../infra/disk-space.js';
+import { notReservedNamespace } from '../namespaces/reserved-namespaces.js';
+import { inNamespace, isEngineNamespaceId } from '../namespaces/engine-namespaces.js';
+import { prepareCategorySnapshots, emptyCategorySnapshot, categorySnapshotRecordCount } from './category-links.js';
+
+/**
+ * The engine namespace of a namespace row the store is about to export. A row
+ * without a valid pointer violates invariant I1 of
+ * docs/knowledge/persistence/native-namespaces.md; exporting it as empty would
+ * overwrite the namespace's files with nothing, so the store fails instead.
+ */
+function storedEngineNamespace(ns: { name: string; engine_namespace: unknown }): string {
+  if (!isEngineNamespaceId(ns.engine_namespace)) {
+    throw new Error(
+      `Cannot store namespace '${ns.name}': its database row does not point to the namespace's content ` +
+      `(missing engine namespace). The database is inconsistent; reload the workspace from ria-data.`,
+    );
+  }
+  return ns.engine_namespace;
+}
 
 /**
  * Universe-layer file paths, relative to the ria-data export directory. Shared
@@ -242,6 +264,7 @@ function reportPlanOmissions(
 async function queryConnectionRows(dbModule: IDbModule): Promise<Record<string, unknown>[]> {
   return dbModule.runQuery(
     `MATCH (src:RIA_UNIV_Namespace)-[:RIA_UNIV_NamespaceConnection]->(dst:RIA_UNIV_Namespace)
+     WHERE ${notReservedNamespace('src.name')} AND ${notReservedNamespace('dst.name')}
      RETURN src.name AS src_name, dst.name AS dst_name
      ORDER BY src_name, dst_name`
   );
@@ -281,6 +304,7 @@ async function queryViewRows(dbModule: IDbModule): Promise<Record<string, unknow
 async function queryViewSourceRows(dbModule: IDbModule): Promise<Record<string, unknown>[]> {
   return dbModule.runQuery(
     `MATCH (v:RIA_UNIV_View)-[:RIA_UNIV_VIEW_SOURCE]->(ns:RIA_UNIV_Namespace)
+     WHERE ${notReservedNamespace('ns.name')}
      RETURN v.name AS src_name, ns.name AS dst_name
      ORDER BY src_name, dst_name`
   );
@@ -458,13 +482,40 @@ async function storeUniverseOnly(
 const storeChains = new Map<string, Promise<unknown>>();
 
 export function store(
-  params: PersistorStoreParams,
+  params: ScopedStoreParams,
   dbModule: IDbModule,
   logger: ImportLogger,
 ): Promise<StoreResult> {
-  const key = path.resolve(params.workingDir);
+  return runInStoreChain(params.workingDir, () => storeInChain(params, dbModule, logger));
+}
+
+/**
+ * Run `fn` in the workspace's store serialization chain: after every store
+ * queued before it, and before every store queued after it. Publication
+ * (importer plug-in plan WP12) holds the chain across its exclusive DB scope,
+ * so no store can wait on the DB lock while the publication waits on the
+ * store; inside, it persists with {@link storeInChain}.
+ */
+export function runInStoreChain<T>(workingDir: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(workingDir);
   const prior = storeChains.get(key) ?? Promise.resolve();
-  const run = prior.then(async () => {
+  const run = prior.then(fn);
+  // Keep the chain alive regardless of this run's outcome so a failed store
+  // never wedges subsequent stores for the same workspace.
+  storeChains.set(key, run.then(() => undefined, () => undefined));
+  return run;
+}
+
+/**
+ * One store, for a caller that already holds the workspace's store chain
+ * ({@link runInStoreChain}); `store` is this body queued in the chain.
+ */
+export async function storeInChain(
+  params: ScopedStoreParams,
+  dbModule: IDbModule,
+  logger: ImportLogger,
+): Promise<StoreResult> {
+  {
     // ── Write fence ──────────────────────────
     // Refuse to write when ria-data/ no longer matches the snapshot the DB was
     // loaded from — a git checkout, a pull on the same branch, a reset, a stash
@@ -477,13 +528,30 @@ export function store(
     // between "verified" and "written".
     assertNoSnapshotDrift(params.workingDir, params.allowSnapshotMismatch, logger);
 
+    // Publication and recovery also call storeInChain directly. Saving remains
+    // allowed below the import reserve so the remaining space can preserve work.
+    const disk = await checkDiskReserve(params.workingDir);
+    if (!disk.ok) logger.warn(`Low disk space before store: ${describeDiskShortfall(disk)}. Free up disk space soon.`);
+
     // Opened AFTER the fence and closed only once the baseline has been
     // re-stamped, so the drift REPORT cannot describe this store's own writes as
     // an external change. See `beginStoreWindow` for why the fence itself is
     // deliberately left outside the window.
     const closeStoreWindow = beginStoreWindow(params.workingDir);
     try {
-      const result = await storeImpl(params, dbModule, logger);
+      let result: StoreResult;
+      try {
+        // The shared edge table and the namespace hashes must describe the same
+        // generation. A DB mutation between their queries could otherwise leave
+        // an acknowledged snapshot that fails its own integrity check on load.
+        result = dbModule.runExclusive
+          ? await dbModule.runExclusive(scope => storeImpl(params, scopedDbModule(dbModule, scope), logger))
+          : await storeImpl(params, dbModule, logger);
+      } catch (err) {
+        if (!isDiskFullError(err)) throw err;
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(`Saving the workspace failed because the disk is full (${message}). Free up disk space and save again.`, { cause: err });
+      }
 
       // The files on disk are now exactly what we just wrote, so they become the
       // new baseline. Doing this here rather than in the dispatch handler covers
@@ -500,7 +568,7 @@ export function store(
       // as file drift. Clear it only after export succeeds, inside this queue, so
       // the next save can proceed. A scoped store may leave disputed domains
       // untouched and must not dismiss their decision.
-      if (params.allowSnapshotMismatch && params.namespace === undefined && params.scope === undefined) {
+      if (params.allowSnapshotMismatch && params.namespace === undefined && params.namespaces === undefined && params.scope === undefined) {
         setPendingSyncDecision(params.workingDir, null);
       }
       return result;
@@ -511,15 +579,11 @@ export function store(
       // divergence the user has to resolve.
       closeStoreWindow();
     }
-  });
-  // Keep the chain alive regardless of this run's outcome so a failed store
-  // never wedges subsequent stores for the same workspace.
-  storeChains.set(key, run.then(() => undefined, () => undefined));
-  return run;
+  }
 }
 
 async function storeImpl(
-  params: PersistorStoreParams,
+  params: ScopedStoreParams,
   dbModule: IDbModule,
   logger: ImportLogger,
 ): Promise<StoreResult> {
@@ -550,9 +614,6 @@ async function storeImpl(
   const exportedAt = new Date().toISOString();
   const exportDir = path.join(params.workingDir, 'ria-data');
 
-  // Step 1: Ensure export directory exists
-  fs.mkdirSync(exportDir, { recursive: true });
-
   // Step 1a: Ensure .gitattributes enforces LF line endings for ria-data/ files.
   // This prevents cross-platform line-ending noise when the persistor (which always
   // writes LF) runs on Windows where core.autocrlf may be true.
@@ -571,7 +632,6 @@ async function storeImpl(
   ].join('\n');
   let gitattributesChanged = false;
   if (!fs.existsSync(gitattributesPath) || fs.readFileSync(gitattributesPath, 'utf-8') !== gitattributesContent) {
-    fs.writeFileSync(gitattributesPath, gitattributesContent, 'utf-8');
     gitattributesChanged = true;
   }
 
@@ -636,12 +696,15 @@ async function storeImpl(
 
   // Step 2: Query all namespaces (including their stored content_hash)
   const nsRows = await dbModule.runQuery(
+    // Reserved namespaces (plan WP10) are never snapshot content.
     `MATCH (ns:RIA_UNIV_Namespace)
+     WHERE ${notReservedNamespace('ns.name')}
      RETURN ns.name AS name,
             ns.metamodel AS metamodel,
             ns.namespace_role AS namespace_role,
             ns.namespace_owning_application AS namespace_owning_application,
-            ns.content_hash AS content_hash
+            ns.content_hash AS content_hash,
+            ns.engine_namespace AS engine_namespace
      ORDER BY ns.name`
   );
   const allNamespaces = nsRows.map(r => ({
@@ -650,6 +713,10 @@ async function storeImpl(
     namespace_role: String(r.namespace_role ?? ''),
     namespace_owning_application: String(r.namespace_owning_application ?? ''),
     content_hash: String(r.content_hash ?? ''),
+    // Database-local pointer to the namespace's content
+    // (docs/knowledge/persistence/native-namespaces.md). Used only to select
+    // content below; it never reaches a file, the manifest or a hash.
+    engine_namespace: r.engine_namespace,
   }));
 
   // An epoch change must rewrite EVERY namespace hash, so a scoped store is
@@ -660,25 +727,57 @@ async function storeImpl(
   // untouched namespaces corrupt and the workspace opens read-only with Save
   // blocked. Auto-save issues namespace-scoped stores, so that is the ordinary
   // path after a bump, not an edge case.
-  const scopeNamespace =
-    epochMismatch && params.namespace !== undefined ? undefined : params.namespace;
-  if (scopeNamespace === undefined && params.namespace !== undefined) {
+  // The requested scope: `params.namespace`, or the internal multi-namespace
+  // scope a publication uses (see ScopedStoreParams.namespaces).
+  const requestedScope: string[] | undefined =
+    params.namespaces !== undefined
+      ? [...new Set([...params.namespaces, ...(params.namespace !== undefined ? [params.namespace] : [])])]
+      : params.namespace !== undefined ? [params.namespace] : undefined;
+  // The multi-namespace scope replaces what was a full store, so it also needs
+  // a readable manifest to carry the other namespaces' entries over; without
+  // one it is a full store, as before.
+  let manifestReadable = false;
+  if (params.namespaces !== undefined && fs.existsSync(existingManifestPath)) {
+    try {
+      JSON.parse(fs.readFileSync(existingManifestPath, 'utf-8'));
+      manifestReadable = true;
+    } catch { /* promoted below */ }
+  }
+  const promoteMulti = params.namespaces !== undefined && !manifestReadable;
+  const scope: ReadonlySet<string> | undefined =
+    (epochMismatch || promoteMulti) && requestedScope !== undefined ? undefined
+      : requestedScope !== undefined ? new Set(requestedScope) : undefined;
+  if (scope === undefined && requestedScope !== undefined) {
     logger.info(
-      `scoped store promoted to a full export: the manifest was written in a ` +
-      `different hash epoch, so every namespace hash must be rewritten ` +
-      `(requested: ${params.namespace})`
+      `scoped store promoted to a full export: ${promoteMulti && !epochMismatch
+        ? 'there is no readable manifest to keep the other namespaces\' entries from'
+        : 'the manifest was written in a different hash epoch, so every namespace hash must be rewritten'} ` +
+      `(requested: ${requestedScope.join(', ')})`
     );
   }
+  const scopeLabel = scope ? [...scope].join(', ') : '';
 
-  // When a specific namespace is requested, filter to only that namespace.
+  // When specific namespaces are requested, filter to only those namespaces.
   // The full allNamespaces list is still needed for manifest metadata.
-  const namespaces = scopeNamespace
-    ? allNamespaces.filter(ns => ns.name === scopeNamespace)
+  const namespaces = scope
+    ? allNamespaces.filter(ns => scope.has(ns.name))
     : allNamespaces;
 
-  const scopedStore = scopeNamespace !== undefined;
+  const scopedStore = scope !== undefined;
+  const inScope = (name: string): boolean => scope?.has(name) ?? true;
 
-  logger.info(`store started — ${namespaces.length} namespace(s) to export (${allNamespaces.length} total in DB)${scopedStore ? ` [scoped to: ${scopeNamespace}]` : ''}`);
+  // Determine the real export scope, including epoch promotion, before category
+  // preflight. An unrelated invalid namespace must not block a scoped store.
+  const { nodeKeyAttrs, edgeKeyAttrs } = await loadAttributeMetadata(dbModule);
+  const categorySnapshots = await prepareCategorySnapshots(dbModule, {
+    namespaces: scopedStore ? new Set(namespaces.map(ns => ns.name)) : undefined,
+    nodeKeyAttrs,
+  });
+  // No file changes precede identity validation, including bootstrap metadata.
+  fs.mkdirSync(exportDir, { recursive: true });
+  if (gitattributesChanged) fs.writeFileSync(gitattributesPath, gitattributesContent, 'utf-8');
+
+  logger.info(`store started — ${namespaces.length} namespace(s) to export (${allNamespaces.length} total in DB)${scopedStore ? ` [scoped to: ${scopeLabel}]` : ''}`);
 
   // Step 2b: Compute sanitized directory names and detect conflicts
   const nsDirMap = new Map<string, string>();
@@ -688,9 +787,6 @@ async function storeImpl(
   detectDirectoryConflicts(
     allNamespaces.map(ns => ({ name: ns.name, directory: nsDirMap.get(ns.name)! }))
   );
-
-  // Step 2c: Pre-load attribute metadata for sort order
-  const { nodeKeyAttrs, edgeKeyAttrs } = await loadAttributeMetadata(dbModule);
 
   // Step 2d: Pre-load all metamodel versions (small table, needed for manifest
   // regardless of which namespaces are skipped)
@@ -721,19 +817,19 @@ async function storeImpl(
       const existingManifest = JSON.parse(fs.readFileSync(existingManifestPath, 'utf-8')) as Partial<Manifest>;
       const existingHashes = existingManifest.namespace_hashes ?? {};
       for (const [ns, hash] of Object.entries(existingHashes)) {
-        if (ns !== scopeNamespace) {
+        if (!inScope(ns)) {
           namespaceHashes[ns] = hash;
         }
       }
       // Seed file_inventory for all entries that belong to other namespaces.
-      // Entries for the targeted namespace and shared layers (meta/,
+      // Entries for the targeted namespaces and shared layers (meta/,
       // sourcemaster/, cross_namespace/) are excluded — they will be
       // rewritten by this store run.
       const existingInventory = existingManifest.file_inventory ?? {};
-      const targetDirPrefix = (nsDirMap.get(scopeNamespace ?? '') ?? scopeNamespace ?? '') + '/';
+      const targetDirPrefixes = [...scope!].map(name => (nsDirMap.get(name) ?? name) + '/');
       const sharedPrefixes = ['meta/', 'sourcemaster/', 'cross_namespace/'];
       for (const [filePath, count] of Object.entries(existingInventory)) {
-        const isTargetNs = filePath.startsWith(targetDirPrefix);
+        const isTargetNs = targetDirPrefixes.some(p => filePath.startsWith(p));
         const isShared = sharedPrefixes.some(p => filePath.startsWith(p));
         if (!isTargetNs && !isShared) {
           fileInventory[filePath] = count;
@@ -795,13 +891,13 @@ async function storeImpl(
     try {
       for (const edge of parseTable(fs.readFileSync(crossNsFilePath, 'utf-8'))) {
         const source = String(edge.source_namespace ?? '');
-        if (source && source !== scopeNamespace) crossNsSourceNamespaces.add(source);
+        if (source && !inScope(source)) crossNsSourceNamespaces.add(source);
       }
     } catch {
       // The DB will replace the damaged file. Since its previous sources cannot
       // be determined, refresh every non-targeted hash after the replacement.
       for (const ns of allNamespaces) {
-        if (ns.name !== scopeNamespace) crossNsSourceNamespaces.add(ns.name);
+        if (!inScope(ns.name)) crossNsSourceNamespaces.add(ns.name);
       }
     }
   }
@@ -833,6 +929,7 @@ async function storeImpl(
   fs.mkdirSync(universeDir, { recursive: true });
   const connectionRows = await dbModule.runQuery(
     `MATCH (src:RIA_UNIV_Namespace)-[:RIA_UNIV_NamespaceConnection]->(dst:RIA_UNIV_Namespace)
+     WHERE ${notReservedNamespace('src.name')} AND ${notReservedNamespace('dst.name')}
      RETURN src.name AS src_name, dst.name AS dst_name
      ORDER BY src_name, dst_name`
   );
@@ -908,25 +1005,34 @@ async function storeImpl(
     const namespace = ns.name;
     const dirName = nsDirMap.get(namespace)!;
     const nsDir = path.join(exportDir, dirName);
+    const categorySnapshot = categorySnapshots.get(namespace) ?? emptyCategorySnapshot();
 
+    // Content is read from the namespace's engine namespace. The serialized
+    // `namespace` field is the RiaCore name this loop already knows, returned
+    // as a parameter: the rows carry no namespace column, and files and hashes
+    // stay byte-identical to the attribute layout's.
+    const sel = inNamespace(storedEngineNamespace(ns));
     const conceptInstances = await dbModule.runQuery(
-      `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $namespace
-       RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept,
+      `MATCH (ci:RIA_UNIV_ConceptInstance ${sel})
+       RETURN ci.node_id AS node_id, $namespace AS namespace, ci.concept AS concept,
               ci.metamodel AS metamodel, ci.attributes AS attributes
        ORDER BY ci.node_id`,
       { namespace }
     );
 
     const relationshipInstances = await dbModule.runQuery(
-      `MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE ri.namespace = $namespace
-       RETURN ri.namespace AS namespace, ri.relationship AS relationship,
+      `MATCH (ri:RIA_UNIV_RelationshipInstance ${sel})
+       RETURN $namespace AS namespace, ri.relationship AS relationship,
               ri.metamodel AS metamodel, ri.source_node_id AS source_node_id,
               ri.target_node_id AS target_node_id, ri.attributes AS attributes`,
       { namespace }
     );
 
     const crossNsEdgesAsSource = await dbModule.runQuery(
+      // A link into a reserved generation (the retired one, while a
+      // publication is completing) is not snapshot content (plan WP12).
       `MATCH (x:RIA_UNIV_CrossNSRelationshipInstance) WHERE x.source_namespace = $namespace
+         AND ${notReservedNamespace('x.target_namespace')}
        RETURN x.source_namespace AS source_namespace,
               x.target_namespace AS target_namespace, x.metamodel AS metamodel,
               x.relationship AS relationship, x.source_node_id AS source_node_id,
@@ -996,6 +1102,7 @@ async function storeImpl(
         fileName: `${f.relType}.json`,
         content: f.content,
       })),
+      categoryFiles: categorySnapshot.files,
       crossNsEdgesAsSource,
     });
 
@@ -1045,6 +1152,11 @@ async function storeImpl(
         }
       }
     }
+    if (allFilesIntact) {
+      const categoryDirectory = path.join(nsDir, 'categories');
+      const actual = fs.existsSync(categoryDirectory) ? fs.readdirSync(categoryDirectory).filter(name => name.endsWith('.json')) : [];
+      allFilesIntact = actual.length === categorySnapshot.files.length && categorySnapshot.files.every(file => actual.includes(file.fileName));
+    }
 
     if (!forceFullReExport && ns.content_hash === hash && allFilesIntact) {
       // Final guard: verify the on-disk files actually match the DB content.
@@ -1087,6 +1199,9 @@ async function storeImpl(
           for (const f of plan.relationshipFiles) {
             fileInventory[`${dirName}/relationships/${f.relType}.json`] = f.count;
           }
+          for (const file of categorySnapshot.files) {
+            fileInventory[`${dirName}/categories/${file.fileName}`] = categorySnapshotRecordCount(categorySnapshot, file.fileName);
+          }
 
           // Converge a workspace written by an older store even though its
           // content is unchanged — a skipped namespace would
@@ -1105,8 +1220,10 @@ async function storeImpl(
     // re-serialize a file.
     const conceptsDir = path.join(nsDir, 'concepts');
     const relationshipsDir = path.join(nsDir, 'relationships');
+    const categoriesDir = path.join(nsDir, 'categories');
     fs.mkdirSync(conceptsDir, { recursive: true });
     fs.mkdirSync(relationshipsDir, { recursive: true });
+    fs.mkdirSync(categoriesDir, { recursive: true });
 
     // Remove stale concept/relationship JSON files from a previous store.
     // If a concept type or relationship type no longer has instances in the DB
@@ -1133,6 +1250,10 @@ async function storeImpl(
         logger.debug(`${namespace}: removed stale relationship file ${file}`);
       }
     }
+    const activeCategoryFiles = new Set(categorySnapshot.files.map(file => file.fileName));
+    for (const file of fs.readdirSync(categoriesDir).filter(name => name.endsWith('.json'))) {
+      if (!activeCategoryFiles.has(file)) fs.unlinkSync(path.join(categoriesDir, file));
+    }
 
     let conceptFilesWritten = 0;
     for (const f of plan.conceptFiles) {
@@ -1157,6 +1278,14 @@ async function storeImpl(
       totalRecords += f.count;
       filesWritten++;
       relFilesWritten++;
+    }
+
+    for (const file of categorySnapshot.files) {
+      fs.writeFileSync(path.join(categoriesDir, file.fileName), file.content, 'utf8');
+      const count = categorySnapshotRecordCount(categorySnapshot, file.fileName);
+      fileInventory[`${dirName}/categories/${file.fileName}`] = count;
+      totalRecords += count;
+      filesWritten++;
     }
 
     // Delete a `namespace.json` left by an older store. Not written
@@ -1204,7 +1333,7 @@ async function storeImpl(
     // Include new sources alongside the sources captured before the export.
     for (const edge of allCrossNsEdges) {
       const srcNs = String(edge.source_namespace ?? '');
-      if (srcNs && srcNs !== scopeNamespace) {
+      if (srcNs && !inScope(srcNs)) {
         crossNsSourceNamespaces.add(srcNs);
       }
     }
@@ -1219,7 +1348,7 @@ async function storeImpl(
     for (const ns of allNamespaces) {
       // Skip the targeted namespace (already handled above) and any namespace
       // that had no cross-NS edges before or after this store.
-      if (ns.name === scopeNamespace) continue;
+      if (inScope(ns.name)) continue;
       if (!crossNsSourceNamespaces.has(ns.name)) continue;
 
       const dirName = nsDirMap.get(ns.name)!;

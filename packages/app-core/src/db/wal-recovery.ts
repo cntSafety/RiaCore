@@ -201,7 +201,7 @@ export async function detectUnreplayableWal(
   dbPath: string,
   logger?: { info?: (m: string, c?: Record<string, unknown>) => void; warn?: (m: string, c?: Record<string, unknown>) => void },
 ): Promise<Extract<WalProbeResult, { outcome: 'fatal' }> | null> {
-  // The primary engine's own file and binding (ladybug: `dbPath` itself, no extra args).
+  // The RiaGraph file (`<dbPath>.riag`) and the binding directory to probe it with.
   const target = walProbeTarget(dbPath);
   if (!hasPendingWal(target.dbPath)) return null;
 

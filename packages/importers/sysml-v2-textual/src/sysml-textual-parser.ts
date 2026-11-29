@@ -54,7 +54,7 @@ import {
 } from '@riacore/sysml-language';
 import type { Type as SysmlType } from '@riacore/sysml-language';
 import type { SysmlTextualEnabledCategories } from './config-loader.js';
-import type { ImportDiagnostic } from '@riacore/app-contracts';
+import type { ImportDiagnostic } from '@riacore/importer-sdk';
 
 // ── Element info (mirrors the JSON importer's SysmlElementInfo) ──────────────
 
@@ -967,6 +967,56 @@ export function resetParser(): void {
   _parseHelper = null;
 }
 
+/**
+ * Keep the first element of each stable path and report the others.
+ *
+ * The stable path is the element's identity in the namespace, so two
+ * elements must never share one; the host refuses a run that writes a path
+ * twice (`duplicate-stable-path`, plan WP8). Before that check the duplicates
+ * were stored as several nodes under one identity, which no relationship or
+ * reload could tell apart. They arise where an anonymous element is skipped
+ * and its members are walked in the owner's scope: the ends of several
+ * anonymous `connection : T { end a ::> x; end b ::> y; }` usages, or a
+ * feature written again inside an anonymous `assert constraint { f = true; }`.
+ * The first occurrence is the declaration in document order (the owner's own
+ * feature precedes a constraint body that repeats it), so it is the one kept.
+ */
+export function keepFirstPerStablePath(
+  elements: SysmlTextualElementInfo[],
+  diagnostics: ImportDiagnostic[],
+): SysmlTextualElementInfo[] {
+  const seen = new Map<string, SysmlTextualElementInfo>();
+  const kept: SysmlTextualElementInfo[] = [];
+  const dropped = new Map<string, number>();
+  // Repeats typed differently from the kept element: their typing is not
+  // imported (the kept element's own relationships are), which the warning says.
+  let retyped = 0;
+  const typing = (element: SysmlTextualElementInfo): string => [...element.superTypeNames].sort().join('|');
+  for (const element of elements) {
+    const first = seen.get(element.stablePath);
+    if (first) {
+      dropped.set(element.stablePath, (dropped.get(element.stablePath) ?? 0) + 1);
+      if (typing(first) !== typing(element)) retyped += 1;
+      continue;
+    }
+    seen.set(element.stablePath, element);
+    kept.push(element);
+  }
+  if (dropped.size > 0) {
+    const total = [...dropped.values()].reduce((sum, count) => sum + count, 0);
+    const examples = [...dropped.entries()].slice(0, 5).map(([stablePath, count]) => `${stablePath} (${count})`).join(', ');
+    diagnostics.push({
+      level: 'warning',
+      message: `Skipped ${total} element(s) whose qualified name repeats an earlier element's, ` +
+        `usually members of an unnamed element (for example the ends of an unnamed connection); ` +
+        `the first one is imported, the repeats and their own relationships are not` +
+        `${retyped > 0 ? ` (${retyped} of them typed differently from the element kept)` : ''}: ` +
+        `${examples}${dropped.size > 5 ? `, and ${dropped.size - 5} more` : ''}.`,
+    });
+  }
+  return kept;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 export async function parseSysmlTextualProject(
@@ -1062,6 +1112,12 @@ export async function parseSysmlTextualProject(
         'owner (e.g. `$doc`) so their text is imported.',
     });
   }
+
+  // One element per stable path, before any pass resolves names over the
+  // elements. See `keepFirstPerStablePath`.
+  const unique = keepFirstPerStablePath(elements, diagnostics);
+  elements.length = 0;
+  elements.push(...unique);
 
   // Before endpoint synthesis, so the ports the connectors resolve to already
   // carry their effective direction rather than being back-filled afterwards.

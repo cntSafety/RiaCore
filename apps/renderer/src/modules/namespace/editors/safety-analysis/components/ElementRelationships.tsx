@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { relationshipTypeLabels } from '@riacore/app-contracts';
 import { Alert, Button, Space, Table, Tag, Typography, theme } from 'antd';
 import { createElement } from 'react';
 import { ExportOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -136,7 +137,13 @@ export function ElementRelationships({ nodeId, workspaceKey, onShowInTree }: {
               title: 'Relationship',
               dataIndex: 'relationship',
               width: 180,
-              render: (value: string) => <span style={{ fontFamily: token.fontFamilyCode, fontSize: token.fontSizeSM }}>{value}</span>,
+              render: (value: string) => (
+                <span title={value} style={{ fontSize: token.fontSizeSM }}>
+                  {value === 'has_safety_requirements' || value === 'has_direct_requirements' || value.startsWith('has_risk_reduction_requirement_')
+                    ? relationshipTypeLabels[value] ?? value
+                    : value}
+                </span>
+              ),
             },
             {
               title: 'Related element',

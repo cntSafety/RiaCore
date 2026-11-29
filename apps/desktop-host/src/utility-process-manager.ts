@@ -153,6 +153,21 @@ export class UtilityProcessManager {
           ...(getPackagedGitBinaryPath() ? { RIACORE_GIT_BINARY_PATH: getPackagedGitBinaryPath() } : {}),
           ...(this.packagedRiaGraphModule() ? { RIACORE_RIAGRAPH_MODULE: this.packagedRiaGraphModule()! } : {}),
           RIACORE_APP_VERSION: this.appVersion,
+          // The per-user settings directory, for settings the worker owns
+          // (importer enablement, plan WP13). Importer host processes never
+          // see it: their environment is scrubbed (plan WP7).
+          RIACORE_USER_DATA_DIR: app.getPath('userData'),
+          // The installation this app is, for the shared state resolver (plan
+          // WP15): importer enablement, approvals and the extraction cache are
+          // partitioned by it. A portable build's identity is its executable's
+          // directory, which the resolver takes from PORTABLE_EXECUTABLE_DIR.
+          RIACORE_INSTALLATION_DIR: app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..', '..'),
+          RIACORE_INSTALLATION_MODE: app.isPackaged ? 'installed' : 'development',
+          // The resources directory, which holds plugins/ (installation plug-in
+          // folder and policy.json, plan WP16). A portable build's resources
+          // are a temporary extraction, so it is passed separately from the
+          // installation identity.
+          ...(app.isPackaged ? { RIACORE_RESOURCES_DIR: process.resourcesPath } : {}),
         },
       });
       this.child = child;
@@ -330,8 +345,9 @@ export class UtilityProcessManager {
       if (data.ok) {
         pending.resolve(data.data);
       } else if (data.restartWorker && pending.retries < 1) {
-        // The request changed nothing and needs a fresh worker (a workspace on
-        // the other graph engine): repeat it once the worker is replaced.
+        // The request changed nothing and needs a fresh worker (a workspace
+        // configured for another RiaGraph binding): repeat it once the worker
+        // is replaced.
         this.queue.push({
           channel: pending.channel,
           payload: pending.payload,
@@ -361,10 +377,11 @@ export class UtilityProcessManager {
   }
 
   /**
-   * Replace the worker on purpose: a workspace runs on the other native graph
-   * engine than the one the worker has loaded, and ladybug and RiaGraph never
-   * share a process. New requests queue meanwhile; requests in flight get
-   * `engineSwitchDrainTimeout` to finish; the worker then shuts down as it
+   * Replace the worker on purpose: a workspace is configured (graph-engine.json
+   * `modulePath`) for another RiaGraph binding than the one the worker has
+   * loaded, and two bindings never share a process. New requests queue
+   * meanwhile; requests in flight get `engineSwitchDrainTimeout` to finish;
+   * the worker then shuts down as it
    * does when the app quits (Auto-Save flushed, workspace closed), and the
    * queue — the request that asked for this first — goes to its successor.
    * Not a crash: the crash streak is untouched.

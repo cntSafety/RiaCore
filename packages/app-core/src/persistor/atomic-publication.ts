@@ -24,11 +24,28 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { graphDbFiles } from '../db/graph-engine.js';
-import { writeFileAtomic } from './persistor-helpers.js';
+import { isTransientRenameError, renameWithRetry, writeFileAtomic } from './persistor-helpers.js';
 
 import { writeSafetyRequestReceipt, type SafetyRequestReceipt } from '../safety/request-receipts.js';
 
 const JOURNAL = '.ria-write';
+/** About 3.6 s in total. Windows refuses a directory rename while any file in
+ * it is open (Defender, the search indexer, editor watchers), even when those
+ * readers would permit deletion. */
+const FINISH_RENAME_RETRY = { attempts: 20, stepMs: 25, maxDelayMs: 250 };
+/** Entries a journal directory can keep after an in-place removal lost only
+ * its directory entry. Such a directory holds no recovery state. */
+const SETTLED_JOURNAL_ENTRIES = new Set(['.gitignore']);
+
+/** Delete a committed journal without moving it. The committed phase needs
+ * neither the previous snapshot nor the candidate, so those go first; the
+ * journal file goes last, leaving only entries recovery may discard. */
+function removeCommittedJournalInPlace(root: string) {
+  const rm = (target: string) => fs.rmSync(target, { recursive: true, force: true, maxRetries: 5 });
+  for (const name of fs.readdirSync(root)) if (name !== 'journal.json' && !SETTLED_JOURNAL_ENTRIES.has(name)) rm(path.join(root, name));
+  rm(path.join(root, 'journal.json'));
+  rm(root);
+}
 interface Journal { version: 1; pid: number; host: string; token: string; phase: 'preparing' | 'publishing' | 'committed'; hadSnapshot: boolean; receipt?: SafetyRequestReceipt }
 export function snapshotFingerprint(directory: string): string {
   if (fs.existsSync(directory) && fs.lstatSync(directory).isSymbolicLink()) throw new Error(`Snapshot root is a symbolic link: ${directory}`);
@@ -64,12 +81,19 @@ function ownerAlive(data: Journal): boolean {
   catch (err) { return (err as NodeJS.ErrnoException).code !== 'ESRCH'; }
 }
 
-/** Must run before lifecycle classification/open. Active owners are refused.
+/** Must run before opening a compatible workspace. Active owners are refused.
  * Recovery is idempotent: keep its journal until snapshot AND cache are settled. */
 export function recoverAtomicPublication(workingDir: string, ownerToken?: string): 'committed' | 'rolled_back' | undefined {
   const root = path.join(workingDir, JOURNAL);
   if (!fs.existsSync(root)) return;
   if (fs.lstatSync(root).isSymbolicLink()) throw new Error('Recovery journal must not be a symbolic link');
+  // A journal directory is born with journal.json, so one without it can only be
+  // the remains of a committed in-place removal (finish). Nothing to recover.
+  const entries = fs.readdirSync(root);
+  if (!entries.includes('journal.json') && entries.every(name => SETTLED_JOURNAL_ENTRIES.has(name))) {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    return;
+  }
   const journal = readJournal(root);
   if (journal.token !== ownerToken && ownerAlive(journal)) throw new Error('Workspace busy: a safety write is in progress');
   // Fail closed if another opener is recovering, or recovery itself was interrupted.
@@ -135,11 +159,20 @@ export function beginAtomicPublication(workingDir: string) {
       fs.renameSync(path.join(stagingDir, 'ria-data'), live);
     },
     commit(receipt?: SafetyRequestReceipt) { journal.phase = 'committed'; journal.receipt = receipt; writeJournal(root, journal); },
+    /** Post-commit cleanup. The outcome is already decided: a failure here
+     * leaves a committed journal that the next opener settles. */
     finish() {
       if (journal.receipt) writeSafetyRequestReceipt(workingDir, journal.receipt);
       const finished = path.join(workingDir, `.ria-write-finished-${journal.token}`);
-      fs.renameSync(root, finished);
-      fs.rmSync(finished, { recursive: true, force: true });
+      try {
+        renameWithRetry(root, finished, FINISH_RENAME_RETRY);
+      } catch (error) {
+        if (!isTransientRenameError(error)) throw error;
+        removeCommittedJournalInPlace(root);
+        return;
+      }
+      // Outside `.ria-write` the remains carry no recovery state.
+      try { fs.rmSync(finished, { recursive: true, force: true, maxRetries: 5 }); } catch { /* ignored leftover */ }
     },
     abort() {
       if (journal.phase === 'preparing') fs.rmSync(root, { recursive: true, force: true });

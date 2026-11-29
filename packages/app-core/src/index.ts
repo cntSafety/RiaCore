@@ -32,37 +32,35 @@ export {
   GRAPH_ENGINE_CONFIG_ENV,
   RIAGRAPH_MODULE_ENV,
   resolveGraphEngineConfig,
-  engineDbPath,
   graphDbExists,
   primaryDbPath,
   graphDbFiles,
   removeGraphDbFiles,
   loadRiaGraph,
-  ladybugBinding,
-  DEFAULT_ENGINE_GENERATED_KEYS,
   GraphEngineProcessSwitchError,
-  inProcessGraphEngine,
-  requiredInProcessEngine,
   assertGraphEngineUsableInProcess,
-  graphDbUntrusted,
+  graphEngineConfigError,
+  loadedRiaGraphModule,
+  requiredRiaGraphModule,
 } from './db/graph-engine.js';
 export type {
   GraphEngineName,
-  GraphEngineMode,
   GraphEngineConfig,
-  ResolvedEngineEntry,
   GraphEngineBinding,
   GraphDatabase,
   GraphConnection,
   GraphQueryResult,
-  InProcessGraphEngine,
 } from './db/graph-engine.js';
 export { selectGraphEngine } from './db/graph-engine-select.js';
 export type { SelectedGraphEngine } from './db/graph-engine-select.js';
-export { GraphEngineMismatchError, ShadowTimeoutError } from './db/graph-engine-dual.js';
-export { encodeValue, decodeValue, compareResults, digestRows, normalizeErrorMessage } from './db/graph-engine-compare.js';
 export { createWorkspaceService } from './workspace/workspace-service.js';
 export type { IWorkspaceService } from './workspace/workspace-service.js';
+export {
+  workspaceRevisionTracker,
+  advanceWorkspaceRevision,
+  currentWorkspaceRevision,
+} from './workspace/workspace-revision.js';
+export type { WorkspaceRevision, IWorkspaceRevisionTracker } from './workspace/workspace-revision.js';
 export {
   SnapshotDriftError,
   assertNoSnapshotDrift,
@@ -98,15 +96,30 @@ export {
 } from './infra/logger.js';
 export type { LogSink, LoggerFactory } from './infra/logger.js';
 export type { ImportLogger, PersistorLoadLogger } from './infra/logger.js';
+export {
+  DISK_RESERVE_MIN_BYTES,
+  DISK_RESERVE_DB_FACTOR,
+  InsufficientDiskSpaceError,
+  assertDiskReserve,
+  checkDiskReserve,
+  computeDiskReserve,
+  formatBytes,
+  getFreeSpace,
+  isDiskFullError,
+  setDiskSpaceProbe,
+} from './infra/disk-space.js';
+export type { DiskReserveStatus, DiskSpaceInfo, DiskSpaceProbe } from './infra/disk-space.js';
 export { createImportWriteService } from './importers/import-write-service.js';
-export type { IImportWriteServiceExt, LinkMLSchema, LinkMLClass, LinkMLSlot, LinkMLAttribute, LinkMLEnum, LinkMLPermissibleValue } from './importers/import-write-service.js';
+export type { IImportWriteServiceExt, ImportWriteServiceOptions, LinkMLSchema, LinkMLClass, LinkMLSlot, LinkMLAttribute, LinkMLEnum, LinkMLPermissibleValue } from './importers/import-write-service.js';
 export { buildMetamodelProfileMetadata } from './importers/profile-metadata.js';
 export { computeFileDigest } from './importers/file-digest.js';
 export { parseLinkMLSchema, composeProfileSchema } from './importers/linkml-parser.js';
 export { createImporterOrchestrationService } from './importers/orchestration-service.js';
 export type { IImporterOrchestrationService } from './importers/orchestration-service.js';
 export { createImporterRegistry } from './importers/importer-registry.js';
-export type { IImporterRegistry } from './importers/importer-registry.js';
+export type { IImporterRegistry, CatalogImporterRegistry } from './importers/importer-registry.js';
+export { createImporterCatalog, defaultImporterPackageDirs } from './importers/importer-catalog.js';
+export type { IImporterCatalog, ImporterCatalogEntry, ImporterCatalogProblem } from './importers/importer-catalog.js';
 export { createProvisioningService } from './importers/provisioning-service.js';
 export type { IProvisioningService } from './importers/provisioning-service.js';
 export { createImportCrossNsImpactService } from './importers/import-crossns-impact-service.js';
@@ -143,10 +156,23 @@ export { createLayoutService, RESOLVERS, encodeLayoutId, decodeLayoutId } from '
 export type { ILayoutService, ElementResolver, LayoutRecord, DiagramLayout } from './namespaces/layout-service.js';
 export { createInstanceService } from './namespaces/instance-service.js';
 export type { IInstanceService, ConceptInstanceData, RelationshipData } from './namespaces/instance-service.js';
+export {
+  ENGINE_NAMESPACE_PATTERN,
+  NamespaceNotFoundError,
+  createNamespaceRecord,
+  engineNamespaceIdentifier,
+  findEngineNamespace,
+  inNamespace,
+  loadNamespaceDirectory,
+  namespaceSelector,
+  requireEngineNamespace,
+  verifyNamespaceInvariants,
+} from './namespaces/engine-namespaces.js';
+export type { NamespaceDirectory, NamespaceDirectoryEntry, NamespaceQueryRunner } from './namespaces/engine-namespaces.js';
 export { createSafetyCommands } from './safety/safety-commands.js';
 export type { ISafetyCommands, CreateMalfunctionParams, CreateTagParams, MalfunctionData,
   CreateRiskRatingParams, ReviewItemData, DeleteImpactPreview } from './safety/safety-commands.js';
-export { createPersistorService, computeNamespaceHashFromFiles } from './persistor/persistor.js';
+export { createPersistorService, requireCompleteStore, computeNamespaceHashFromFiles } from './persistor/persistor.js';
 export type { IPersistorService, StoreResult, LoadResult, LoadProgressEvent, OnLoadProgress, PersistorLoadParams, RepairManifestResult, Manifest } from './persistor/persistor.js';
 export { buildSyncReport, formatSyncReport } from './workspace/sync-report.js';
 export {
@@ -220,6 +246,41 @@ export {
   EXPORT_SETTINGS_FILENAME,
 } from './settings/export-settings-store.js';
 export type { ExportSettingsStoreOptions } from './settings/export-settings-store.js';
+export { defaultUserDataDir, RIACORE_PRODUCT_NAME } from './settings/user-data-dir.js';
+export {
+  resolveRiacoreState,
+  resolveUserDataDir,
+  hostRiacoreState,
+  canonicalInstallationDir,
+  StateResolutionError,
+  RIACORE_DISTRIBUTION_ID,
+} from './settings/state-resolver.js';
+export type { StateResolverInput, ResolvedState } from './settings/state-resolver.js';
+export {
+  ImporterEnablementStore,
+  createImporterEnablementService,
+  resolveImporterEnablement,
+  IMPORTER_ENABLEMENT_FILENAME,
+} from './importers/importer-enablement.js';
+export type { ImporterEnablementService, ImporterEnablementGate, ImporterEnablementOptions } from './importers/importer-enablement.js';
+// Plug-in folders, policy and approvals (importer plug-in plan WP16).
+export {
+  readDistributionPolicy,
+  isBlockedByPolicy,
+  readWorkspaceImporterSettings,
+  workspaceIdentity,
+  ImporterTrustStore,
+  POLICY_FILE_NAME,
+  TRUST_FILE_NAME,
+  WORKSPACE_PLUGINS_DIR,
+  WORKSPACE_IMPORTER_SETTINGS,
+} from './importers/importer-policy.js';
+export type { DistributionPolicy, ImporterApproval } from './importers/importer-policy.js';
+export { scanImporterPlugins, resolveEffectiveStates, PACKAGE_EXTENSION } from './importers/importer-plugins.js';
+export type { PluginRecord, PluginScan } from './importers/importer-plugins.js';
+export { createLiveImporterRegistry, openWorkspaceRoot } from './importers/live-registry.js';
+export { readCatalogEntry } from './importers/importer-catalog.js';
+export { cachePackage, reverifyCacheEntry } from './importers/package-cache.js';
 export {
   LLM_STREAM_CHANNEL,
   pushStreamEvent,
@@ -240,8 +301,33 @@ export {
   SYSML_OWNS_ELEMENT_DESCENDANTS_QUERY,
 } from './llm/context-collectors.js';
 export type { ContextElementRef, ContextCollectorDeps } from './llm/context-collectors.js';
+export { createHostImporterServices } from './importers/host-importers.js';
+export type { HostImporterServices } from './importers/host-importers.js';
+// Package verification for hosts that validate files (`ria importer validate`).
+export { verifyPackage, PackageVerificationError } from '@riacore/importer-sdk/dist/package/index.js';
+// Read-only query gate and budgets (importer plug-in plan WP19).
+export {
+  validateReadOnlyCypher,
+  sideEffectProblem,
+  createReadOnlyQueryGate,
+  runReadOnlyQuery,
+  ReadOnlyQueryError,
+  DEFAULT_READ_ONLY_QUERY_BUDGET,
+} from './db/read-only-query.js';
+export type {
+  ReadOnlyQueryBudget,
+  ReadOnlyQueryGate,
+  ReadOnlyQueryResult,
+  ReadOnlyQueryOptions,
+  ReadOnlyQueryQualification,
+  ReadOnlyQueryMode,
+  ReadOnlyCypherValidation,
+  ReadOnlyQueryErrorCode,
+} from './db/read-only-query.js';
+export { createRecategorizationService } from './ucm/recategorization-service.js';
+export type { CategorizationPreview } from './ucm/recategorization-service.js';
 
-export { runSafetyRequest, validateSafetyOperations, resolveSafetyRefs, atomicSafetyChannels } from './safety/safety-request.js';
+export { invalidSafetyRequest, preflightSafetyRequest, runSafetyRequest, validateSafetyOperations, resolveSafetyRefs, atomicSafetyChannels } from './safety/safety-request.js';
 export type { SafetyOperation, SafetyRequestResult } from './safety/safety-request.js';
 
 export { readSafetyRequestReceipt } from './safety/request-receipts.js';

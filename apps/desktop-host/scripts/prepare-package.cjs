@@ -5,6 +5,13 @@ const { execFileSync } = require('node:child_process');
 const { stageReleaseLicenses } = require('./license-bundle.cjs');
 const { validateRendererPackage } = require('./renderer-package.cjs');
 const { bundleWorker } = require('./bundle-worker.cjs');
+const {
+  assertWorkerHasNoImporterCode,
+  builtinImporterPackageDirs,
+  bundledPackageDirs,
+  resolveSigning,
+  stageImporterPackages,
+} = require('./importer-packages.cjs');
 
 const repoRoot = path.resolve(__dirname, '..', '..', '..');
 const desktopHostDir = path.resolve(__dirname, '..');
@@ -16,6 +23,7 @@ const appDir = path.join(releaseDir, 'app');
 const sidecarDir = path.join(releaseDir, 'sidecar');
 const portableGitDir = path.join(releaseDir, 'git');
 const riagraphStageDir = path.join(releaseDir, 'riagraph');
+const pluginsStageDir = path.join(releaseDir, 'plugins');
 const sourceIconPath = path.join(desktopHostDir, 'logo', 'icon_1024.png');
 const buildIconsDir = path.join(desktopHostDir, 'build', 'icons');
 
@@ -23,22 +31,16 @@ const buildIconsDir = path.join(desktopHostDir, 'build', 'icons');
  * Workspace packages that are copied as source (dist/ + package.json).
  * These are handled by copyWorkspacePackage and excluded from the
  * external dependency walk.
+ *
+ * Importer packages are not among them (importer plug-in plan WP18): each
+ * one ships as a signed .riaimporter file in resources/plugins/importers/
+ * (stageImporterPackages), with its third-party code inside its bundle, so
+ * neither the importer packages nor their dependencies (or workspace
+ * libraries only they use) are staged under app/node_modules.
  */
 const workspacePackages = [
   { name: '@riacore/app-contracts', dir: path.join(repoRoot, 'packages', 'app-contracts') },
   { name: '@riacore/importer-sdk', dir: path.join(repoRoot, 'packages', 'importer-sdk') },
-  { name: '@riacore/importer-arxml', dir: path.join(repoRoot, 'packages', 'importers', 'arxml-core') },
-  { name: '@riacore/importer-sn', dir: path.join(repoRoot, 'packages', 'importers', 'sn-core') },
-  { name: '@riacore/importer-sysml-v2', dir: path.join(repoRoot, 'packages', 'importers', 'sysml-v2-core') },
-  { name: '@riacore/importer-cgraph', dir: path.join(repoRoot, 'packages', 'importers', 'cgraph-core') },
-  // Workspace packages, so they must be staged as dist/ + package.json like their
-  // siblings. Left off this list they were classified as *external* deps and copied
-  // wholesale, which dragged their pnpm node_modules junction farms into the package.
-  // Only dist/ is needed at runtime: sysml-language's main is dist/index.js, and its
-  // sysml-2ls-grammar/ (Langium source grammar) and syntaxes/ (TextMate) directories
-  // are build-time and editor assets.
-  { name: '@riacore/importer-sysml-v2-textual', dir: path.join(repoRoot, 'packages', 'importers', 'sysml-v2-textual') },
-  { name: '@riacore/sysml-language', dir: path.join(repoRoot, 'packages', 'sysml-language') },
   { name: '@riacore/app-core', dir: path.join(repoRoot, 'packages', 'app-core') },
 ];
 
@@ -301,6 +303,13 @@ function copyWorkspacePackage(pkg) {
   const importerDataDir = path.join(pkg.dir, 'importer-data');
   if (fs.existsSync(importerDataDir)) {
     copyDir(importerDataDir, path.join(packageTargetDir, 'importer-data'));
+  }
+
+  // An importer package (riaimporter.json) is never staged here: the catalog
+  // would list it as a built-in package beside the signed plug-in of the same
+  // version, which is then `conflicted` (plan WP16/WP18).
+  if (fs.existsSync(path.join(pkg.dir, 'riaimporter.json'))) {
+    throw new Error(`${pkg.name} is an importer package; it ships as a .riaimporter plug-in, not under app/node_modules`);
   }
 
   // Copy the on-demand JSON catalogs that ship *beside* dist/ rather than being
@@ -611,14 +620,12 @@ function targetPlatform() {
 }
 
 /**
- * RiaGraph, the graph engine a workspace can select instead of (or next to)
- * ladybug in its graph-engine.json. The binding pinned in
+ * RiaGraph, RiaCore's only graph engine. The binding pinned in
  * apps/desktop-host/riagraph.lock.json and staged in vendor/riagraph-core by
  * scripts/fetch-riagraph.mjs is staged in .release/riagraph/<platform> and
  * ships as resources/vendor/riagraph-core/<platform> (electron-builder.yml),
- * which the desktop host names to the worker. A package without it cannot open such a
- * workspace, so it is required; RIACORE_PACKAGE_WITHOUT_RIAGRAPH=1 builds a
- * local package without it anyway.
+ * which the desktop host names to the worker. A package without it cannot open
+ * any workspace, so it is required.
  */
 function copyRiaGraphBinding() {
   const platform = targetPlatform();
@@ -637,10 +644,6 @@ function copyRiaGraphBinding() {
   if (problem) {
     const message = `RiaGraph ${lock.version} for ${platform}: ${problem} in vendor/riagraph-core/${platform}. ` +
       `Run: node apps/desktop-host/scripts/fetch-riagraph.mjs --platform ${platform}`;
-    if (process.env.RIACORE_PACKAGE_WITHOUT_RIAGRAPH === '1') {
-      console.warn(`[RiaCore] WARNING: packaging without RiaGraph (RIACORE_PACKAGE_WITHOUT_RIAGRAPH=1). ${message}`);
-      return;
-    }
     throw new Error(message);
   }
   // Not under app/node_modules: electron-builder collects those from the pnpm
@@ -673,10 +676,14 @@ function main() {
   assertExists(path.join(desktopDistDir, 'main.js'), 'desktop-host build output');
   assertExists(path.join(desktopDistDir, 'worker.js'), 'desktop-host worker build output');
   assertExists(path.join(rendererDistDir, 'index.html'), 'renderer build output');
+  // The importer signing key, before anything is cleaned: a release build
+  // without the production key fails here (importer-packages.cjs).
+  const importerSigning = resolveSigning();
+  const importerPackageDirs = builtinImporterPackageDirs();
   ensureMacIconsFromSource();
 
   // Collect all external runtime deps by walking the full dependency graph.
-  // This includes transitive deps of app-core (ai, @ai-sdk/*, zod, @ladybugdb/core, etc.)
+  // This includes transitive deps of app-core (ai, @ai-sdk/*, zod, etc.)
   // without needing a hardcoded list.
   const seedDirs = [
     desktopHostDir,
@@ -692,6 +699,10 @@ function main() {
 
   copyDir(desktopDistDir, path.join(appDir, 'dist'));
   bundleWorker(appDir);
+  const workerMetafile = path.join(releaseDir, 'worker-metafile.json');
+  if (fs.existsSync(workerMetafile)) {
+    assertWorkerHasNoImporterCode(JSON.parse(fs.readFileSync(workerMetafile, 'utf8')), importerPackageDirs);
+  }
   copyDir(rendererDistDir, path.join(appDir, 'renderer'));
   validateRendererPackage(appDir);
   removeDevOnlyArtifacts();
@@ -699,12 +710,17 @@ function main() {
   workspacePackages.forEach(copyWorkspacePackage);
   copyExternalDeps(topLevel, nested);
   copyRiaGraphBinding();
+  // Importer plug-ins: signed .riaimporter files, policy.json and the policy
+  // key, shipped as resources/plugins (electron-builder.yml).
+  stageImporterPackages({ pluginsDir: pluginsStageDir, packageDirs: importerPackageDirs, signing: importerSigning });
   copyProfileAssets();
   copyAboutIcon();
   writeAppPackageJson(topLevel);
   copySidecarNode();
   copyPortableGit();
-  stageReleaseLicenses();
+  stageReleaseLicenses({
+    importerComponentDirs: [...new Set(importerPackageDirs.flatMap((dir) => bundledPackageDirs(dir)))],
+  });
 
   assertPackagedPathLengths();
 

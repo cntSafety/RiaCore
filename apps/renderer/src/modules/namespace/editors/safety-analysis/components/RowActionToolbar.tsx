@@ -132,6 +132,8 @@ export function RowActionToolbar({
   const { data: safetyTasks } = useSafetyTasks(fmNodeId);
   const { data: requirementsForFm } = useRequirementsForFm(fmNodeId);
   const { data: directRequirementsForFm } = useDirectRequirementsForFm(fmNodeId);
+  const { data: reductions } = useRequirementsForFm(fmNodeId, 'riskReduction');
+  const { data: importedReductions } = useDirectRequirementsForFm(fmNodeId, 'riskReduction');
   const { data: reviewItems } = useReviewItems(fmNodeId);
   const { data: propagations } = usePropagations(fmNodeId);
 
@@ -139,7 +141,8 @@ export function RowActionToolbar({
   const riskRatingBadge = riskRating != null ? 1 : 0;
   const safetyTaskBadge = safetyTasks?.length ?? 0;
   const requirementsBadge =
-    (requirementsForFm?.length ?? 0) + (directRequirementsForFm?.length ?? 0);
+    (requirementsForFm?.length ?? 0) + (directRequirementsForFm?.length ?? 0) +
+    (reductions?.length ?? 0) + (importedReductions?.length ?? 0);
   const reviewBadge = reviewItems?.length ?? 0;
   const propagationBadge =
     (propagations?.propagatesTo?.length ?? 0) +

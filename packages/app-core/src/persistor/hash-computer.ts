@@ -79,6 +79,8 @@ export interface NamespaceFileHashInput {
   conceptFiles: NamespaceSectionFile[];
   /** Files under `<namespace>/relationships/`. Order is irrelevant; see sorting below. */
   relationshipFiles: NamespaceSectionFile[];
+  /** Namespace-owned categorical materialization (schema/hash epoch 1.8). */
+  categoryFiles?: NamespaceSectionFile[];
   /**
    * Rows of `RIA_UNIV_CrossNSRelationshipInstance` whose `source_namespace` is
    * this namespace. Records, not file content — see the cross-NS note below.
@@ -99,6 +101,7 @@ export interface NamespaceFileHashInput {
 const SECTION_MARKER_CONCEPTS = "concepts\n";
 const SECTION_MARKER_RELATIONSHIPS = "relationships\n";
 const SECTION_MARKER_CROSS_NS = "cross_ns\n";
+const SECTION_MARKER_CATEGORIES = "categories\n";
 
 /** Sort by file name, ascending, by UTF-16 code unit — the same order `Array#sort` gives bare strings. */
 function sortSectionFiles(files: NamespaceSectionFile[]): NamespaceSectionFile[] {
@@ -159,6 +162,12 @@ export function computeNamespaceHashFromFileContents(
       `names=[${sortSectionFiles(input.relationshipFiles).map(f => f.fileName).join(',')}] ` +
       `section_sha256=${sectionHash.digest("hex")}`,
     );
+  }
+
+  // Absence preserves the pre-1.8 hash recipe for snapshots without this section.
+  if (input.categoryFiles !== undefined) {
+    updateWithSectionFiles(hash, SECTION_MARKER_CATEGORIES, input.categoryFiles);
+    if (log) log(`hash:categories files=${input.categoryFiles.length}`);
   }
 
   const crossNsBytes = serializeCrossNsSection(input.crossNsEdgesAsSource);

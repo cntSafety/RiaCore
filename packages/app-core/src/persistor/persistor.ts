@@ -33,7 +33,7 @@ import { parseTable } from './serializer.js';
 import { computeNamespaceHashFromFileContents } from './hash-computer.js';
 import type { NamespaceSectionFile } from './hash-computer.js';
 import type {
-  PersistorStoreParams,
+  ScopedStoreParams,
   PersistorLoadParams,
   PersistorRepairParams,
   StoreResult,
@@ -45,6 +45,7 @@ import { store } from './persistor-store.js';
 import { load } from './persistor-load.js';
 import { repairManifest, prepareManifestForExplicitLoad } from './persistor-repair.js';
 import { setPendingSyncDecision, stampBaseline } from '../workspace/snapshot-baseline.js';
+import { advanceWorkspaceRevision } from '../workspace/workspace-revision.js';
 
 // ── Re-exports: types ──────────────────────────────────────────────────────────
 
@@ -116,6 +117,11 @@ export function computeNamespaceHashFromFiles(
 
   const conceptFiles = readSectionFiles(path.join(nsDir, 'concepts'));
   const relationshipFiles = readSectionFiles(path.join(nsDir, 'relationships'));
+  const categoryDirectory = path.join(nsDir, 'categories');
+  const onDiskCategoryFiles = fs.existsSync(categoryDirectory) ? readSectionFiles(categoryDirectory) : [];
+  // An empty legacy directory carries no categorical section. Current stores
+  // always write all three files, even for namespaces without assignments.
+  const categoryFiles = onDiskCategoryFiles.length ? onDiskCategoryFiles : undefined;
 
   const crossNsEdgesAsSource: Record<string, unknown>[] = [];
   if (fs.existsSync(crossNsPath)) {
@@ -127,6 +133,7 @@ export function computeNamespaceHashFromFiles(
     namespace,
     conceptFiles,
     relationshipFiles,
+    categoryFiles,
     crossNsEdgesAsSource,
     debugLog,
   });
@@ -160,9 +167,17 @@ export function computeMetaHash(metaDir: string): string {
 
 // ── Factory ────────────────────────────────────────────────────────────────────
 
+/** A caller promising durable output must reject a store that omitted graph records. */
+export function requireCompleteStore(result: StoreResult): void {
+  if (result.skipped_types?.length) {
+    const omissions = result.skipped_types.map(s => `${s.namespace}/${s.type || s.kind} (${s.count}): ${s.reason}`);
+    throw Object.assign(new Error(`Incomplete snapshot store: ${omissions.join('; ')}`), { code: 'INCOMPLETE_STORE' });
+  }
+}
+
 export function createPersistorService(dbModule: IDbModule, logger: ImportLogger): IPersistorService {
   return {
-    async store(params: PersistorStoreParams): Promise<StoreResult> {
+    async store(params: ScopedStoreParams): Promise<StoreResult> {
       try {
         return await store(params, dbModule, logger);
       } catch (err) {
@@ -178,7 +193,14 @@ export function createPersistorService(dbModule: IDbModule, logger: ImportLogger
           // baseline until load succeeds. Failed loads keep the decision pending.
           prepareManifestForExplicitLoad(params, logger);
         }
-        const result = await load(params, dbModule, logger);
+        let result: LoadResult;
+        try {
+          result = await load(params, dbModule, logger);
+        } finally {
+          // A load replaces database content wholesale, also when it fails
+          // part-way, so it advances the workspace revision (plan WP11).
+          advanceWorkspaceRevision(dbModule, 'persistor.load');
+        }
         // The DB now holds exactly what is on disk, so the files become the new
         // baseline.
         //
@@ -198,6 +220,9 @@ export function createPersistorService(dbModule: IDbModule, logger: ImportLogger
     },
     async repairManifest(params: PersistorRepairParams): Promise<RepairManifestResult> {
       const result = await Promise.resolve(repairManifest(params, logger));
+      // The repaired manifest decides what the next open loads; conservative
+      // like every bulk path (plan WP11).
+      advanceWorkspaceRevision(dbModule, 'persistor.repairManifest');
       // Repair changes M to match F, but does not load any data. Preserve every
       // database origin row, including the manifest digest: advancing D here
       // would classify unloaded incoming content as S1 and let the next save

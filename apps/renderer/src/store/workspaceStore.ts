@@ -23,6 +23,30 @@ import { create } from 'zustand';
 // and narrows the widened shape on read.
 import type { StoredAggregationView } from '../modules/namespace/editors/safety-analysis/utils/cgraphAggregationGraph.js';
 
+/**
+ * Storage key of the model view's "fold parallel connections" switch (#136).
+ *
+ * The switch is the one model-view setting that outlives the application: it
+ * describes how the reader wants dense diagrams drawn, names no element, and is
+ * shared by every window through the renderer's origin storage — the same
+ * mechanism the resizable panels already use for their widths.
+ */
+export const MODEL_VIEW_FOLDING_STORAGE_KEY = 'riacore.modelView.foldParallelConnections';
+
+function readModelViewFolding(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(MODEL_VIEW_FOLDING_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeModelViewFolding(enabled: boolean): void {
+  try {
+    globalThis.localStorage?.setItem(MODEL_VIEW_FOLDING_STORAGE_KEY, enabled ? '1' : '0');
+  } catch { /* storage unavailable: the switch still applies for this session */ }
+}
+
 export interface PendingPropagationSource {
   nodeId: number;
   name: string;
@@ -45,6 +69,8 @@ export interface CopiedMalfunctionData {
   safetyTaskNodeIds: number[];
   requirementNodeIds: number[];
   directRequirementNodeIds: number[];
+  riskReductionRequirementNodeIds?: number[];
+  externalRiskReductionRequirementNodeIds?: number[];
 }
 
 export interface NamespaceContext {
@@ -71,7 +97,7 @@ export interface SafetyTreeSnapshot {
   } | null;
 }
 
-/** Persisted navigation history for the safety editor, keyed by namespace name. */
+/** Selection history shared across namespace trees in this workspace window. */
 export interface NavigationHistorySnapshot {
   entries: {
     nodeId: number;
@@ -165,6 +191,20 @@ interface WorkspaceStore {
    */
   cgraphView: StoredAggregationView | null;
 
+  /**
+   * Whether the model view folds parallel connections into one (#136). Seeded
+   * from and written to origin storage, so it survives a restart, a diagram
+   * change and `resetWorkspaceState()`. Off until the reader first turns it on.
+   */
+  modelViewFolding: boolean;
+  /**
+   * Bundles the reader unfolded, per model diagram (`workspacenamespacenodeId`).
+   * Session-only and node-ID-bearing, so `resetWorkspaceState()` clears it, and
+   * switching folding off clears it too: turning folding back on starts from
+   * every bundle folded.
+   */
+  modelViewUnfolded: Record<string, string[]>;
+
   // ── Overview_Canvas Auto_Layout / Placement UI state ───────────────────────
   // Workspace-scoped UI state for the connection-diagram-layout-persistence
   // feature. `autoLayoutActive === false` is the Auto_Layout_Deactivated_State;
@@ -189,6 +229,10 @@ interface WorkspaceStore {
   setShowAllTreeElements: (v: boolean) => void;
   /** Remember the CGraph lens settings for the session, for every element. */
   setCGraphView: (settings: StoredAggregationView) => void;
+  /** Switch model-view folding on or off, durably; switching discards every unfold. */
+  setModelViewFolding: (enabled: boolean) => void;
+  /** Unfold (`open: true`) or re-fold one bundle in one model diagram. */
+  setModelViewBundleOpen: (view: string, bundleKey: string, open: boolean) => void;
   /** Enter/leave the Auto_Layout_Active_State (true) or Deactivated (false). */
   setAutoLayoutActive: (active: boolean) => void;
   /** Enter Placement_Mode for a newly created Canvas_Element. */
@@ -214,6 +258,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set) => ({
   elementLensView: 'diagram',
   showAllTreeElements: false,
   cgraphView: null,
+  modelViewFolding: readModelViewFolding(),
+  modelViewUnfolded: {},
   autoLayoutActive: false,
   placement: null,
 
@@ -247,6 +293,22 @@ export const useWorkspaceStore = create<WorkspaceStore>((set) => ({
 
   setCGraphView: (settings) => set({ cgraphView: settings }),
 
+  setModelViewFolding: (enabled) => {
+    writeModelViewFolding(enabled);
+    set({ modelViewFolding: enabled, modelViewUnfolded: {} });
+  },
+
+  setModelViewBundleOpen: (view, bundleKey, open) =>
+    set((s) => {
+      const current = s.modelViewUnfolded[view] ?? [];
+      if (current.includes(bundleKey) === open) return s;
+      const next = open ? [...current, bundleKey] : current.filter((key) => key !== bundleKey);
+      const modelViewUnfolded = { ...s.modelViewUnfolded };
+      if (next.length > 0) modelViewUnfolded[view] = next;
+      else delete modelViewUnfolded[view];
+      return { modelViewUnfolded };
+    }),
+
   setAutoLayoutActive: (active) => set({ autoLayoutActive: active }),
 
   enterPlacement: (elementKind, elementKey) =>
@@ -258,12 +320,23 @@ export const useWorkspaceStore = create<WorkspaceStore>((set) => ({
     set((s) => ({
       activeNamespace: null, editorOverrides: {}, safetyTreeState: {}, navigationHistory: null,
       pendingPropagationSource: {}, pendingCheckAutoRun: {}, copiedMalfunction: null,
-      autoLayoutActive: false, placement: null,
-      // `cgraphView` is deliberately NOT cleared: it names no element, so a
-      // content rebuild cannot make it stale.
+      autoLayoutActive: false, placement: null, modelViewUnfolded: {},
+      // `cgraphView` and `modelViewFolding` are deliberately NOT cleared: they
+      // name no element, so a content rebuild cannot make them stale.
       // Bumped here rather than at each call site: every workspace transition and
       // every node-ID-reassigning mutation already calls this function, so the
       // React-key identity stays correct with no new discipline to remember.
       contentGeneration: s.contentGeneration + 1,
     })),
 }));
+
+// Another window switching folding writes the same origin storage; follow it so
+// every open model view agrees with the switch the reader last used.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== MODEL_VIEW_FOLDING_STORAGE_KEY) return;
+    const enabled = event.newValue === '1';
+    if (useWorkspaceStore.getState().modelViewFolding === enabled) return;
+    useWorkspaceStore.setState({ modelViewFolding: enabled, modelViewUnfolded: {} });
+  });
+}

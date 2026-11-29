@@ -75,6 +75,15 @@ export interface ModelPort {
   warn: boolean;
   /** Confirmed default-check explanation for this consumer declaration. */
   asilMismatch?: string;
+  /**
+   * Set only on the synthetic port that stands for one side of a folded bundle
+   * of parallel connections — see `modelFolding.ts`. Such a port names no source
+   * element of its own, so it offers no tree navigation.
+   */
+  folded?: {
+    bundleKey: string;
+    members: Array<{ id: string; name: string }>;
+  };
 }
 
 /** One node on the canvas. */
@@ -144,6 +153,13 @@ export interface ModelEdge {
    * keys off. An edge can be `warn: true` with `maxAsil: 'QM'`.
    */
   maxAsil: string | null;
+  /**
+   * The bundle of parallel connections this edge belongs to, when folding is on
+   * and the bundle could fold — see `modelFolding.ts`. `folded` is true for the
+   * single edge drawn in the bundle's place and false for each member of a
+   * bundle the reader has unfolded; `count` is the number of connections.
+   */
+  fold?: { key: string; count: number; folded: boolean };
 }
 
 export interface ModelGraph {

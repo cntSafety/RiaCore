@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import type { SafetyRequirementRole } from '@riacore/app-contracts';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../../../../api/riacore';
 import { useWorkspaceQueryEnabled } from '../../../../../hooks/useWorkspaceQueryEnabled';
@@ -227,12 +228,12 @@ export function usePropagationsForComponent(structuralNodeId: number | undefined
   });
 }
 
-export function useRequirementsForFm(fmNodeId: number | undefined) {
+export function useRequirementsForFm(fmNodeId: number | undefined, role?: SafetyRequirementRole) {
   const workspaceQueryEnabled = useWorkspaceQueryEnabled();
 
   return useQuery({
-    queryKey: ['safety.requirementsForFm', fmNodeId],
-    queryFn: () => api.safety.getRequirementsForFm(fmNodeId!),
+    queryKey: ['safety.requirementsForFm', fmNodeId, ...(role ? [role] : [])],
+    queryFn: () => role ? api.safety.getRequirementsForFm(fmNodeId!, role) : api.safety.getRequirementsForFm(fmNodeId!),
     enabled: workspaceQueryEnabled && fmNodeId !== undefined,
   });
 }
@@ -277,23 +278,35 @@ export function useNoteParent(noteNodeId: number | undefined) {
   });
 }
 
-export function useDirectRequirementsForFm(fmNodeId: number | undefined) {
+export function useDirectRequirementsForFm(fmNodeId: number | undefined, role?: SafetyRequirementRole) {
   const workspaceQueryEnabled = useWorkspaceQueryEnabled();
 
   return useQuery({
-    queryKey: ['safety.directRequirementsForFm', fmNodeId],
-    queryFn: () => api.safety.getDirectRequirementsForFm(fmNodeId!),
+    queryKey: ['safety.directRequirementsForFm', fmNodeId, ...(role ? [role] : [])],
+    queryFn: () => role ? api.safety.getDirectRequirementsForFm(fmNodeId!, role) : api.safety.getDirectRequirementsForFm(fmNodeId!),
     enabled: workspaceQueryEnabled && fmNodeId !== undefined,
   });
 }
 
-export function useSearchRequirementsAcrossNamespaces(query: string) {
+export function useImportedRequirementSources(namespace: string, connectedSources: string[], enabled: boolean) {
+  const workspaceQueryEnabled = useWorkspaceQueryEnabled();
+  return useQuery({
+    queryKey: ['safety.importedRequirementSources', namespace, connectedSources],
+    queryFn: () => api.safety.listImportedRequirementSources(namespace),
+    enabled: workspaceQueryEnabled && !!namespace && enabled,
+  });
+}
+
+/** Rerun the picker search when the analysis gains or loses an input namespace. */
+export function useSearchRequirementsAcrossNamespaces(
+  query: string, namespace: string, connectedSources: string[], role?: SafetyRequirementRole,
+) {
   const workspaceQueryEnabled = useWorkspaceQueryEnabled();
 
   return useQuery({
-    queryKey: ['safety.requirementSearch', query],
-    queryFn: () => api.safety.searchRequirementsAcrossNamespaces(query),
-    enabled: workspaceQueryEnabled && query.trim().length >= 2,
+    queryKey: ['safety.requirementSearch', 'connectedRequirements', query, namespace, connectedSources, role],
+    queryFn: () => api.safety.searchRequirementsAcrossNamespaces(query, namespace, role, 'connectedRequirements'),
+    enabled: workspaceQueryEnabled && connectedSources.length > 0 && query.trim().length >= 2,
     staleTime: 30_000,
   });
 }

@@ -42,14 +42,13 @@
 import { AsilSelect } from './AsilSelect';
 import { useCallback, useMemo, useState } from 'react';
 import { Alert, App, Empty, Input, Modal, Space, Spin, Tag, theme } from 'antd';
-import { useQueryClient } from '@tanstack/react-query';
+import { readCopiedMalfunction } from '../utils/readCopiedMalfunction';
 import { usePropagationsForComponent } from '../hooks/useSafetyQueries';
 import { usePasteMalfunction } from '../hooks/useSafetyMutations';
 import { toRows } from '../utils/malfunctionTableHelpers';
 import type { SelectedTreeElement } from '../types';
 import type { MalfunctionRow } from '../utils/malfunctionTableHelpers';
 import { useWorkspaceStore } from '../../../../../store/workspaceStore';
-import type { CopiedMalfunctionData } from '../../../../../store/workspaceStore';
 import { CreateMalfunctionModal } from './CreateMalfunctionModal';
 import { useSafetyProfileMetadata } from '../hooks/useSafetyProfileMetadata';
 
@@ -71,7 +70,8 @@ const TABLE_COLUMNS: ResizableColumn[] = [
   { key: 'element', title: 'Element', min: 140, default: 220 },
   { key: 'name', title: 'Malfunction', min: 140, default: 220 },
   { key: 'description', title: 'Description', min: 200, default: 360 },
-  { key: 'asil', title: 'ASIL', min: 70, default: 100 },
+  // The 70px ASIL editor plus 4px of padding on each side.
+  { key: 'asil', title: 'ASIL', min: 78, default: 78 },
 ];
 
 const COLUMN_WIDTHS_STORAGE_KEY = 'riacore.malfunctionTable.columnWidths';
@@ -215,43 +215,23 @@ export function MalfunctionTableView({
   const handleAddMalfunctionToElement = openCreateModal;
 
   // ── Copy / paste ──────────────────────────────────────────────────────────
-  const qc = useQueryClient();
   const copiedMalfunction = useWorkspaceStore((s) => s.copiedMalfunction);
   const setCopiedMalfunction = useWorkspaceStore((s) => s.setCopiedMalfunction);
   const pasteMalfunction = usePasteMalfunction(workspaceKey, triggerAutoSave);
 
   const handleCopyRow = useCallback(
-    (row: MalfunctionRow) => {
-      // Optionally read cached risk rating data — no-op if not in cache.
-      const rr = qc.getQueryData<{ attributes?: Record<string, unknown> }>([
-        'safety.riskRating',
-        row.fmNodeId,
-      ]);
-
-      const payload: CopiedMalfunctionData = {
-        sourceNodeId: row.fmNodeId,
-        sourceNamespace: row.namespace,
-        name: row.name,
-        description: row.description,
-        asil: row.asil || undefined,
-        riskRating: rr
-          ? {
-              severity: String(rr.attributes?.has_severity ?? '') || undefined,
-              occurrence: String(rr.attributes?.has_occurrence_level ?? '') || undefined,
-              detection: String(rr.attributes?.has_detection_level ?? '') || undefined,
-              note: String(rr.attributes?.risk_rating_note ?? '') || undefined,
-            }
-          : null,
-        // Tasks / requirements are not cached in table context — omit for now.
-        safetyTaskNodeIds: [],
-        requirementNodeIds: [],
-        directRequirementNodeIds: [],
-      };
-
-      setCopiedMalfunction(payload);
-      void message.success(`"${row.name}" copied to clipboard`);
+    async (row: MalfunctionRow) => {
+      try {
+        setCopiedMalfunction(await readCopiedMalfunction({
+          sourceNodeId: row.fmNodeId, sourceNamespace: row.namespace, name: row.name,
+          description: row.description, asil: row.asil || undefined,
+        }));
+        void message.success(`"${row.name}" copied to clipboard`);
+      } catch (error: unknown) {
+        void message.error(error instanceof Error ? error.message : 'Failed to copy malfunction');
+      }
     },
-    [qc, setCopiedMalfunction, message],
+    [setCopiedMalfunction, message],
   );
 
   const handlePasteToRow = useCallback(
@@ -339,7 +319,6 @@ export function MalfunctionTableView({
 
         <AsilSelect
           size="small"
-          style={{ width: 110 }}
           value={filterAsil}
           onChange={setFilterAsil}
           emptyLabel="All ASIL"
@@ -458,6 +437,7 @@ export function MalfunctionTableView({
                 fmNodeId={modalState.fmNodeId}
                 namespace={namespace}
                 workspaceKey={workspaceKey}
+                onNavigateToNode={_onNavigateToNode}
                 triggerAutoSave={triggerAutoSave}
               />
             </Modal>
@@ -489,6 +469,7 @@ export function MalfunctionTableView({
               destroyOnHidden
             >
               <ReviewSection
+                onNavigateToNode={_onNavigateToNode}
                 key={modalState.fmNodeId}
                 fmNodeId={modalState.fmNodeId}
                 namespace={namespace}

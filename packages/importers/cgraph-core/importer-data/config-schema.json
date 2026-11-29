@@ -1,0 +1,103 @@
+{
+  "configVersion": 1,
+  "groups": [
+    {
+      "id": "source",
+      "title": "Generator Output",
+      "description": "Point at a directory the CGraph generator has already produced. The generator is a separate clang-based tool; this importer only reads its output."
+    },
+    {
+      "id": "elements",
+      "title": "Element Groups",
+      "description": "Select which parts of the code graph to import. A relationship is imported only when both of its endpoint concepts are selected."
+    }
+  ],
+  "properties": [
+    {
+      "key": "scan_result_dir",
+      "label": "CGraph Output Directory",
+      "type": "path",
+      "kind": "directory",
+      "required": true,
+      "requiredMessage": "Select the CGraph generator output directory",
+      "description": "Folder holding manifest.json, nodes/ and edges/. Absolute, or relative to the workspace root.",
+      "group": "source",
+      "order": 10,
+      "placeholder": "../out/cgraph or an absolute path"
+    },
+    {
+      "key": "project_dir",
+      "label": "Repository Root",
+      "type": "path",
+      "kind": "directory",
+      "description": "Optional. The root the generator's stable paths are relative to — used to open a file from a node, not to find the input.",
+      "group": "source",
+      "order": 20,
+      "placeholder": "../src or an absolute path"
+    },
+    {
+      "key": "elements",
+      "label": "Element Groups",
+      "type": "multiEnum",
+      "group": "elements",
+      "order": 10,
+      "options": [
+        {
+          "value": "structure",
+          "label": "Components & Files",
+          "description": "Directory groupings, files and their include graph."
+        },
+        {
+          "value": "symbols",
+          "label": "Functions & Variables",
+          "description": "Definitions, declarations, and symbols defined outside the analysed corpus."
+        },
+        {
+          "value": "call_graph",
+          "label": "Call Graph",
+          "description": "Calls, out-of-corpus calls, function addresses taken without calling, and argument bindings."
+        },
+        {
+          "value": "data_access",
+          "label": "Data Access",
+          "description": "Reads, writes and read-modify-writes of the objects an expression names."
+        },
+        {
+          "value": "types",
+          "label": "Named Types",
+          "description": "Records, enums, typedefs and builtins. The change-impact layer, and the bulk of the graph."
+        },
+        {
+          "value": "parameters",
+          "label": "Parameters & Returns",
+          "description": "Function ports: one node per parameter and return value. Endpoints of argument bindings and data flow."
+        },
+        {
+          "value": "members",
+          "label": "Record Members",
+          "description": "One node per struct or union field. Needs Named Types. What a dereference through a field is attributed to."
+        },
+        {
+          "value": "registration",
+          "label": "Registration",
+          "description": "Callback addresses and object references stored in initialisers."
+        },
+        {
+          "value": "asm_sites",
+          "label": "Inline Assembly",
+          "description": "Statements whose effects static analysis cannot see."
+        },
+        {
+          "value": "indirect_calls",
+          "label": "Indirect Call Sites",
+          "description": "One node per call through a function pointer, and where the pointer is read from."
+        },
+        {
+          "value": "value_analysis",
+          "label": "Value Analysis",
+          "description": "May-read, may-write, dispatch targets, data flow and hardware regions from the value analysis. Off gives an AST-only graph."
+        }
+      ]
+    }
+  ]
+}

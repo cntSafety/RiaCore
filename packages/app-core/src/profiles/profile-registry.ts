@@ -77,7 +77,7 @@ const BUILT_IN_PROFILES: AuthoredProfileDescriptor[] = [
   {
     profileId: 'safety-core',
     label: 'SW Safety Analysis',
-    version: '4.0.6',
+    version: '4.1.1',
     description: 'FMEA-style safety analysis authored profile.',
     metamodelName: 'SAFETY_ANALYSIS',
     // Composed from the shared base + a thin SW-safety overlay.
@@ -92,7 +92,7 @@ const BUILT_IN_PROFILES: AuthoredProfileDescriptor[] = [
   {
     profileId: 'system-safety-core',
     label: 'System Safety Analysis',
-    version: '1.0.0',
+    version: '1.1.1',
     description: 'System-level FMEA-style safety analysis authored profile. Reuses the Safety Analysis editor.',
     metamodelName: 'SYSTEM_SAFETY_ANALYSIS',
     // Composed from the shared base + a thin system-safety overlay.
@@ -122,7 +122,7 @@ const BUILT_IN_PROFILES: AuthoredProfileDescriptor[] = [
   {
     profileId: 'monitoring-core',
     label: 'Monitoring Analysis',
-    version: '1.0.0',
+    version: '1.1.1',
     description: 'Monitoring analysis authored profile. Shares the FMEA base with the safety profiles; occurrence = likelihood of the monitored fault, detection = runtime monitoring capability. Reuses the Safety Analysis editor.',
     metamodelName: 'MONITORING_ANALYSIS',
     // Composed from the shared base + a thin monitoring overlay instead of a
@@ -140,7 +140,7 @@ const BUILT_IN_PROFILES: AuthoredProfileDescriptor[] = [
   {
     profileId: 'sotif-core',
     label: 'SOTIF Analysis',
-    version: '1.0.0',
+    version: '1.1.1',
     description:
       'SOTIF analysis authored profile. Shares the FMEA base with the safety profiles but characterises each no-fault concern by its functional insufficiencies and triggering conditions instead of a Severity/Occurrence/Detection risk rating; Risk Rating is reduced to a free-text residual-risk argument. Reuses the Safety Analysis editor.',
     metamodelName: 'SOTIF_ANALYSIS',

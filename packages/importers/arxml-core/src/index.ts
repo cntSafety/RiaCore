@@ -26,7 +26,7 @@
 
 import { importerAssetPath } from '@riacore/importer-sdk';
 import type { ImporterDescriptor } from '@riacore/importer-sdk';
-import { createArxmlRuntime } from './arxml-runtime.js';
+import { arxmlImporter } from './arxml-runtime.js';
 
 /**
  * Resolve the absolute path to the LinkML metamodel schema file.
@@ -43,7 +43,7 @@ const metamodelPath = importerAssetPath('@riacore/importer-arxml', 'importer-dat
 const configTemplatePath = importerAssetPath('@riacore/importer-arxml', 'importer-data/config-template/arxml-import-config.yaml', __dirname);
 
 /**
- * ARXML importer descriptor — metadata + factory for the orchestration layer.
+ * ARXML importer descriptor — metadata for the orchestration layer.
  */
 export const arxmlImporterDescriptor: ImporterDescriptor = {
   name: 'arxml',
@@ -51,11 +51,13 @@ export const arxmlImporterDescriptor: ImporterDescriptor = {
   sourceType: 'arxml_file',
   metamodelPath,
   configTemplatePath,
-  createRuntime: () => createArxmlRuntime(),
 };
 
 // Re-export key types consumers might need
-export type { ImporterDescriptor, ImporterRuntime, ImporterContext, ImporterResult } from '@riacore/importer-sdk';
+export type { ImporterDescriptor } from '@riacore/importer-sdk';
+
+/** The importer definition (`ria-importer/1`), served by the SDK harness. */
+export { arxmlImporter };
 
 // Re-export metamodel-loader utilities for the orchestration layer
 export { loadSchema, registerMetamodelFromSchema } from './metamodel-loader.js';

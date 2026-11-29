@@ -119,13 +119,15 @@ import { useAutoSaveStatusStore } from '../store/autoSaveStatusStore';
 import { useCanvasAutoSave } from '../hooks/useCanvasAutoSave';
 import { ImpactReportPanel } from '../modules/import/ImpactReportPanel';
 import { useImportRunStore, type ImportImpactResult } from '../store/importRunStore';
+import { isDiskSpaceError, reportDiskSpaceError } from '../lib/diskSpaceError';
 import { UpdateFromBranchModal } from '../modules/import/UpdateFromBranchModal';
 import { useWorkspaceGitConfig } from '../api/git-hooks';
 import { MergeFromBranchModal } from './MergeFromBranchModal';
 import { SupervisedMergeFromBranchModal } from './SupervisedMergeFromBranchModal';
-import type { ImportSourceInfo, NamespaceInfo, NamespaceCheckSummary } from '@riacore/app-contracts';
+import type { ImportSourceInfo, ImporterInfo, NamespaceInfo, NamespaceCheckSummary } from '@riacore/app-contracts';
 import { useLoadCheckSummary } from '../hooks/useChecks';
 import { getNamespaceDecorationBySourceType, getNamespaceDecorationByMetamodel } from '../lib/namespaceTypeDecoration';
+import { useImporterCatalog } from '../hooks/useImporterCatalog';
 import { logOpEvent } from '../lib/opTrace';
 import { invalidateAfterContentChange } from '../hooks/workspaceCacheReset';
 
@@ -143,13 +145,16 @@ interface AuthoredNsCardData {
 }
 
 // ── Import source type icon ───────────────────────────────────────────────────
-// Maps a SourceMaster sourceType to a distinct icon + label so the different
-// kinds of imports (ARXML, SW Requirements, SysML, TS symbols) are visually
+// Maps a SourceMaster sourceType to the importer manifest presentation (icon,
+// label, accent) so the different kinds of imports are visually
 // distinguishable on the canvas. Delegates to the shared namespaceTypeDecoration
 // module so the same icon/color show up for the same namespace kind in the
 // safety-analysis tree (see NamespaceTreePanel.tsx).
-function getSourceTypeIcon(sourceType: string): { icon: React.ReactNode; label: string; accent: string } {
-  const decoration = getNamespaceDecorationBySourceType(sourceType);
+/** Source importer statuses that still run (plan WP17: the two version statuses are offers). */
+const RUNNABLE_IMPORTER_STATUSES = new Set(['ok', 'newer-version-available', 'metamodel-update-available']);
+
+function getSourceTypeIcon(sourceType: string, importers: ImporterInfo[] | undefined): { icon: React.ReactNode; label: string; accent: string } {
+  const decoration = getNamespaceDecorationBySourceType(sourceType, importers);
   const IconComponent = decoration.icon;
   return { icon: <IconComponent />, label: decoration.label, accent: decoration.color };
 }
@@ -394,6 +399,7 @@ function ImporterCardItem({
   isConfigured?: boolean;
 }) {
   const { token } = useToken();
+  const importers = useImporterCatalog();
 
   // Backend activeImport is the authority for running state.
   const hasCompletedImport = source.lastRunStatus === 'completed';
@@ -430,13 +436,24 @@ function ImporterCardItem({
     status === 'dirty'     ? <WarningOutlined /> :
     <CloseCircleOutlined />;
 
-  const typeIcon = getSourceTypeIcon(source.sourceType);
+  const typeIcon = getSourceTypeIcon(source.sourceType, importers);
 
   const canView = source.lastRunStatus === 'completed';
   // A source is runnable when its mandatory config fields are filled. While the
   // config hasn't loaded yet (isConfigured === undefined) we don't block — we'd
   // rather let the backend surface a helpful error than silently prevent a run.
   const notConfigured = isConfigured === false;
+  // An importer that is disabled, missing, blocked, conflicted or awaiting
+  // approval (plans WP13, WP16) cannot run, re-import or update from a
+  // branch; the namespace it produced stays browsable. The two version
+  // statuses (plan WP17) are offers and do not stop a run.
+  const importerUnavailable = !!source.importerStatus && !RUNNABLE_IMPORTER_STATUSES.has(source.importerStatus);
+  const importerReason = importerUnavailable
+    ? (source.importerStatusMessage ?? (source.importerStatus === 'missing' ? 'Its importer is not installed' : 'Its importer is disabled in Settings › Importers'))
+    : undefined;
+  const importerOffer = source.importerStatus === 'newer-version-available' || source.importerStatus === 'metamodel-update-available'
+    ? source.importerStatusMessage
+    : undefined;
 
   return (
     <div>
@@ -475,7 +492,7 @@ function ImporterCardItem({
                   {
                     key: 'update-from-branch',
                     label: 'Run update from branch',
-                    disabled: !source.lastRunStatus || source.lastRunStatus === 'running',
+                    disabled: !source.lastRunStatus || source.lastRunStatus === 'running' || importerUnavailable,
                   },
                   { type: 'divider' },
                   { key: 'config', label: 'Config', icon: <SettingOutlined /> },
@@ -522,10 +539,10 @@ function ImporterCardItem({
                 View
               </Button>
             )}
-            <Tooltip title={notConfigured ? 'Configure mandatory fields before running (click ⋯ → Config)' : undefined}>
+            <Tooltip title={importerReason ?? (notConfigured ? 'Configure mandatory fields before running (click ⋯ → Config)' : importerOffer)}>
               <Button size="small" type={status === 'running' ? 'default' : 'primary'}
                 icon={<PlayCircleOutlined />} onClick={() => onRun(source.sourceId)}
-                disabled={!!anyRunning || notConfigured} style={{ fontSize: 11 }}>
+                disabled={!!anyRunning || notConfigured || importerUnavailable} style={{ fontSize: 11 }}>
                 Run
               </Button>
             </Tooltip>
@@ -768,12 +785,13 @@ function AuthoredNamespaceCardItem({
   filesCorrupted?: boolean;
 }) {
   const { token } = useToken();
-  // Safety-Analysis: warm orange, distinct from the green Sphinx-Needs import
+  const importers = useImporterCatalog();
+  // Safety-Analysis: warm orange, distinct from the green requirements import
   // tiles. Security-Analysis: an amber/gold accent, distinct from both Safety
   // (orange) and Import tiles (blue/green/purple), paired with a scan-style
   // icon instead of Safety's certificate shield. Resolved from the shared
   // namespaceTypeDecoration module so this matches the safety-analysis tree.
-  const analysisDecoration = getNamespaceDecorationByMetamodel(ns.standard);
+  const analysisDecoration = getNamespaceDecorationByMetamodel(ns.standard, importers);
   const accent = analysisDecoration?.color ?? token.colorWarning;
   const AnalysisIcon = analysisDecoration?.icon ?? SafetyCertificateOutlined;
   const checkSummaryQuery = useLoadCheckSummary(ns.name);
@@ -1507,13 +1525,35 @@ export function WorkspaceCanvas({
   // staleTime: Infinity) so we can gate the Run button on mandatory fields being
   // filled. Returns Map<sourceId, boolean>; absent = config not yet loaded.
   const importSourcesReadiness = useImportSourcesReadiness(importSources, workingDir, dbOpen);
+
+  // Backend tracks each source; the session store covers the entire batch,
+  // including persistence/refresh gaps and canvas remounts between sources.
+  const { data: activeImport } = useActiveImport();
+  const activeImportSourceId = activeImport?.sourceId ?? null;
+
+  // A run writes a reserved staging namespace until it is published, and
+  // per-namespace statistics exclude reserved namespaces. While it runs, the
+  // running source's card therefore shows the run's live written counts
+  // (polled with the active import) in place of the published ones.
+  const writtenConcepts = activeImport?.written?.concepts;
+  const writtenRelationships = activeImport?.written?.relationships;
+  const activeTarget = activeImportSourceId
+    ? importSources.find((s) => s.sourceId === activeImportSourceId)?.targetNamespace
+    : undefined;
   const namespaceStatsMap = useMemo(() => {
     const map = new Map<string, NamespaceStats>();
     for (const stats of namespaceStatsList) {
       map.set(stats.name, stats);
     }
+    if (activeTarget && writtenConcepts !== undefined && writtenRelationships !== undefined) {
+      map.set(activeTarget, {
+        name: activeTarget,
+        node_count: writtenConcepts,
+        edge_count: writtenRelationships,
+      });
+    }
     return map;
-  }, [namespaceStatsList]);
+  }, [namespaceStatsList, activeTarget, writtenConcepts, writtenRelationships]);
   const authoredNamespaces: AuthoredNsCardData[] = namespaces
     .filter((ns: NamespaceInfo) => ns.role === 'authored')
     .map((ns: NamespaceInfo) => ({
@@ -1524,10 +1564,6 @@ export function WorkspaceCanvas({
       role: 'authored',
     }));
 
-  // Backend tracks each source; the session store covers the entire batch,
-  // including persistence/refresh gaps and canvas remounts between sources.
-  const { data: activeImport } = useActiveImport();
-  const activeImportSourceId = activeImport?.sourceId ?? null;
   const importAllInProgress = useImportRunStore((s) => s.importAllInProgress);
   // `useActiveImport` polls on a 2 s interval, so the backend lock is not
   // visible for up to two seconds after a run starts. `activeRuns` is written
@@ -1702,6 +1738,7 @@ export function WorkspaceCanvas({
       });
       setLastImportRunId(result.runId);
     } catch (err) {
+      if (reportDiskSpaceError(modal, err)) return;
       const raw = err instanceof Error ? err.message : String(err);
       void message.error(friendlyErrorMessage(raw), 8);
     }
@@ -1722,6 +1759,7 @@ export function WorkspaceCanvas({
       });
       setLastImportRunId(result.runId);
     } catch (err) {
+      if (reportDiskSpaceError(modal, err)) return;
       const raw = err instanceof Error ? err.message : String(err);
       void message.error(friendlyErrorMessage(raw), 8);
     }
@@ -1781,6 +1819,9 @@ export function WorkspaceCanvas({
     let failed = 0;
     const errors: string[] = [];
     const succeeded: { sourceName: string; runId: string }[] = [];
+    // A disk-space failure stops the whole run: every later source would hit it too.
+    let diskSpaceError: unknown = null;
+    let diskSpaceSource = '';
     try {
       for (let i = 0; i < runnable.length; i++) {
         if (useImportRunStore.getState().session !== importSession) return;
@@ -1790,6 +1831,11 @@ export function WorkspaceCanvas({
           const result = await runSourceMutation.mutateAsync({ sourceId: src.sourceId, sourceName: src.name });
           succeeded.push({ sourceName: src.name, runId: result.runId });
         } catch (err) {
+          if (isDiskSpaceError(err)) {
+            diskSpaceError = err;
+            diskSpaceSource = src.name;
+            break;
+          }
           failed++;
           errors.push(`${src.name}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -1801,6 +1847,19 @@ export function WorkspaceCanvas({
       }
     }
     if (useImportRunStore.getState().session !== importSession) return;
+    if (diskSpaceError) {
+      const skipped = runnable.length - succeeded.length - failed - 1;
+      reportDiskSpaceError(
+        modal,
+        diskSpaceError,
+        `Run All Imports stopped at ${diskSpaceSource}: not enough disk space`,
+      );
+      if (skipped > 0) {
+        void message.warning(`${skipped} remaining source${skipped === 1 ? ' was' : 's were'} not imported.`, 8);
+      }
+      if (succeeded.length > 0) setImportAllResults(succeeded);
+      return;
+    }
     if (failed === 0) {
       setImportAllResults(succeeded);
     } else {
@@ -1841,6 +1900,7 @@ export function WorkspaceCanvas({
         useWorkspaceStore.getState().resetWorkspaceState();
       }
     } catch (err) {
+      if (reportDiskSpaceError(modal, err, 'Update from repo stopped: not enough disk space')) return;
       void message.error(`Update from repo failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setUpdatingFromRepoSourceId(null);

@@ -18,70 +18,78 @@
  *
  */
 /**
- * Graph-engine selection.
+ * The graph engine: RiaGraph, and how a workspace finds its binding.
  *
- * RiaCore runs on one of two graph engines with the same Node.js API:
+ * RiaGraph is RiaCore's only graph engine (native namespaces, decision D1:
+ * docs/knowledge/persistence/native-namespaces.md). The desktop packages ship
+ * the build pinned in apps/desktop-host/riagraph.lock.json; in development it
+ * is the fetched or locally built binding (see resolveRiaGraph).
  *
- *  - `ladybug`  — `@ladybugdb/core`, the fallback a workspace can be switched
- *                 to if RiaGraph causes problems.
- *  - `riagraph` — RiaGraph, the fork that replaces it and the default;
- *                 shipped with the desktop packages (the build pinned in
- *                 apps/desktop-host/riagraph.lock.json). In development: the
- *                 fetched or locally built binding (see resolveRiaGraph).
+ * `<workspace>/graph-engine.json` may point a workspace at another RiaGraph
+ * binding; a test campaign can force one configuration onto every workspace
+ * by pointing `RIACORE_GRAPH_ENGINE_CONFIG` at a config file. The former
+ * ladybug engine and cross-engine shadow mode are retired: a configuration
+ * that names ladybug, lists two engines or uses the `"engine": "dual"` form is
+ * refused at open with a message that says how to fix it, and nothing is
+ * deleted.
  *
- * and any list of them. The first engine is the master: its results (and
- * errors) are what the application sees, so behaviour is exactly that of the
- * master alone. The others run as shadows, their results are compared with
- * the master's and every mismatch is recorded (see graph-engine-dual.ts and
- * graph-engine-select.ts). ladybug and RiaGraph can shadow each other, which is
- * how a workspace moves from one to the other with the old engine checking the
- * new one.
+ * A process loads at most one RiaGraph binding (see loadRiaGraph): opening a
+ * workspace configured for another binding directory raises
+ * GraphEngineProcessSwitchError before anything is touched, and the desktop
+ * worker restarts to open it.
  *
- * The engines are chosen per workspace by `<workspace>/graph-engine.json`. A test
- * campaign can force one configuration onto every workspace — including the
- * throwaway ones tests create — by pointing `RIACORE_GRAPH_ENGINE_CONFIG` at a
- * config file. Without either, the engine is the default, RiaGraph;
- * `{ "engines": ["ladybug"] }` switches a workspace to the ladybug fallback.
+ * Callers keep passing the *logical* path `<workspace>/db`; the database is
  *
- * A process loads at most one of the two native engines (see lbug()): opening
- * a workspace on the other one raises GraphEngineProcessSwitchError before
- * anything is touched, and the desktop worker restarts to open it.
+ *   <workspace>/db.riag        RiaGraph    (+ db.riag.wal)
  *
- * Each engine has its own database file, so they can never open (and,
- * in RiaGraph's case, irreversibly upgrade) each other's files:
- *
- *   <workspace>/db             ladybug     (+ db.wal)
- *   <workspace>/db.riag        RiaGraph    (+ db.riag.wal)  — the default
- *   <workspace>/db.dual/       ladybug + RiaGraph bookkeeping: sync marker, statement journal
- *   <workspace>/db.dual.<e>/   statement journal of the pair of the master and shadow <e>
- *
- * Callers keep passing the *logical* path `<workspace>/db`; the mapping to the
- * physical files happens here.
+ * Files the retired engines left (`db`, `db.wal`, `db.dual/`, `db.dual.<e>/`)
+ * stay untouched and git-ignored; RiaCore no longer reads them.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
-import type lbugModule from '@ladybugdb/core';
 import { z } from 'zod';
 
-export type GraphEngineName = 'ladybug' | 'riagraph';
-/** `dual` stands for a list of both engines: the first is the master, the others shadow it. */
-export type GraphEngineMode = GraphEngineName | 'dual';
+export type GraphEngineName = 'riagraph';
 
 // ── Engine-neutral view of the binding API ───────────────────────────────────
-// Both bindings expose the same classes (RiaGraph renamed only identifiers),
-// so these describe the subset RiaCore uses, structurally.
+// The subset of the RiaGraph Node.js binding RiaCore uses, structurally.
 
 export type GraphRow = Record<string, unknown>;
 
 export interface GraphQueryResult {
   getAll(): Promise<GraphRow[]>;
   close(): void | Promise<void>;
+  /**
+   * Row-by-row fetching (the read-only query gate of plan WP19 uses it to
+   * stop at its row and byte budgets). Optional because buffered and test
+   * results need not offer it.
+   */
+  hasNext?(): boolean;
+  getNextSync?(): GraphRow | null;
+  getNext?(): Promise<GraphRow | null>;
+  getColumnNames?(): Promise<string[]> | string[];
 }
 
 export interface GraphPreparedStatement {
   isSuccess(): boolean;
   getErrorMessage(): string;
+}
+
+/** Versioned capabilities of the engine's independently enforced contributed-query scope. */
+export interface GraphReadOnlyQueryCapabilities {
+  version: 1;
+  allocationVolume: boolean;
+  workUnits: boolean;
+  cancellation: boolean;
+  graphReadOnly: boolean;
+  noFileEffects: boolean;
+}
+
+export interface GraphReadOnlyQueryLimits {
+  /** Cumulative temporary-buffer allocation volume; freeing does not replenish it. Not RSS. */
+  maxAllocationBytes: number;
+  maxWorkUnits: number;
 }
 
 export interface GraphConnection {
@@ -92,20 +100,28 @@ export interface GraphConnection {
     params?: Record<string, unknown>,
   ): Promise<GraphQueryResult | GraphQueryResult[]>;
   close(): Promise<void>;
+  /**
+   * Abort a statement of this connection that runs longer than this (the
+   * engine stops its own work and reports "Interrupted"). Used by the
+   * read-only query gate (plan WP19).
+   */
+  setQueryTimeout?(timeoutInMs: number): void;
+  setMaxNumThreadForExec?(threads: number): void;
+  getReadOnlyQueryCapabilities?(): GraphReadOnlyQueryCapabilities | null;
+  /** Requires an existing read-only transaction; controls cover preparation, execution and fetching. */
+  beginReadOnlyQuery?(limits: GraphReadOnlyQueryLimits): bigint;
+  /** Thread-safe while prepare/execute is pending. A completed/other token must return false. */
+  cancelReadOnlyQuery?(token: bigint): boolean;
+  /** End only after the owned native operation and result cursor have settled. */
+  endReadOnlyQuery?(token: bigint): boolean;
 }
 
 export interface GraphDatabase {
   close(): Promise<void>;
-  /**
-   * Optional step the opener runs right after constructing the database and
-   * before the schema is initialised: a multi-engine database uses it to bring
-   * a shadow engine that cannot read the master's file to the master's data.
-   */
-  afterOpen?(): Promise<void>;
 }
 
 export interface GraphEngineBinding {
-  readonly name: GraphEngineMode;
+  readonly name: GraphEngineName;
   readonly version: string;
   readonly Database: new (databasePath: string, bufferManagerSize?: number) => GraphDatabase;
   readonly Connection: new (database: GraphDatabase) => GraphConnection;
@@ -113,174 +129,101 @@ export interface GraphEngineBinding {
 
 // ── Configuration ────────────────────────────────────────────────────────────
 
-/** Per-workspace config file name, next to the `db` file. */
+/** Per-workspace config file name, next to the database. */
 export const GRAPH_ENGINE_CONFIG_FILE = 'graph-engine.json';
 /** Path of a config file that overrides every workspace's own (test campaigns). */
 export const GRAPH_ENGINE_CONFIG_ENV = 'RIACORE_GRAPH_ENGINE_CONFIG';
 
-/** Engine of a workspace whose configuration names none. ladybug remains available as the fallback. */
+/** The engine of every workspace. */
 export const BUILT_IN_DEFAULT_GRAPH_ENGINE = 'riagraph' as const;
 /**
- * Overrides the built-in default for a process (`ladybug` or `riagraph`), e.g. to
- * run a test campaign on the fallback engine. Not a user setting: a user
- * switches a workspace with its `graph-engine.json`, which always wins.
+ * Formerly switched a process to the ladybug fallback. Only `riagraph` (or
+ * unset) is accepted now; any other value is refused with a message saying so.
  */
 export const DEFAULT_GRAPH_ENGINE_ENV = 'RIACORE_DEFAULT_GRAPH_ENGINE';
 
-export function defaultGraphEngine(): 'ladybug' | 'riagraph' {
+/** Throws when `RIACORE_DEFAULT_GRAPH_ENGINE` asks for an engine other than RiaGraph. */
+export function defaultGraphEngine(): GraphEngineName {
   const value = process.env[DEFAULT_GRAPH_ENGINE_ENV];
-  if (!value) return BUILT_IN_DEFAULT_GRAPH_ENGINE;
-  if (value === 'ladybug' || value === 'riagraph') return value;
-  throw new Error(`${DEFAULT_GRAPH_ENGINE_ENV} is '${value}'; expected 'ladybug' or 'riagraph'`);
-}
-
-/** The default engine for file helpers, which must not throw on a bad override. */
-function defaultEngineForFiles(): GraphEngineName {
-  try {
-    return defaultGraphEngine();
-  } catch {
-    return BUILT_IN_DEFAULT_GRAPH_ENGINE;
-  }
+  if (!value || value === 'riagraph') return BUILT_IN_DEFAULT_GRAPH_ENGINE;
+  throw new Error(
+    `${DEFAULT_GRAPH_ENGINE_ENV} is '${value}', but RiaGraph is the only graph engine ` +
+    `(ladybug and shadow mode are retired). Unset ${DEFAULT_GRAPH_ENGINE_ENV} or set it to 'riagraph'.`,
+  );
 }
 
 /** Path of the RiaGraph Node.js package directory, when not configured in the file. */
 export const RIAGRAPH_MODULE_ENV = 'RIACORE_RIAGRAPH_MODULE';
 
-/**
- * Keys whose values the engine generates from its own storage layout rather
- * than from data: the internal `{offset, table}` ids on node and rel values.
- * Two correct engines are free to disagree on them.
- */
-export const DEFAULT_ENGINE_GENERATED_KEYS = ['_id', '_src', '_dst'];
-
 const RiaGraphOptionsShape = {
-  /** Directory of the RiaGraph Node.js package (relative to this file). */
+  /** Directory of the RiaGraph Node.js package (relative to the config file). */
   modulePath: z.string().optional(),
 };
 
 const RiaGraphOptionsSchema = z.object(RiaGraphOptionsShape).strict();
 
-/** One entry of `engines`: an engine name, or an object carrying that engine's settings. */
+/** The one entry of `engines`: `"riagraph"`, or an object carrying its settings. */
 const EngineEntrySchema = z.union([
-  z.enum(['ladybug', 'riagraph']),
-  z.object({ engine: z.literal('ladybug') }).strict(),
+  z.literal('riagraph'),
   z.object({ engine: z.literal('riagraph'), ...RiaGraphOptionsShape }).strict(),
 ]);
 
-export type ResolvedEngineEntry =
-  | { engine: 'ladybug' }
-  | ({ engine: 'riagraph' } & z.infer<typeof RiaGraphOptionsSchema>);
-
-/**
- * Checks on an ordered engine list. The first engine is the master (the
- * application sees its results and its file drives the workspace lifecycle);
- * the rest shadow it. Throws a message naming the rule that is broken.
- */
-export function validateEngineList(engines: readonly GraphEngineName[]): void {
-  const seen = new Set<GraphEngineName>();
-  for (const engine of engines) {
-    if (seen.has(engine)) throw new Error(`engine '${engine}' is listed twice`);
-    seen.add(engine);
-  }
-}
-
-/** Mismatch records written per session by default; later mismatches are only counted. */
-export const DEFAULT_MAX_MISMATCH_RECORDS = 100;
-/** How long a shadow may take beyond the master's answer before it is given up, by default. */
-export const DEFAULT_SHADOW_TIMEOUT_MS = 120_000;
-
-const DualOptionsSchema = z.object({
-  /** Where mismatch records and reproduction bundles go (relative to this file). Default: <workspace>/logs/graph-engine-mismatches */
-  mismatchLogDir: z.string().optional(),
-  /** `log` records and continues; `throw` additionally fails the statement with GraphEngineMismatchError. */
-  onMismatch: z.enum(['log', 'throw']).default('log'),
-  /**
-   * Keep the statement journal (and the seed copy) that makes mismatches
-   * replayable. Off by default: it grows with every statement. Test campaigns
-   * turn it on.
-   */
-  journal: z.boolean().default(false),
-  /** Mismatch records written per session; later ones are counted only. 0: no limit. */
-  maxMismatchRecords: z.number().int().min(0).default(DEFAULT_MAX_MISMATCH_RECORDS),
-  /**
-   * Milliseconds a shadow may still take once the master has answered. A
-   * shadow that takes longer is stopped and left out for the rest of the
-   * session, so it can never hold the application up. 0: wait indefinitely.
-   */
-  shadowTimeoutMs: z.number().int().min(0).default(DEFAULT_SHADOW_TIMEOUT_MS),
-  /** Result keys excluded from comparison because the engine generates them. */
-  engineGeneratedKeys: z.array(z.string()).default(DEFAULT_ENGINE_GENERATED_KEYS),
-}).strict();
-
 const RawGraphEngineConfigSchema = z.object({
-  /** Single engine, or `dual` for ladybug (master) + RiaGraph. Superseded by `engines`. */
-  engine: z.enum(['ladybug', 'riagraph', 'dual']).optional(),
-  /**
-   * Ordered list of engines, one or two. The first is the master, the other
-   * shadows it and is compared against it. Replaces `engine` and the
-   * `riagraph` settings block (put the settings in the entries).
-   */
-  engines: z.array(EngineEntrySchema).min(1).max(2).optional(),
+  /** Older single-engine spelling; superseded by `engines`. */
+  engine: z.literal('riagraph').optional(),
+  /** `["riagraph"]`, or one entry object with the binding settings. */
+  engines: z.array(EngineEntrySchema).length(1).optional(),
+  /** Binding settings for the older `engine` spelling. */
   riagraph: RiaGraphOptionsSchema.optional(),
-  dual: DualOptionsSchema.prefault({}),
 }).strict();
 
-/**
- * The configuration as the rest of app-core reads it. `engines` is the
- * normalised ordered list however the file spelled it; `engine` is the mode it
- * adds up to (a single engine, or `dual` for a pair); `riagraph` holds the
- * settings of that engine when it is listed.
- */
+/** The configuration as the rest of app-core reads it. */
 export interface GraphEngineConfig {
-  engine: GraphEngineMode;
-  engines: ResolvedEngineEntry[];
+  engine: GraphEngineName;
   riagraph: z.infer<typeof RiaGraphOptionsSchema>;
-  dual: z.infer<typeof DualOptionsSchema>;
 }
 
 const GraphEngineConfigSchema = RawGraphEngineConfigSchema.transform((raw, ctx): GraphEngineConfig => {
-  const fail = (message: string): never => {
-    ctx.addIssue({ code: 'custom', message });
+  if (raw.engines && (raw.engine !== undefined || raw.riagraph)) {
+    ctx.addIssue({ code: 'custom', message: '"engines" replaces "engine" and "riagraph": give the engine settings inside the entry' });
     return z.NEVER;
-  };
-  let entries: ResolvedEngineEntry[];
-  if (raw.engines) {
-    if (raw.engine !== undefined || raw.riagraph) {
-      return fail('"engines" replaces "engine" and "riagraph": give the engine settings inside the entries');
-    }
-    entries = raw.engines.map((e): ResolvedEngineEntry => (typeof e === 'string' ? { engine: e } : e));
-  } else {
-    const engine = raw.engine ?? defaultGraphEngine();
-    const named = engine === 'dual' ? ['ladybug', 'riagraph'] as const : [engine] as const;
-    if (raw.riagraph && !named.includes('riagraph' as never)) return fail('"riagraph" settings given but RiaGraph is not an engine of this configuration');
-    entries = named.map((name): ResolvedEngineEntry => {
-      if (name === 'riagraph') return { engine: name, ...(raw.riagraph ?? {}) };
-      return { engine: name };
-    });
   }
-  try {
-    validateEngineList(entries.map((e) => e.engine));
-  } catch (err) {
-    return fail(err instanceof Error ? err.message : String(err));
-  }
-  const riagraph = entries.find((e) => e.engine === 'riagraph');
-  const { engine: _r, ...riagraphOptions } = riagraph ?? { engine: 'riagraph' };
-  return {
-    engine: entries.length > 1 ? 'dual' : entries[0].engine,
-    engines: entries,
-    riagraph: riagraphOptions,
-    dual: raw.dual,
-  };
+  const entry = raw.engines?.[0];
+  const { engine: _engine, ...options } = typeof entry === 'object' ? entry : { engine: 'riagraph', ...(raw.riagraph ?? {}) };
+  return { engine: 'riagraph', riagraph: options };
 });
 
 export interface ResolvedGraphEngineConfig {
   config: GraphEngineConfig;
-  /** File the config came from, or null for the built-in default engine. */
+  /** File the config came from, or null for the built-in default. */
   source: string | null;
   /** Directory relative paths in the config resolve against. */
   baseDir: string;
 }
 
+/** What to write instead of a retired configuration. */
+const RETIRED_CONFIG_REMEDY =
+  'RiaGraph is the only graph engine (ladybug and shadow mode are retired). ' +
+  'Change the file to { "engines": ["riagraph"] } or delete it; nothing was changed or deleted.';
+
+/**
+ * Why `raw` is a configuration of the retired engines or shadow mode, or null.
+ * Checked before the schema so the message says how to fix the file rather
+ * than which key the schema did not expect.
+ */
+function retiredConfigProblem(raw: unknown): string | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const config = raw as Record<string, unknown>;
+  const entryName = (entry: unknown): unknown => (typeof entry === 'object' && entry !== null ? (entry as { engine?: unknown }).engine : entry);
+  if (config.engine === 'dual') return 'it selects shadow mode ("engine": "dual")';
+  if (config.engine === 'ladybug') return 'it selects the ladybug engine';
+  if (Array.isArray(config.engines)) {
+    if (config.engines.some((entry) => entryName(entry) === 'ladybug')) return 'it lists the ladybug engine';
+    if (config.engines.length > 1) return `it lists ${config.engines.length} engines (shadow mode)`;
+  }
+  if ('dual' in config) return 'it has shadow-mode settings ("dual")';
+  return null;
+}
 
 function readConfigFile(file: string): GraphEngineConfig {
   let raw: unknown;
@@ -289,6 +232,8 @@ function readConfigFile(file: string): GraphEngineConfig {
   } catch (err) {
     throw new Error(`Invalid graph engine config '${file}': ${err instanceof Error ? err.message : String(err)}`);
   }
+  const retired = retiredConfigProblem(raw);
+  if (retired) throw new Error(`Unsupported graph engine config '${file}': ${retired}. ${RETIRED_CONFIG_REMEDY}`);
   const parsed = GraphEngineConfigSchema.safeParse(raw);
   if (!parsed.success) {
     throw new Error(`Invalid graph engine config '${file}': ${parsed.error.message}`);
@@ -299,10 +244,12 @@ function readConfigFile(file: string): GraphEngineConfig {
 /**
  * Engine configuration for the workspace that owns `logicalDbPath`
  * (`<workspace>/db`). Precedence: `RIACORE_GRAPH_ENGINE_CONFIG`, then
- * `<workspace>/graph-engine.json`, then the default engine (RiaGraph unless the
- * process overrides it, see `DEFAULT_GRAPH_ENGINE_ENV`).
+ * `<workspace>/graph-engine.json`, then the built-in default. Throws for an
+ * invalid or retired configuration and for a `RIACORE_DEFAULT_GRAPH_ENGINE`
+ * other than `riagraph`.
  */
 export function resolveGraphEngineConfig(logicalDbPath: string): ResolvedGraphEngineConfig {
+  defaultGraphEngine();
   const workspaceDir = path.dirname(logicalDbPath);
   const override = process.env[GRAPH_ENGINE_CONFIG_ENV];
   if (override) {
@@ -319,94 +266,44 @@ export function resolveGraphEngineConfig(logicalDbPath: string): ResolvedGraphEn
   return { config: GraphEngineConfigSchema.parse({}), source: null, baseDir: workspaceDir };
 }
 
+/**
+ * The reason the workspace of `logicalDbPath` cannot be opened because of its
+ * engine configuration, or null when the configuration is usable. Never throws.
+ */
+export function graphEngineConfigError(logicalDbPath: string): string | null {
+  try {
+    resolveGraphEngineConfig(logicalDbPath);
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
 // ── Database files ───────────────────────────────────────────────────────────
 
-/** Physical database path of `engine` for the logical path `<workspace>/db`. */
-export function engineDbPath(logicalDbPath: string, engine: GraphEngineName): string {
-  switch (engine) {
-    case 'ladybug': return logicalDbPath;
-    case 'riagraph': return `${logicalDbPath}.riag`;
-  }
-}
-
-/**
- * Bookkeeping directory (sync marker, journal, seed snapshot) of the pair that
- * the shadow engine `shadow` forms with its master. RiaGraph keeps the name
- * the ladybug + RiaGraph pair always had.
- */
-export function dualStateDir(logicalDbPath: string, shadow: GraphEngineName = 'riagraph'): string {
-  return shadow === 'riagraph' ? `${logicalDbPath}.dual` : `${logicalDbPath}.dual.${shadow}`;
-}
-
-/**
- * The configured engines, master first, or null when the config file is
- * invalid. File helpers use this so that a broken config never makes them
- * guess at (or delete) the wrong engine's files; opening the database reports
- * the config error itself.
- */
-function configuredEnginesOrNull(logicalDbPath: string): GraphEngineName[] | null {
-  try {
-    return resolveGraphEngineConfig(logicalDbPath).config.engines.map((e) => e.engine);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Physical path of the primary database — the file whose existence drives the
- * workspace lifecycle. With a ladybug master this is the logical path itself.
- */
+/** Physical path of the RiaGraph database for the logical path `<workspace>/db`. */
 export function primaryDbPath(logicalDbPath: string): string {
-  return engineDbPath(logicalDbPath, (configuredEnginesOrNull(logicalDbPath) ?? [defaultEngineForFiles()])[0]);
+  return `${logicalDbPath}.riag`;
 }
 
-/**
- * Whether the workspace has a database for its configured master engine.
- * Shadows never make a database "missing": a stale one is rebuilt from the
- * master on open (see prepareDualFiles).
- */
+/** Whether the workspace has a RiaGraph database. */
 export function graphDbExists(logicalDbPath: string): boolean {
   return fs.existsSync(primaryDbPath(logicalDbPath));
 }
 
 /**
- * Whether the master's database file was last kept as the shadow of another
- * master, in a session that crashed, diverged from that master or never got
- * seeded (the pair's sync marker, graph-engine-dual.ts). Its data may differ
- * from what the workspace holds, so the lifecycle rebuilds it from ria-data
- * rather than open it as the workspace's database.
- */
-export function graphDbUntrusted(logicalDbPath: string): boolean {
-  const master = (configuredEnginesOrNull(logicalDbPath) ?? [defaultEngineForFiles()])[0];
-  try {
-    const marker = JSON.parse(fs.readFileSync(path.join(dualStateDir(logicalDbPath, master), 'state.json'), 'utf-8')) as {
-      open?: boolean; diverged?: boolean; pendingSeed?: boolean;
-    };
-    return !!(marker.open || marker.diverged || marker.pendingSeed);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Every file and directory the configured engines keep for `logicalDbPath`:
- * each engine's database and WAL, plus the bookkeeping directory
- * of every shadow pair — and the master's own, left from a time it was a
- * shadow, which describes a file that is being replaced.
+ * The files RiaCore keeps for `logicalDbPath`: the RiaGraph database and its
+ * WAL. Empty when the engine configuration is invalid or retired, so that a
+ * broken configuration never makes the lifecycle delete a database it was not
+ * able to open. Files of the retired engines are never listed.
  */
 export function graphDbFiles(logicalDbPath: string): string[] {
-  const engines = configuredEnginesOrNull(logicalDbPath);
-  if (!engines) return [];
-  const files: string[] = [];
-  for (const engine of engines) {
-    const dbFile = engineDbPath(logicalDbPath, engine);
-    files.push(dbFile, `${dbFile}.wal`);
-  }
-  for (const engine of engines) files.push(dualStateDir(logicalDbPath, engine));
-  return files;
+  if (graphEngineConfigError(logicalDbPath) !== null) return [];
+  const dbFile = primaryDbPath(logicalDbPath);
+  return [dbFile, `${dbFile}.wal`];
 }
 
-/** Delete the database files of the configured engines (`rm -rf`, missing files ignored). */
+/** Delete the database files (`rm -rf`, missing files ignored). */
 export async function removeGraphDbFiles(logicalDbPath: string): Promise<void> {
   for (const file of graphDbFiles(logicalDbPath)) {
     await fs.promises.rm(file, { recursive: true, force: true });
@@ -414,35 +311,26 @@ export async function removeGraphDbFiles(logicalDbPath: string): Promise<void> {
 }
 
 /**
- * Entries a workspace's .gitignore needs beyond the ladybug ones (`db`,
- * `db.wal`): the files of every other engine and of every shadow pair,
- * whatever is configured now, so switching engines never leaves a database
- * to be committed.
+ * Entries a workspace's .gitignore needs beyond `db` and `db.wal` (the
+ * retired ladybug files, which git-commands also keeps ignored): the RiaGraph
+ * database and the retired shadow-mode bookkeeping, so none of them is ever
+ * committed.
  */
 export function extraGitignoreEntries(_workspaceDir?: string): string[] {
   return ['db.riag', 'db.riag.wal', 'db.dual/', 'db.dual.*/'];
 }
 
 /**
- * How to probe the primary database's WAL out of process (wal-recovery.ts):
- * its physical path, and the extra probe-child arguments selecting the engine.
- * For ladybug (and multi-engine runs with a ladybug master) there are none, so
- * the probe runs exactly as it always did.
+ * How to probe the database's WAL out of process (wal-recovery.ts): its
+ * physical path, and the probe-child arguments naming the binding to load
+ * (an empty path when there is none; the open itself reports that).
  */
 export function walProbeTarget(logicalDbPath: string): { dbPath: string; args: string[] } {
-  let resolved: ResolvedGraphEngineConfig;
+  const dbPath = primaryDbPath(logicalDbPath);
   try {
-    resolved = resolveGraphEngineConfig(logicalDbPath);
+    return { dbPath, args: [resolveRiaGraph(resolveGraphEngineConfig(logicalDbPath)).modulePath] };
   } catch {
-    return { dbPath: logicalDbPath, args: [] };
-  }
-  const master = resolved.config.engines[0].engine;
-  if (master === 'ladybug') return { dbPath: logicalDbPath, args: [] };
-  try {
-    return { dbPath: engineDbPath(logicalDbPath, 'riagraph'), args: ['riagraph', resolveRiaGraph(resolved).modulePath] };
-  } catch {
-    // No binding: the open itself will report that.
-    return { dbPath: engineDbPath(logicalDbPath, 'riagraph'), args: ['riagraph', ''] };
+    return { dbPath, args: [''] };
   }
 }
 
@@ -453,29 +341,43 @@ export function isWriteStatement(statement: string): boolean {
   return /\b(CREATE|MERGE|DELETE|SET|DROP|ALTER|CHECKPOINT|BEGIN|COMMIT|ROLLBACK|DETACH)\b/i.test(statement);
 }
 
-// ── One native engine per process ────────────────────────────────────────────
+// ── One RiaGraph binding per process ─────────────────────────────────────────
 
-/** The engines that run inside the application's process when they are the master. */
-export type InProcessGraphEngine = 'ladybug' | 'riagraph';
+/** Directory of the RiaGraph binding this process has loaded, if any. */
+let loadedModulePath: string | null = null;
 
-let inProcessEngine: InProcessGraphEngine | null = null;
-let inProcessGuard = true;
+/** A binding directory in the form two spellings of the same directory share. */
+function canonicalModulePath(modulePath: string): string {
+  let resolved = path.resolve(modulePath);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // not there (yet): compare the resolved spelling
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function sameModule(a: string, b: string): boolean {
+  return canonicalModulePath(a) === canonicalModulePath(b);
+}
 
 /**
- * The workspace needs the other native engine than the one this process has
- * already loaded. ladybug and RiaGraph never share a process (see lbug()), so
- * the process has to be replaced: the desktop worker restarts and repeats the
- * request; other hosts (CLI, web dev server) report it.
+ * The workspace is configured for another RiaGraph binding directory than the
+ * one this process has already loaded. Two copies of the native library never
+ * share a process (they export the same symbols), so the process has to be
+ * replaced: the desktop worker restarts and repeats the request; other hosts
+ * (CLI, web dev server) report it. `loaded` and `required` are the binding
+ * directories.
  */
 export class GraphEngineProcessSwitchError extends Error {
   static readonly CODE = 'GRAPH_ENGINE_PROCESS_SWITCH';
   readonly code = GraphEngineProcessSwitchError.CODE;
   /** The process has to be restarted to open the database; nothing was changed. */
   readonly restartRequired = true;
-  constructor(readonly loaded: InProcessGraphEngine, readonly required: InProcessGraphEngine, readonly dbPath?: string) {
+  constructor(readonly loaded: string, readonly required: string, readonly dbPath?: string) {
     super(
-      `This process has the ${loaded} graph engine loaded, but ${dbPath ? `'${dbPath}'` : 'the database'} is configured for ${required}. ` +
-      'The two engines cannot be loaded into one process; restart RiaCore (or the command) to open it.',
+      `This process has the RiaGraph binding '${loaded}' loaded, but ${dbPath ? `'${dbPath}'` : 'the database'} is configured for the binding '${required}'. ` +
+      'Two RiaGraph bindings cannot be loaded into one process; restart RiaCore (or the command) to open it.',
     );
     this.name = 'GraphEngineProcessSwitchError';
     Object.setPrototypeOf(this, GraphEngineProcessSwitchError.prototype);
@@ -485,26 +387,21 @@ export class GraphEngineProcessSwitchError extends Error {
   }
 }
 
-/** The native engine this process has loaded, if any. */
-export function inProcessGraphEngine(): InProcessGraphEngine | null {
-  return inProcessEngine;
-}
-
-function claimInProcessEngine(engine: InProcessGraphEngine, dbPath?: string): void {
-  if (inProcessGuard && inProcessEngine && inProcessEngine !== engine) {
-    throw new GraphEngineProcessSwitchError(inProcessEngine, engine, dbPath);
-  }
-  inProcessEngine ??= engine;
+/** Directory of the RiaGraph binding this process has loaded, if any. */
+export function loadedRiaGraphModule(): string | null {
+  return loadedModulePath;
 }
 
 /**
- * The native engine opening `logicalDbPath` loads into this process: its
- * master's (shadows run in processes of their own). Null when the config is
- * invalid; opening reports that.
+ * Directory of the RiaGraph binding opening `logicalDbPath` loads. Null when
+ * the configuration is invalid or no binding is found; opening reports that.
  */
-export function requiredInProcessEngine(logicalDbPath: string): InProcessGraphEngine | null {
-  const master = configuredEnginesOrNull(logicalDbPath)?.[0];
-  return master ?? null;
+export function requiredRiaGraphModule(logicalDbPath: string): string | null {
+  try {
+    return resolveRiaGraph(resolveGraphEngineConfig(logicalDbPath)).modulePath;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -512,50 +409,14 @@ export function requiredInProcessEngine(logicalDbPath: string): InProcessGraphEn
  * in this process, before anything is closed, deleted or loaded.
  */
 export function assertGraphEngineUsableInProcess(logicalDbPath: string): void {
-  const required = requiredInProcessEngine(logicalDbPath);
-  if (inProcessGuard && required && inProcessEngine && inProcessEngine !== required) {
-    throw new GraphEngineProcessSwitchError(inProcessEngine, required, logicalDbPath);
+  if (!loadedModulePath) return;
+  const required = requiredRiaGraphModule(logicalDbPath);
+  if (required && !sameModule(loadedModulePath, required)) {
+    throw new GraphEngineProcessSwitchError(loadedModulePath, required, logicalDbPath);
   }
 }
 
-/**
- * Turn the one-engine-per-process guard off (or back on, forgetting what was
- * loaded). Not for the application: tests whose stand-in for RiaGraph wraps
- * ladybug, so that mixing the two is harmless there.
- */
-export function setInProcessEngineGuard(enabled: boolean): void {
-  inProcessGuard = enabled;
-  if (enabled) inProcessEngine = null;
-}
-
-// ── Bindings ─────────────────────────────────────────────────────────────────
-
-type LbugModule = typeof lbugModule;
-let lbugLoaded: LbugModule | null = null;
-
-/**
- * `@ladybugdb/core`, loaded on first use rather than at import. On Linux the
- * binding dlopens its native library RTLD_GLOBAL, which puts every symbol it
- * exports — the embedded ANTLR runtime among them — into the process-wide
- * scope. RiaGraph exports the same names and would bind to ladybug's copies,
- * so a process running RiaGraph must never have loaded ladybug: riagraph mode
- * never touches this, and dual mode runs RiaGraph in its own process.
- */
-function lbug(): LbugModule {
-  claimInProcessEngine('ladybug');
-  if (!lbugLoaded) {
-    const mod = createRequire(path.join(__dirname, 'graph-engine.js'))('@ladybugdb/core') as LbugModule & { default?: LbugModule };
-    lbugLoaded = mod.default ?? mod;
-  }
-  return lbugLoaded;
-}
-
-export const ladybugBinding: GraphEngineBinding = {
-  name: 'ladybug',
-  get version() { return String(lbug().VERSION); },
-  get Database() { return lbug().Database as unknown as GraphEngineBinding['Database']; },
-  get Connection() { return lbug().Connection as unknown as GraphEngineBinding['Connection']; },
-};
+// ── Binding ──────────────────────────────────────────────────────────────────
 
 export interface RiaGraphBuildInfo {
   commit?: string;
@@ -570,7 +431,8 @@ export interface LoadedRiaGraph {
   buildInfo: RiaGraphBuildInfo | null;
 }
 
-const riagraphCache = new Map<string, LoadedRiaGraph>();
+/** The binding this process has loaded (one per process). */
+let loaded: LoadedRiaGraph | null = null;
 
 /** `vendor/riagraph-core/<platform>-<arch>` in the nearest ancestor that has one. */
 function findVendoredRiaGraph(): string | null {
@@ -743,10 +605,7 @@ export function findGivenRiaGraph(
  * given in `.riagraph/` (the way to use RiaGraph on Windows, see
  * findGivenRiaGraph), an installed `@riagraph/core` package, then the build
  * staged by scripts/riagraph/build-riagraph.sh under vendor/riagraph-core.
- *
- * Dual mode needs only this: it runs RiaGraph in a child process, and loading
- * the native library next to ladybug's is exactly what it must avoid (both
- * embed the same C++ code base, and the process crashes at exit).
+ * The WAL probe child and the one-binding guard need only this.
  */
 export function resolveRiaGraph(resolved?: ResolvedGraphEngineConfig): ResolvedRiaGraph {
   const requireFromHere = createRequire(path.join(__dirname, 'graph-engine.js'));
@@ -790,26 +649,32 @@ export function resolveRiaGraph(resolved?: ResolvedGraphEngineConfig): ResolvedR
     return { modulePath, version, buildInfo };
   }
   throw new Error(
-    `The RiaGraph engine is configured but its Node.js binding was not found. Tried: ${tried.join('; ')}. ` +
+    `The RiaGraph Node.js binding was not found. Tried: ${tried.join('; ')}. ` +
     `On Linux build it with scripts/riagraph/build-riagraph.sh; on Windows put RiaGraph's riagjs-win32-x64.node into ` +
     `${RIAGRAPH_GIVEN_DIR}/ (or install @riagraph/core); or set riagraph.modulePath in ` +
     `${GRAPH_ENGINE_CONFIG_FILE} or ${RIAGRAPH_MODULE_ENV}.`,
   );
 }
 
-/** Resolve and load the RiaGraph binding into this process (riagraph mode). */
+/**
+ * Resolve and load the RiaGraph binding into this process. Throws
+ * GraphEngineProcessSwitchError when the process already has another binding
+ * directory loaded.
+ */
 export function loadRiaGraph(resolved?: ResolvedGraphEngineConfig): LoadedRiaGraph {
   const found = resolveRiaGraph(resolved);
-  claimInProcessEngine('riagraph');
-  const cached = riagraphCache.get(found.modulePath);
-  if (cached) return cached;
+  if (loaded && sameModule(loaded.modulePath, found.modulePath)) return loaded;
+  if (loadedModulePath && !sameModule(loadedModulePath, found.modulePath)) {
+    throw new GraphEngineProcessSwitchError(loadedModulePath, found.modulePath);
+  }
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const mod = createRequire(path.join(__dirname, 'graph-engine.js'))(found.modulePath) as {
     Database: GraphEngineBinding['Database'];
     Connection: GraphEngineBinding['Connection'];
     VERSION?: string;
   };
-  const loaded: LoadedRiaGraph = {
+  loadedModulePath = found.modulePath;
+  loaded = {
     binding: {
       name: 'riagraph',
       version: String(mod.VERSION ?? found.version),
@@ -819,6 +684,5 @@ export function loadRiaGraph(resolved?: ResolvedGraphEngineConfig): LoadedRiaGra
     modulePath: found.modulePath,
     buildInfo: found.buildInfo,
   };
-  riagraphCache.set(found.modulePath, loaded);
   return loaded;
 }

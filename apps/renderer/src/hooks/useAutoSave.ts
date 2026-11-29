@@ -27,11 +27,9 @@ import { useAutoSaveStatusStore } from '../store/autoSaveStatusStore';
 import { consumeSnapshotDriftError } from '../lib/snapshotDrift';
 
 /**
- * Returns `triggerAutoSave` (debounced, 500ms) and `flushAutoSave` (immediate).
- *
- * Use `triggerAutoSave` for rapid edits (field blur, tree navigation).
- * Use `flushAutoSave` after structural mutations (create/delete) so the
- * namespace is stored before the user can reload the renderer.
+ * Requests a scoped save that can join the backend export for the same edit.
+ * `triggerAutoSave` batches edits on the next tick. `flushAutoSave` requests
+ * the save immediately after structural mutations such as create and delete.
  *
  * A `beforeunload` listener also flushes any pending debounced save so that
  * Electron's "Force Reload" (Ctrl+Shift+R) doesn't lose unsaved changes.
@@ -62,7 +60,7 @@ export function useAutoSave(authoredNamespace: string | null) {
     inFlight.current = true;
     useAutoSaveStatusStore.getState().setStatus('saving');
     try {
-      await api.persistor.store({ workingDir, namespace: authoredNamespace });
+      await api.persistor.store({ workingDir, namespace: authoredNamespace, joinAutoSave: true });
       const ts = new Date().toLocaleTimeString('en-GB', { hour12: false });
       useLifecycleHudStore.getState().logActivity(
         `${ts} ✓ Auto-saved — ${authoredNamespace}`,
@@ -153,6 +151,7 @@ export function useAutoSave(authoredNamespace: string | null) {
           void api.persistor.store({
             workingDir: workingDirRef.current,
             namespace: authoredNamespaceRef.current,
+            joinAutoSave: true,
           });
         }
       }

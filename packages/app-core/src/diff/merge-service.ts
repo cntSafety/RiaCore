@@ -45,6 +45,8 @@ import type {
   NodeSnapshot,
   CrossNsEdgeSnapshot,
 } from '@riacore/app-contracts';
+import { advanceWorkspaceRevision } from '../workspace/workspace-revision.js';
+import { findEngineNamespace, inNamespace, isEngineNamespaceId } from '../namespaces/engine-namespaces.js';
 
 // ── helpers ────────────────────────────────────────────────────────────────────
 
@@ -57,6 +59,27 @@ async function invalidateHash(dbModule: IDbModule, namespace: string): Promise<v
     `MATCH (ns:RIA_UNIV_Namespace {name: $namespace}) SET ns.content_hash = ''`,
     { namespace },
   );
+}
+
+/**
+ * The metamodel of `namespace` and the engine namespace holding its content
+ * (docs/knowledge/persistence/native-namespaces.md); `engineNamespace` is null
+ * when the namespace does not exist.
+ */
+async function namespaceTarget(
+  dbModule: IDbModule,
+  namespace: string,
+): Promise<{ metamodel: string; engineNamespace: string | null }> {
+  const rows = await dbModule.runQuery(
+    `MATCH (ns:RIA_UNIV_Namespace {name: $namespace})
+     RETURN ns.metamodel AS metamodel, ns.engine_namespace AS engine_namespace LIMIT 1`,
+    { namespace },
+  );
+  const engine = rows[0]?.engine_namespace;
+  return {
+    metamodel: String(rows[0]?.metamodel ?? ''),
+    engineNamespace: isEngineNamespaceId(engine) ? engine : null,
+  };
 }
 
 /**
@@ -74,17 +97,14 @@ async function buildStableIdIndex(
   namespace: string,
 ): Promise<Map<string, number>> {
   // Resolve the namespace's own metamodel so we can prefer native nodes over
-  // cross-namespace reference copies that share the same stable_path.
-  const nsRows = await dbModule.runQuery(
-    `MATCH (ns:RIA_UNIV_Namespace {name: $namespace}) RETURN ns.metamodel AS metamodel`,
-    { namespace },
-  );
-  const nativeMetamodel = String(nsRows[0]?.metamodel ?? '');
+  // cross-namespace reference copies that share the same stable_path. A
+  // namespace that does not exist has no content, so its index is empty.
+  const { metamodel: nativeMetamodel, engineNamespace } = await namespaceTarget(dbModule, namespace);
+  if (engineNamespace === null) return new Map();
 
   const rows = await dbModule.runQuery(
-    `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $namespace
+    `MATCH (ci:RIA_UNIV_ConceptInstance ${inNamespace(engineNamespace)})
      RETURN ci.node_id AS node_id, ci.attributes AS attributes, ci.metamodel AS metamodel`,
-    { namespace },
   );
 
   const index = new Map<string, number>();
@@ -146,7 +166,25 @@ export interface IMergeService {
 
 // ── Factory ───────────────────────────────────────────────────────────────────
 
+/**
+ * The merge service. A merge is a trusted bulk path (the Git update calls it
+ * without the dispatcher), so each apply advances the workspace revision, also
+ * when it fails part-way (plan WP11).
+ */
 export function createMergeService(dbModule: IDbModule): IMergeService {
+  const inner = createMergeServiceCore(dbModule);
+  return {
+    ...inner,
+    async applyMerge(params) {
+      try { return await inner.applyMerge(params); } finally { advanceWorkspaceRevision(dbModule, 'merge'); }
+    },
+    async applyThreeWayMerge(params) {
+      try { return await inner.applyThreeWayMerge(params); } finally { advanceWorkspaceRevision(dbModule, 'merge'); }
+    },
+  };
+}
+
+function createMergeServiceCore(dbModule: IDbModule): IMergeService {
   return {
     async applyMerge({ diffResult, targetNamespace, direction, selectionIds }) {
       const selSet = selectionIds ? new Set(selectionIds) : null;
@@ -181,13 +219,9 @@ export function createMergeService(dbModule: IDbModule): IMergeService {
 
       // Resolve the namespace's metamodel once — used when creating edges so
       // RelationshipInstance nodes get the correct metamodel (mirrors the
-      // pattern in union-merge-service.ts and createNode above).
-      const nsMetaRows = await dbModule.runQuery(
-        `MATCH (ns:RIA_UNIV_Namespace {name: $namespace})
-         RETURN ns.metamodel AS metamodel LIMIT 1`,
-        { namespace: targetNamespace },
-      );
-      const metamodel = String(nsMetaRows[0]?.metamodel ?? '');
+      // pattern in union-merge-service.ts and createNode above) — together with
+      // the engine namespace the new relationships become members of.
+      const { metamodel, engineNamespace: targetEngineNamespace } = await namespaceTarget(dbModule, targetNamespace);
 
       if (applyRightToLeft) {
         for (const node of diffResult.addedNodes) {
@@ -238,7 +272,7 @@ export function createMergeService(dbModule: IDbModule): IMergeService {
           const srcId = index.get(edge.sourceStableId);
           const tgtId = index.get(edge.targetStableId);
           if (!srcId || !tgtId) { warnings.push(`Edge endpoints not found: ${key}`); continue; }
-          const r = await createEdge(dbModule, srcId, tgtId, edge.relationshipType, targetNamespace, metamodel, edge.attributes);
+          const r = await createEdge(dbModule, srcId, tgtId, edge.relationshipType, targetNamespace, targetEngineNamespace, metamodel, edge.attributes);
           if (!r.ok) { warnings.push(r.error); } else { edgesAdded++; }
         }
         for (const edge of diffResult.deletedEdges) {
@@ -266,7 +300,7 @@ export function createMergeService(dbModule: IDbModule): IMergeService {
           const srcId = index.get(edge.sourceStableId);
           const tgtId = index.get(edge.targetStableId);
           if (!srcId || !tgtId) { warnings.push(`Edge endpoints not found: ${key}`); continue; }
-          const r = await createEdge(dbModule, srcId, tgtId, edge.relationshipType, targetNamespace, metamodel, edge.attributes);
+          const r = await createEdge(dbModule, srcId, tgtId, edge.relationshipType, targetNamespace, targetEngineNamespace, metamodel, edge.attributes);
           if (!r.ok) { warnings.push(r.error); } else { edgesAdded++; }
         }
         for (const edge of diffResult.addedEdges) {
@@ -475,20 +509,15 @@ async function createNode(
   node: NodeSnapshot,
 ): Promise<{ ok: boolean; nodeId: number; error: string }> {
   try {
-    const nsRows = await dbModule.runQuery(
-      `MATCH (ns:RIA_UNIV_Namespace {name: $namespace})
-       RETURN ns.metamodel AS metamodel LIMIT 1`,
-      { namespace },
-    );
-    const metamodel = String(nsRows[0]?.metamodel ?? '');
+    const { metamodel, engineNamespace } = await namespaceTarget(dbModule, namespace);
+    if (engineNamespace === null) throw new Error(`Namespace '${namespace}' not found`);
     const attrsJson = JSON.stringify(node.attributes);
     const rows = await dbModule.runQuery(
       `CREATE (ci:RIA_UNIV_ConceptInstance {
-        namespace: '${esc(namespace)}',
         concept: '${esc(node.conceptType)}',
         metamodel: '${esc(metamodel)}',
         attributes: '${esc(attrsJson)}'
-      }) RETURN ci.node_id AS nodeId`,
+      } ${inNamespace(engineNamespace)}) RETURN ci.node_id AS nodeId`,
     );
     return { ok: true, nodeId: Number(rows[0]?.nodeId), error: '' };
   } catch (err: unknown) {
@@ -683,26 +712,33 @@ async function updateNodeAttributes(
   }
 }
 
+/**
+ * Create a within-namespace relationship of `namespace`: the record and the
+ * graph edge are members of its engine namespace (`engineNamespace`, null when
+ * the namespace does not exist).
+ */
 async function createEdge(
   dbModule: IDbModule,
   srcId: number,
   tgtId: number,
   relationship: string,
   namespace: string,
+  engineNamespace: string | null,
   metamodel: string,
   attributes: Record<string, unknown>,
 ): Promise<{ ok: boolean; error: string }> {
   try {
+    if (engineNamespace === null) throw new Error(`Namespace '${namespace}' not found`);
+    const sel = inNamespace(engineNamespace);
     const attrsJson = JSON.stringify(attributes);
     const rows = await dbModule.runQuery(
       `CREATE (ri:RIA_UNIV_RelationshipInstance {
-        namespace: '${esc(namespace)}',
         relationship: '${esc(relationship)}',
         metamodel: '${esc(metamodel)}',
         source_node_id: ${srcId},
         target_node_id: ${tgtId},
         attributes: '${esc(attrsJson)}'
-      }) RETURN ri.edge_id AS edgeId`,
+      } ${sel}) RETURN ri.edge_id AS edgeId`,
     );
     const edgeId = Number(rows[0]?.edgeId);
     if (!Number.isFinite(edgeId)) {
@@ -715,7 +751,7 @@ async function createEdge(
          edge_instance_id: $edgeId,
          relationship: $relationship,
          metamodel: $metamodel
-       }]->(tgt)`,
+       } ${sel}]->(tgt)`,
       { srcId, tgtId, edgeId, relationship, metamodel },
     );
     return { ok: true, error: '' };
@@ -865,11 +901,13 @@ async function resolveTargetNodeId(
 ): Promise<number | undefined> {
   // Query all ConceptInstances in the target namespace and find the one whose
   // stable ID matches. We can't filter by stable_path in Cypher directly since
-  // the value is embedded in a JSON attributes string.
+  // the value is embedded in a JSON attributes string. A namespace that does not
+  // exist has no elements.
+  const engineNamespace = await findEngineNamespace(dbModule, targetNamespace);
+  if (engineNamespace === null) return undefined;
   const rows = await dbModule.runQuery(
-    `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $namespace
+    `MATCH (ci:RIA_UNIV_ConceptInstance ${inNamespace(engineNamespace)})
      RETURN ci.node_id AS node_id, ci.attributes AS attributes`,
-    { namespace: targetNamespace },
   );
   for (const row of rows) {
     try {

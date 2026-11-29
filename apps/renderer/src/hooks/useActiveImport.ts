@@ -18,6 +18,7 @@
  *
  */
 import { useQuery } from '@tanstack/react-query';
+import type { ActiveImportInfo } from '@riacore/app-contracts';
 import { api } from '../api/riacore';
 import { useWorkspaceState, isDbOpen } from './useWorkspaceState';
 
@@ -26,13 +27,14 @@ import { useWorkspaceState, isDbOpen } from './useWorkspaceState';
  * This is the single source of truth — the worker tracks it in memory,
  * no DB queries, no race conditions.
  *
- * Returns `{ sourceId }` when an import is running, `null` otherwise.
+ * Returns `{ sourceId, written? }` when an import is running, `null`
+ * otherwise. `written` is the live row count of the unpublished run.
  */
 export function useActiveImport() {
   const wsState = useWorkspaceState();
   const dbOpen = isDbOpen(wsState);
 
-  return useQuery<{ sourceId: string } | null>({
+  return useQuery<ActiveImportInfo | null>({
     queryKey: ['imports.getActiveImport'],
     queryFn: () => api.imports.getActiveImport(),
     enabled: dbOpen,

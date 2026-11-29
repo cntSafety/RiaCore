@@ -57,6 +57,14 @@ export interface RoutedModelEdgeData extends Record<string, unknown> {
   strokeWidth: number;
   strokeDasharray?: string;
   emphasis?: EdgeEmphasis;
+  /**
+   * Number of parallel connections this edge stands for, when it is a folded
+   * bundle (#136). Drawn as a count badge half-way along the route.
+   */
+  foldCount?: number;
+  /** Badge colours, from the theme; only read when `foldCount` is set. */
+  badgeFill?: string;
+  badgeText?: string;
 }
 
 export type RoutedModelEdgeType = Edge<RoutedModelEdgeData, 'routed'>;
@@ -66,6 +74,34 @@ export function polylinePath(section: EdgeSection): string {
   const points = [section.startPoint, ...section.bendPoints, section.endPoint];
   return points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x},${p.y}`).join(' ');
 }
+
+/**
+ * The point half-way along a polyline, by length.
+ *
+ * Half-way rather than at the middle bend, because a route with one long run and
+ * several short jogs would otherwise put its badge next to one of its ends.
+ */
+export function polylineMidpoint(points: Array<{ x: number; y: number }>): { x: number; y: number } {
+  let total = 0;
+  for (let index = 1; index < points.length; index += 1) {
+    total += Math.hypot(points[index].x - points[index - 1].x, points[index].y - points[index - 1].y);
+  }
+  let remaining = total / 2;
+  for (let index = 1; index < points.length; index += 1) {
+    const from = points[index - 1];
+    const to = points[index];
+    const length = Math.hypot(to.x - from.x, to.y - from.y);
+    if (length > 0 && remaining <= length) {
+      const t = remaining / length;
+      return { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+    }
+    remaining -= length;
+  }
+  return points[points.length - 1] ?? { x: 0, y: 0 };
+}
+
+/** Height of a folded bundle's count badge; its width grows with the digits. */
+const BADGE_HEIGHT = 16;
 
 /**
  * Opacity of a route that is not the selected one.
@@ -124,6 +160,15 @@ function RoutedModelEdgeImpl({
   const start = data?.section?.startPoint ?? { x: sourceX, y: sourceY };
   const end = data?.section?.endPoint ?? { x: targetX, y: targetY };
 
+  const foldCount = data?.foldCount;
+  const badgeLabel = foldCount !== undefined ? `${foldCount}` : '';
+  const badgeWidth = Math.max(BADGE_HEIGHT, 8 + badgeLabel.length * 7);
+  const badgeAt = foldCount !== undefined
+    ? polylineMidpoint(data?.section
+      ? [data.section.startPoint, ...data.section.bendPoints, data.section.endPoint]
+      : [{ x: sourceX, y: sourceY }, { x: targetX, y: targetY }])
+    : undefined;
+
   return (
     <g data-edge-emphasis={emphasis ?? 'none'}>
       {/* A halo under the selected route, so it separates from the neighbours it
@@ -164,6 +209,43 @@ function RoutedModelEdgeImpl({
           style={{ pointerEvents: 'none' }}
         />
       ))}
+      {/* A folded bundle says how many connections it holds. The badge is part
+          of the edge, so double-click and right-click on it act on the bundle. */}
+      {badgeAt && (
+        <g
+          data-fold-badge={foldCount}
+          transform={`translate(${badgeAt.x}, ${badgeAt.y})`}
+          // React Flow gives an edge `pointer-events: visibleStroke`, which would
+          // leave the badge's filled interior click-through; the whole pill has to
+          // take the double-click and right-click.
+          style={{
+            cursor: 'pointer',
+            pointerEvents: 'all',
+            opacity: emphasis === 'muted' ? MUTED_OPACITY * 2 : 1,
+          }}
+        >
+          <title>{`${foldCount} folded connections — double-click or right-click to unfold`}</title>
+          <rect
+            x={-badgeWidth / 2}
+            y={-BADGE_HEIGHT / 2}
+            width={badgeWidth}
+            height={BADGE_HEIGHT}
+            rx={BADGE_HEIGHT / 2}
+            fill={data?.badgeFill ?? '#fff'}
+            stroke={data?.stroke}
+            strokeWidth={1.5}
+          />
+          <text
+            textAnchor="middle"
+            dominantBaseline="central"
+            fontSize={10}
+            fontWeight={600}
+            fill={data?.badgeText ?? data?.stroke}
+          >
+            {badgeLabel}
+          </text>
+        </g>
+      )}
     </g>
   );
 }

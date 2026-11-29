@@ -21,6 +21,13 @@ import type { GraphQueryResult, GraphNode, GraphEdge } from '@riacore/app-contra
 import type { createRegistry } from '../channel-registry.js';
 import { getCanonicalNodeTable } from '../../db/schema.js';
 import { e } from '../utils/cypher.js';
+import { isReservedRow } from '../../namespaces/reserved-namespaces.js';
+import { assertNoSessionStateStatement } from '../../db/db-module.js';
+import {
+  loadNamespaceDirectory,
+  NAMESPACE_MEMBER_NODE_TABLES,
+  type NamespaceQueryRunner,
+} from '../../namespaces/engine-namespaces.js';
 
 // ── Graph result helpers ───────────────────────────────────────────────────────
 
@@ -69,6 +76,92 @@ function isKuzuRelationship(val: unknown): val is Record<string, unknown> {
   return hasSrc && hasDst;
 }
 
+const MEMBER_NODE_TABLES: ReadonlySet<string> = new Set(NAMESPACE_MEMBER_NODE_TABLES);
+
+/**
+ * Give every namespace-member node in `rows` (concept instances, relationship
+ * records, category links) a `namespace` property with its RiaCore namespace
+ * name, in place.
+ *
+ * Those rows have no `namespace` column any more: they are members of their
+ * namespace's engine namespace (docs/knowledge/persistence/native-namespaces.md).
+ * The graph explorer still shows which namespace an element belongs to, and
+ * the reserved-namespace filter of {@link buildGraphQueryResult} reads it, so
+ * the membership is looked up per table by primary key and mapped to the name
+ * through the directory. The engine namespace identifier itself never leaves
+ * the core.
+ *
+ * Returns the names of the hidden namespaces (reserved names and the Git
+ * update's scratch role, `isHiddenNamespace`), for the filter of
+ * {@link buildGraphQueryResult}; empty when `rows` holds no node or edge.
+ */
+export async function annotateNamespaceMembership(
+  runner: NamespaceQueryRunner,
+  rows: Record<string, unknown>[],
+): Promise<ReadonlySet<string>> {
+  let hasEdge = false;
+  const byTable = new Map<string, { pk: string; nodes: Map<unknown, Record<string, unknown>[]> }>();
+  for (const row of rows) {
+    for (const val of Object.values(row)) {
+      if (isKuzuRelationship(val)) hasEdge = true;
+      if (isKuzuRelationship(val) || !isKuzuNode(val)) continue;
+      const label = val._label as string;
+      if (!MEMBER_NODE_TABLES.has(label)) continue;
+      const pk = getNodePrimaryKeyColumn(label);
+      if (!pk || val[pk] === undefined || val[pk] === null) continue;
+      let entry = byTable.get(label);
+      if (!entry) byTable.set(label, entry = { pk, nodes: new Map() });
+      const same = entry.nodes.get(val[pk]) ?? [];
+      same.push(val);
+      entry.nodes.set(val[pk], same);
+    }
+  }
+  if (byTable.size === 0 && !hasEdge) return new Set();
+  const dir = await loadNamespaceDirectory(runner);
+  const hidden = new Set(dir.entries.filter((entry) => entry.reserved).map((entry) => entry.name));
+  for (const [label, { pk, nodes }] of byTable) {
+    // `label` is one of NAMESPACE_MEMBER_NODE_TABLES and `pk` its schema key.
+    const found = await runner.runQuery(
+      `MATCH (x:${label}) WHERE x.${pk} IN $ids RETURN x.${pk} AS id, namespace(x) AS engine_namespace`,
+      { ids: [...nodes.keys()] },
+    );
+    for (const row of found) {
+      for (const node of nodes.get(row.id) ?? []) node.namespace = dir.nameOf(row.engine_namespace) ?? '';
+    }
+  }
+  return hidden;
+}
+
+/**
+ * Run user-typed Cypher for the graph explorer.
+ *
+ * `USE …` is refused for every statement of a multi-statement query, not only
+ * the first: the DB module checks the statement start, and a session namespace
+ * selection would scope later statements on the shared connection (decision D7).
+ * A filter on the removed `namespace` property gets a hint to the replacement.
+ */
+async function runExplorerQuery(
+  runner: NamespaceQueryRunner,
+  cypher: string,
+): Promise<Record<string, unknown>[]> {
+  for (const statement of cypher.split(';')) assertNoSessionStateStatement(statement);
+  try {
+    return await runner.runQuery(cypher);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/Cannot find property namespace\b/i.test(message)) {
+      throw new Error(
+        `${message}. Concept instances, relationship records and category links have no namespace property: ` +
+        `they are members of their namespace. Select them with namespace(x), for example ` +
+        `MATCH (ns:RIA_UNIV_Namespace {name: "MyNamespace"}) MATCH (ci:RIA_UNIV_ConceptInstance) ` +
+        `WHERE namespace(ci) = ns.engine_namespace RETURN ci`,
+        { cause: err },
+      );
+    }
+    throw err;
+  }
+}
+
 /** Stringify an internal ID object (`{ table, offset }`) to `"<table>:<offset>"`. */
 function stringifyKuzuId(idObj: Record<string, unknown>): string {
   return `${idObj.table}:${idObj.offset}`;
@@ -82,7 +175,12 @@ export function buildGraphQueryResult(
   rows: Record<string, unknown>[],
   nodeLimit: number,
   edgeLimit: number,
+  hiddenNamespaces: ReadonlySet<string> = new Set(),
 ): GraphQueryResult {
+  // A hidden namespace named by a namespace column (the display property of
+  // a member, or a cross-namespace record's endpoint names).
+  const namesHidden = (row: Record<string, unknown>): boolean => hiddenNamespaces.size > 0 &&
+    Object.entries(row).some(([key, value]) => /namespace$/i.test(key) && typeof value === 'string' && hiddenNamespaces.has(value));
   const nodeMap = new Map<string, GraphNode>();
   const edgeMap = new Map<string, GraphEdge>();
 
@@ -126,8 +224,17 @@ export function buildGraphQueryResult(
     }
   }
 
-  let nodes = Array.from(nodeMap.values());
-  let edges = Array.from(edgeMap.values());
+  // Content of reserved namespaces (staging, retired and Git-update
+  // generations, plan WP10) and of Git update scratch namespaces never reaches the graph explorer: drop such
+  // nodes, and every edge that touches one or names one.
+  const hidden = new Set<string>();
+  for (const node of nodeMap.values()) {
+    if (isReservedRow(node.properties) || namesHidden(node.properties)) hidden.add(node.id);
+  }
+  let nodes = Array.from(nodeMap.values()).filter((node) => !hidden.has(node.id));
+  let edges = Array.from(edgeMap.values()).filter(
+    (edge) => !hidden.has(edge.source) && !hidden.has(edge.target) && !isReservedRow(edge.properties) && !namesHidden(edge.properties),
+  );
   const truncated = nodes.length > nodeLimit || edges.length > edgeLimit;
 
   if (nodes.length > nodeLimit) nodes = nodes.slice(0, nodeLimit);
@@ -149,8 +256,9 @@ export function registerGraphChannels(
   registry.register('graph.query', async (payload, deps, _ctx) => {
     const { cypher } = payload ?? {};
     if (deps.dbModule.getStatus().state !== 'open') throw new Error('No database is open');
-    const rows = await deps.dbModule.runQuery(cypher);
-    return buildGraphQueryResult(rows, 500, 2000);
+    const rows = await runExplorerQuery(deps.dbModule, cypher);
+    const hiddenNamespaces = await annotateNamespaceMembership(deps.dbModule, rows);
+    return buildGraphQueryResult(rows, 500, 2000, hiddenNamespaces);
   }, {
     mutates: 'full', requiresWorkspace: true,
     category: 'graph',
@@ -171,7 +279,10 @@ export function registerGraphChannels(
         : `n.${pkCol} = ${pkVal}`;
     } else {
       // Fallback: try to match by all known properties (limited to first 3)
+      // The `namespace` display property added by annotateNamespaceMembership
+      // is not a column of a member table; the fallback must not match on it.
       const conditions = Object.entries(properties)
+        .filter(([k]) => !(k === 'namespace' && MEMBER_NODE_TABLES.has(nodeLabel)))
         .slice(0, 3)
         .map(([k, v]) =>
           typeof v === 'string' ? `n.${k} = '${e(v)}'` : `n.${k} = ${v}`,
@@ -182,7 +293,8 @@ export function registerGraphChannels(
 
     const expandCypher = `MATCH (n:${nodeLabel})-[r]-(m) WHERE ${whereClause} RETURN n, r, m`;
     const rows = await deps.dbModule.runQuery(expandCypher);
-    return buildGraphQueryResult(rows, 500, 2000);
+    const hiddenNamespaces = await annotateNamespaceMembership(deps.dbModule, rows);
+    return buildGraphQueryResult(rows, 500, 2000, hiddenNamespaces);
   }, {
     requiresWorkspace: true,
     category: 'graph',

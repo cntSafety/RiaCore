@@ -30,7 +30,7 @@
  */
 import { importerAssetPath } from '@riacore/importer-sdk';
 import type { ImporterDescriptor } from '@riacore/importer-sdk';
-import { createSysmlTextualRuntime } from './sysml-textual-runtime.js';
+import { sysmlTextualImporter } from './sysml-textual-runtime.js';
 
 const metamodelPath = importerAssetPath('@riacore/importer-sysml-v2-textual', 'importer-data/metamodel/sysml-v2-textual.linkml.yaml', __dirname);
 
@@ -42,8 +42,9 @@ export const sysmlTextualImporterDescriptor: ImporterDescriptor = {
   sourceType: 'sysml_v2_textual',
   metamodelPath,
   configTemplatePath,
-  createRuntime: () => createSysmlTextualRuntime(),
 };
+
+export { sysmlTextualImporter };
 
 export { loadImportConfig, resolveFiles } from './config-loader.js';
 export type { SysmlTextualImportConfig, SysmlTextualEnabledCategories } from './config-loader.js';

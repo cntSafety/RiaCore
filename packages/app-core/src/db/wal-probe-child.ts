@@ -35,27 +35,25 @@
  * exits.
  */
 import { createRequire } from 'node:module';
-import type lbugModule from '@ladybugdb/core';
 import { WAL_PROBE_ERROR_PREFIX } from './wal-probe-protocol.js';
 
-type Engine = Pick<typeof lbugModule, 'Database' | 'Connection'>;
+interface Engine {
+  Database: new (databasePath: string) => { close(): Promise<void> };
+  Connection: new (database: unknown) => {
+    query(statement: string): Promise<ProbeResult | ProbeResult[]>;
+    close(): Promise<void>;
+  };
+}
+interface ProbeResult { getAll(): Promise<unknown[]>; close?(): void | Promise<void> }
 
 /**
- * The engine to probe with: ladybug, unless the parent passes
- * `riagraph <modulePath>` (see walProbeTarget in graph-engine.ts). Exactly one
- * engine is loaded — never both: the two native libraries embed the same C++
- * code, and a process holding both crashes on exit, which this probe would
- * misread as an unreplayable WAL.
+ * The RiaGraph binding to probe with: the directory the parent passes (see
+ * walProbeTarget in graph-engine.ts), the same one the parent loads.
  */
 function engineFromArgs(): Engine {
-  const load = createRequire(__filename);
-  if (process.argv[3] !== 'riagraph') {
-    const lbug = load('@ladybugdb/core') as { default?: Engine } & Engine;
-    return lbug.default ?? lbug;
-  }
-  const modulePath = process.argv[4];
+  const modulePath = process.argv[3];
   if (!modulePath) throw new Error('RiaGraph binding not found');
-  return load(modulePath) as Engine;
+  return createRequire(__filename)(modulePath) as Engine;
 }
 
 async function main(): Promise<void> {

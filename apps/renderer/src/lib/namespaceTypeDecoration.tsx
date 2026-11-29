@@ -19,15 +19,15 @@
  */
 import type { ComponentType } from 'react';
 import {
-  ApartmentOutlined,
   FileTextOutlined,
-  DeploymentUnitOutlined,
   SafetyCertificateOutlined,
   SecurityScanOutlined,
   ThunderboltOutlined,
   RadarChartOutlined,
-  BranchesOutlined,
 } from '@ant-design/icons';
+import type { ImporterInfo } from '@riacore/app-contracts';
+import { importerForMetamodel, importerForSourceType } from '@riacore/app-contracts';
+import { iconByName } from './iconRegistry';
 
 /**
  * Shared namespace "kind" → icon/color mapping.
@@ -36,6 +36,12 @@ import {
  * for a namespace, whether on the workspace canvas card (WorkspaceCanvas.tsx)
  * or the namespace root row in the safety-analysis tree (NamespaceTreePanel.tsx).
  * Keeping this in one place is what keeps the two views visually consistent.
+ *
+ * Imported namespaces take their decoration from the importer's manifest
+ * `presentation`, resolved through the installed-importer catalog
+ * (`useImporterCatalog`), so this module names no importer (importer plug-in
+ * plan WP4). Authored analysis namespaces keep the table below; it is keyed by
+ * the analysis profiles' metamodel names.
  */
 export interface NamespaceTypeDecoration {
   icon: ComponentType;
@@ -43,25 +49,14 @@ export interface NamespaceTypeDecoration {
   label: string;
 }
 
-type NamespaceKind =
-  | 'arxml'
-  | 'sphinx_needs'
-  | 'sysml'
-  | 'cgraph'
+type AnalysisKind =
   | 'safety_analysis'
   | 'system_safety_analysis'
   | 'monitoring_analysis'
   | 'sotif_analysis'
   | 'security_analysis';
 
-const KIND_DECORATION: Record<NamespaceKind, NamespaceTypeDecoration> = {
-  arxml:             { icon: ApartmentOutlined,         color: '#1890ff', label: 'AUTOSAR (ARXML)' },
-  sphinx_needs:      { icon: FileTextOutlined,           color: '#52c41a', label: 'SW Requirements' },
-  sysml:             { icon: DeploymentUnitOutlined,      color: '#9254de', label: 'SysML' },
-  // The C code graph. A branching icon for the call/data-access graph, in the
-  // same blue family as ARXML because both describe implementation structure
-  // rather than an analysis viewpoint.
-  cgraph:            { icon: BranchesOutlined,            color: '#597ef7', label: 'C Code Graph' },
+const ANALYSIS_DECORATION: Record<AnalysisKind, NamespaceTypeDecoration> = {
   // Matches the riacoreTokens.colorWarning override in theme/tokens.ts — fixed
   // regardless of light/dark algorithm, so hardcoding here stays in sync.
   safety_analysis:   { icon: SafetyCertificateOutlined,   color: '#d97706', label: 'SW Safety Analysis' },
@@ -82,33 +77,18 @@ const KIND_DECORATION: Record<NamespaceKind, NamespaceTypeDecoration> = {
   security_analysis: { icon: SecurityScanOutlined,         color: '#d4a017', label: 'Security Analysis' },
 };
 
-/** Resolve a namespace "kind" from a SourceMaster sourceType (import tiles). */
-function kindFromSourceType(sourceType: string): NamespaceKind | null {
-  switch (sourceType) {
-    case 'arxml_file': return 'arxml';
-    case 'sphinx_needs_json': return 'sphinx_needs';
-    case 'sysml_v2_json':
-    case 'sysml_v2_textual': return 'sysml';
-    default: return null;
-  }
-}
+/** Fallback decoration for a sourceType/metamodel this module doesn't recognize. */
+export const UNKNOWN_IMPORT_DECORATION: NamespaceTypeDecoration = {
+  icon: FileTextOutlined,
+  color: '#8c8c8c',
+  label: 'Import',
+};
 
 /**
- * Resolve a namespace "kind" from a RIA_UNIV_Namespace metamodel name
- * (used for authored analysis namespaces and imported namespace roots in
- * the tree, which only carry `metamodel`, not the originating `sourceType`).
- *
- * Sphinx-Needs namespaces get a dynamically generated metamodel name of the
- * form `SN_<namespace>` (see computeDynamicMetamodelName), so that case is
- * matched by prefix rather than an exact string.
+ * Resolve an authored analysis "kind" from a RIA_UNIV_Namespace metamodel
+ * name (the analysis profiles' metamodels).
  */
-function kindFromMetamodel(metamodel: string): NamespaceKind | null {
-  if (metamodel === 'SW_ARXML') return 'arxml';
-  if (metamodel === 'SysMLv2' || metamodel === 'SysMLv2Textual') return 'sysml';
-  // Matched by prefix: the registered name carries the schema's major version
-  // (CGraphV2 today), so a future major release stays decorated without an edit.
-  if (metamodel.startsWith('CGraph')) return 'cgraph';
-  if (metamodel.startsWith('SN_')) return 'sphinx_needs';
+function analysisKindFromMetamodel(metamodel: string): AnalysisKind | null {
   if (metamodel === 'SAFETY_ANALYSIS') return 'safety_analysis';
   if (metamodel === 'SYSTEM_SAFETY_ANALYSIS') return 'system_safety_analysis';
   if (metamodel === 'MONITORING_ANALYSIS') return 'monitoring_analysis';
@@ -117,24 +97,57 @@ function kindFromMetamodel(metamodel: string): NamespaceKind | null {
   return null;
 }
 
-/** Fallback decoration for a sourceType/metamodel this module doesn't recognize. */
-export const UNKNOWN_IMPORT_DECORATION: NamespaceTypeDecoration = {
-  icon: FileTextOutlined,
-  color: '#8c8c8c',
-  label: 'Import',
-};
+/** The decoration an importer's manifest `presentation` declares. */
+export function importerDecoration(importer: ImporterInfo): NamespaceTypeDecoration {
+  const presentation = importer.presentation;
+  return {
+    icon: iconByName(presentation?.icon) ?? UNKNOWN_IMPORT_DECORATION.icon,
+    color: presentation?.color ?? UNKNOWN_IMPORT_DECORATION.color,
+    label: presentation?.label ?? importer.label,
+  };
+}
 
-export function getNamespaceDecorationBySourceType(sourceType: string): NamespaceTypeDecoration {
-  const kind = kindFromSourceType(sourceType);
-  return kind ? KIND_DECORATION[kind] : UNKNOWN_IMPORT_DECORATION;
+/** Decoration of an import source tile, from the importer serving `sourceType`. */
+export function getNamespaceDecorationBySourceType(
+  sourceType: string,
+  importers: readonly ImporterInfo[] | undefined,
+): NamespaceTypeDecoration {
+  const importer = importerForSourceType(importers, sourceType);
+  return importer ? importerDecoration(importer) : UNKNOWN_IMPORT_DECORATION;
 }
 
 /**
- * Returns null when the metamodel isn't one of the recognized kinds, so
- * callers (e.g. the tree's namespace-root icon) can fall back to their own
- * role-based default instead of the generic import icon above.
+ * Decoration of a namespace from its metamodel name: an analysis profile's
+ * table entry, or the presentation of the importer that writes the metamodel
+ * (the registered name follows the manifest's `metamodel` naming, so the
+ * per-namespace names of generated schemas are matched too).
+ *
+ * Returns null when the metamodel isn't recognized, so callers (e.g. the
+ * tree's namespace-root icon) can fall back to their own role-based default
+ * instead of the generic import icon above.
  */
-export function getNamespaceDecorationByMetamodel(metamodel: string): NamespaceTypeDecoration | null {
-  const kind = kindFromMetamodel(metamodel);
-  return kind ? KIND_DECORATION[kind] : null;
+export function getNamespaceDecorationByMetamodel(
+  metamodel: string,
+  importers: readonly ImporterInfo[] | undefined,
+): NamespaceTypeDecoration | null {
+  const kind = analysisKindFromMetamodel(metamodel);
+  if (kind) return ANALYSIS_DECORATION[kind];
+  const importer = importerForMetamodel(importers, metamodel);
+  return importer ? importerDecoration(importer) : null;
+}
+
+/**
+ * Source badge of an imported element (for example a requirement linked to a
+ * malfunction): the display name and accent of the importer that writes the
+ * element's metamodel, or the namespace name on a neutral tag when no
+ * installed importer writes it.
+ */
+export function importedSourceBadge(
+  metamodel: string,
+  namespace: string,
+  importers: readonly ImporterInfo[] | undefined,
+): { text: string; color: string } {
+  const importer = importerForMetamodel(importers, metamodel);
+  if (!importer) return { text: namespace, color: 'default' };
+  return { text: importer.label, color: importer.presentation?.color ?? 'default' };
 }

@@ -48,6 +48,7 @@ import type {
   RenderingConfig,
 } from './import-write-service.js';
 import { buildMetamodelProfileMetadata } from './profile-metadata.js';
+import { IMPORTED_ENDPOINT_ANNOTATION, parseImportedEndpointPolicy } from '../ucm/link-policy.js';
 
 // ---------------------------------------------------------------------------
 // Raw YAML shape (the subset we consume from LinkML)
@@ -82,6 +83,7 @@ interface RawLinkMLSlot {
   multivalued?: boolean;
   is_containment?: boolean;
   ifabsent?: unknown;
+  annotations?: Record<string, RawLinkMLAnnotation | string>;
 }
 
 interface RawLinkMLEnumValue {
@@ -590,6 +592,17 @@ function buildSchemaFromRaw(raw: RawLinkMLSchema, filePath: string): LinkMLSchem
       is_containment: rawSlot.is_containment,
       default_value: normalizeIfAbsent(rawSlot.ifabsent),
     };
+    // Category link policy (UCM proposal, G7). Profile validation: only UCM
+    // element terms; anything else rejects the schema.
+    const policy = rawSlot.annotations?.[IMPORTED_ENDPOINT_ANNOTATION];
+    if (policy !== undefined) {
+      const value = typeof policy === 'string' ? policy : policy?.value;
+      try {
+        slots[slotName].imported_endpoint = parseImportedEndpointPolicy(value, `slot "${slotName}" annotation ${IMPORTED_ENDPOINT_ANNOTATION}`);
+      } catch (error) {
+        throw new Error(`Schema "${name}": ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   // Parse enumerations in declaration order.

@@ -1,0 +1,97 @@
+id: https://ria.io/schema/ucm/meta
+name: ria_ucm
+title: Universal categorical metamodel
+description: Core-owned analysis categories. This 0.x vocabulary is not an importer extension point.
+version: "0.1.0"
+prefixes:
+  linkml: https://w3id.org/linkml/
+  ucm: https://ria.io/schema/ucm#
+default_prefix: ucm
+default_range: string
+imports:
+  - linkml:types
+classes:
+  ucm:Element:
+    abstract: true
+    attributes: &normalized
+      name: {range: string}
+      qualified_name: {range: string}
+      description: {range: string}
+      kind: {range: string}
+      identifier: {range: string, identifier: true}
+      text: {range: string}
+      direction: {range: string}
+  ucm:Container:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Component:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Function:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:State:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Interface:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Port:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Connection:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:DataType:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:DataItem:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Requirement:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Specification:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Artifact:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Configuration:
+    is_a: ucm:Element
+    attributes: *normalized
+  ucm:Uncategorized:
+    description: Separate non-linkable root for elements without a matching rule.
+    attributes: *normalized
+slots:
+  ucm:rel.Contains:
+    domain: ucm:Element
+    range: ucm:Element
+    is_containment: true
+  ucm:rel.Typing:
+    domain: ucm:Element
+    range: ucm:Element
+  ucm:rel.Call:
+    domain: ucm:Element
+    range: ucm:Element
+  ucm:rel.DataFlow:
+    domain: ucm:Element
+    range: ucm:Element
+  ucm:rel.Connects:
+    domain: ucm:Element
+    range: ucm:Element
+  ucm:rel.Refines:
+    domain: ucm:Element
+    range: ucm:Element
+  ucm:rel.Satisfies:
+    domain: ucm:Element
+    range: ucm:Element
+  ucm:rel.Allocates:
+    domain: ucm:Element
+    range: ucm:Element
+  ucm:rel.Traces:
+    domain: ucm:Element
+    range: ucm:Element
+  ucm:rel.DependsOn:
+    domain: ucm:Element
+    range: ucm:Element

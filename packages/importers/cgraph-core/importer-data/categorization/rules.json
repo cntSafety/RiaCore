@@ -1,0 +1,270 @@
+{
+  "ucm": ">=0.1.0 <0.2.0",
+  "metamodel": {
+    "name": "CGraphV2",
+    "versions": [
+      1
+    ]
+  },
+  "concepts": [
+    {
+      "id": "c-component",
+      "match": {
+        "concept": "c_component"
+      },
+      "assign": [
+        "ucm:Component"
+      ]
+    },
+    {
+      "id": "c-file",
+      "match": {
+        "concept": "c_file"
+      },
+      "assign": [
+        "ucm:Artifact"
+      ]
+    },
+    {
+      "id": "c-type",
+      "match": {
+        "concept": "c_type",
+        "includeSubtypes": true
+      },
+      "assign": [
+        "ucm:DataType"
+      ]
+    },
+    {
+      "id": "c-function",
+      "match": {
+        "concept": "c_function"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "c-variable",
+      "match": {
+        "concept": "c_variable"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "c-parameter",
+      "match": {
+        "concept": "c_parameter"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "c-return",
+      "match": {
+        "concept": "c_return"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "c-member",
+      "match": {
+        "concept": "c_member"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "c-absolute-region",
+      "match": {
+        "concept": "c_absolute_region"
+      },
+      "assign": [
+        "ucm:DataItem"
+      ]
+    },
+    {
+      "id": "c-external-symbol",
+      "match": {
+        "concept": "c_external_symbol"
+      },
+      "assign": [
+        "ucm:Interface"
+      ]
+    },
+    {
+      "id": "c-asm-site",
+      "match": {
+        "concept": "c_asm_site"
+      },
+      "assign": [
+        "ucm:Function"
+      ]
+    },
+    {
+      "id": "c-indirect-call-site",
+      "match": {
+        "concept": "c_indirect_call_site"
+      },
+      "assign": [
+        "ucm:Connection"
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "containment",
+      "match": {
+        "relationship": "*",
+        "containment": true
+      },
+      "assign": [
+        "ucm:rel.Contains"
+      ]
+    },
+    {
+      "id": "calls",
+      "match": {
+        "relationship": "calls"
+      },
+      "assign": [
+        "ucm:rel.Call"
+      ]
+    },
+    {
+      "id": "calls-external",
+      "match": {
+        "relationship": "calls_external"
+      },
+      "assign": [
+        "ucm:rel.Call"
+      ]
+    },
+    {
+      "id": "reads",
+      "match": {
+        "relationship": "reads"
+      },
+      "assign": [
+        "ucm:rel.DataFlow"
+      ]
+    },
+    {
+      "id": "writes",
+      "match": {
+        "relationship": "writes"
+      },
+      "assign": [
+        "ucm:rel.DataFlow"
+      ]
+    },
+    {
+      "id": "read-writes",
+      "match": {
+        "relationship": "read_writes"
+      },
+      "assign": [
+        "ucm:rel.DataFlow"
+      ]
+    },
+    {
+      "id": "has-type",
+      "match": {
+        "relationship": "has_type"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "returns",
+      "match": {
+        "relationship": "returns"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "aliases",
+      "match": {
+        "relationship": "aliases"
+      },
+      "assign": [
+        "ucm:rel.Typing"
+      ]
+    },
+    {
+      "id": "declares",
+      "match": {
+        "relationship": "declares"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "includes",
+      "match": {
+        "relationship": "includes"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "takes-address-of",
+      "match": {
+        "relationship": "takes_address_of"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "has-member-type",
+      "match": {
+        "relationship": "has_member_type"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "references",
+      "match": {
+        "relationship": "references"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    },
+    {
+      "id": "registers",
+      "match": {
+        "relationship": "registers"
+      },
+      "assign": [
+        "ucm:rel.DependsOn"
+      ]
+    }
+  ],
+  "project": {
+    "name": {
+      "attr": "name"
+    },
+    "qualified_name": {
+      "attr": "stable_path"
+    },
+    "kind": {
+      "concept": true
+    }
+  },
+  "unmatched": "ucm:Uncategorized"
+}

@@ -71,8 +71,17 @@ export function loadImportConfig(configPath?: string): SysmlTextualImportConfig 
     };
   }
 
-  const raw = parseYaml(readFileSync(resolvedPath, 'utf-8')) ?? {};
+  return configFromLegacyDocument(parseYaml(readFileSync(resolvedPath, 'utf-8')) ?? {});
+}
 
+/**
+ * The defaults `loadImportConfig` applies, for an already parsed flat legacy
+ * YAML document. The run applies them to `RunContext.legacyConfig`, so a
+ * legacy file keeps its former element and file defaults when the core, not
+ * this package, reads the file (plan WP7).
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function configFromLegacyDocument(raw: any): SysmlTextualImportConfig {
   const elements: SysmlTextualEnabledCategories = { ...DEFAULT_ENABLED_CATEGORIES };
   if (raw.elements && typeof raw.elements === 'object') {
     const keys: Array<keyof SysmlTextualEnabledCategories> = [

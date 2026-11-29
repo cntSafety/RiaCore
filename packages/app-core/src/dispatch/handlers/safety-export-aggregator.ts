@@ -17,8 +17,10 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { requirementRelationships } from '../../safety/requirement-links.js';
 import type { ServiceDependencies } from '../types.js';
 import type { ConceptInstanceData } from '../../namespaces/instance-service.js';
+import { namespaceRowOf, namespaceScope } from '../../safety/namespace-scope.js';
 import type { RiskRatingData, MalfunctionExportData, RequirementExportData, SafetyTaskExportData, SafetyNoteExportData, ReviewExportData, ComponentExportData, SafetyExportData, SafetyDetailExportData, TagExportData } from '@riacore/app-contracts';
 
 // ── ID generation helpers ────────────────────────────────────────────────────
@@ -71,18 +73,20 @@ async function required<T>(name: string, fn: () => Promise<T>): Promise<T> {
  * Fetch all propagates_to edges between malfunction nodes in a namespace.
  * Returns rows with source and target node IDs.
  *
- * The WHERE clause constrains the **target** malfunction's namespace, not
- * the source. Both ends of a propagation edge live in the same authored
- * safety namespace, so pinning the target captures the identical set.
+ * `scope` (the analysis namespace's selector) constrains the **target**
+ * malfunction's namespace, not the source. Both ends of a propagation edge
+ * live in the same authored safety namespace, so pinning the target captures
+ * the identical set.
  */
-const PROPAGATION_QUERY = `
-MATCH (src:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
+function propagationQuery(scope: string): string {
+  return `
+MATCH (src:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance ${scope})
 WHERE r.relationship = 'propagates_to'
   AND src.concept = 'malfunction'
   AND tgt.concept = 'malfunction'
-  AND tgt.namespace = $namespace
 RETURN src.node_id AS source, tgt.node_id AS target
 `;
+}
 
 // ── Port connector Cypher query ──────────────────────────────────────────────
 
@@ -163,6 +167,9 @@ export async function aggregateExportData(
   if (!deps.safetyCommands) throw new Error('Safety commands not configured');
   const sc = deps.safetyCommands;
   const db = deps.dbModule;
+  // The analysis namespace's content, resolved once for every scoped query
+  // below; an unknown namespace selects nothing.
+  const scope = await namespaceScope(db, namespace);
 
   // ── Step 1: Required bulk queries ─────────────────────────────────────────
 
@@ -197,7 +204,7 @@ export async function aggregateExportData(
 
   const propagationRows = await required(
     'propagation query',
-    () => db.runQuery(PROPAGATION_QUERY, { namespace }),
+    () => db.runQuery(propagationQuery(scope)),
   );
 
   const rawAllTags = await required(
@@ -215,14 +222,13 @@ export async function aggregateExportData(
   const reviewItemRows = await required(
     'bulk review-item query',
     () => db.runQuery(
-      `MATCH (ri:RIA_UNIV_ConceptInstance)
-       WHERE ri.namespace = $namespace AND ri.concept = 'review_item'
+      `MATCH (ri:RIA_UNIV_ConceptInstance ${scope})
+       WHERE ri.concept = 'review_item'
        OPTIONAL MATCH (ri2:RIA_UNIV_RelationshipInstance)
          WHERE ri2.target_node_id = ri.node_id AND ri2.relationship = 'has_review'
        RETURN ri2.source_node_id AS fm_node_id,
               ri.node_id AS node_id,
               ri.attributes AS attributes`,
-      { namespace },
     ),
   );
 
@@ -267,13 +273,13 @@ export async function aggregateExportData(
   // in bulk, preserving both linked and not-yet-linked authored details.
   async function loadDetails(concept: string, relationship: string, prefix: string) {
     const rows = await required(`${concept} query`, () => db.runQuery(
-      `MATCH (item:RIA_UNIV_ConceptInstance)
-       WHERE item.namespace = $namespace AND item.concept = $concept
+      `MATCH (item:RIA_UNIV_ConceptInstance ${scope})
+       WHERE item.concept = $concept
        OPTIONAL MATCH (rel:RIA_UNIV_RelationshipInstance)
        WHERE rel.target_node_id = item.node_id AND rel.relationship = $relationship
        RETURN item.node_id AS node_id, item.attributes AS attributes,
               rel.source_node_id AS fm_node_id`,
-      { namespace, concept, relationship },
+      { concept, relationship },
     ));
     const byFm = new Map<number, SafetyDetailExportData[]>();
     const unlinked: SafetyDetailExportData[] = [];
@@ -336,20 +342,20 @@ export async function aggregateExportData(
   // Fetch occurs_at targets for all malfunctions in one query
   const occursAtRows = await required('occurs_at query', () =>
     db.runQuery(
-      `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
-       WHERE fm.namespace = $namespace AND fm.concept = 'malfunction' AND r.relationship = 'occurs_at'
+      `MATCH (fm:RIA_UNIV_ConceptInstance ${scope})-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
+       WHERE fm.concept = 'malfunction' AND r.relationship = 'occurs_at'
        OPTIONAL MATCH (owner:RIA_UNIV_ConceptInstance)-[op:RIA_UNIV_INSTANCE_REL]->(tgt)
        WHERE op.relationship IN ['has_p_port', 'has_r_port', 'has_pr_port']
           OR (op.relationship = 'owns_element' AND tgt.concept = 'port_usage')
+       ${namespaceRowOf('tgt', 'tgtns')}
        RETURN fm.node_id AS fm_node_id,
               tgt.node_id AS tgt_node_id,
-              tgt.namespace AS tgt_namespace,
+              tgtns.name AS tgt_namespace,
               tgt.concept AS tgt_concept,
               tgt.attributes AS tgt_attrs,
               op.relationship AS port_rel,
               owner.node_id AS owner_node_id,
               owner.attributes AS owner_attrs`,
-      { namespace },
     ),
   );
 
@@ -430,11 +436,10 @@ export async function aggregateExportData(
     const noteCompRows = await required(
       'notes-component link query',
       () => db.runQuery(
-        `MATCH (host:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(note:RIA_UNIV_ConceptInstance)
-         WHERE note.namespace = $namespace AND r.relationship = 'has_notes' AND note.concept = 'safety_note'
+        `MATCH (host:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(note:RIA_UNIV_ConceptInstance ${scope})
+         WHERE r.relationship = 'has_notes' AND note.concept = 'safety_note'
          ${RECORD_HOST_OWNER_MATCH}
          RETURN note.node_id AS record_node_id, ${RECORD_HOST_RETURN}`,
-        { namespace },
       ),
     );
     for (const row of noteCompRows) {
@@ -459,10 +464,9 @@ export async function aggregateExportData(
     const rows = await required(
       'notes-malfunction link query',
       () => db.runQuery(
-        `MATCH (ri:RIA_UNIV_RelationshipInstance)
-         WHERE ri.namespace = $namespace AND ri.relationship = 'has_notes'
+        `MATCH (ri:RIA_UNIV_RelationshipInstance ${scope})
+         WHERE ri.relationship = 'has_notes'
          RETURN ri.source_node_id AS host_node_id, ri.target_node_id AS record_node_id`,
-        { namespace },
       ),
     );
     for (const row of rows) {
@@ -481,10 +485,10 @@ export async function aggregateExportData(
   const tagsByComponent = new Map<number, TagExportData[]>();
   if (rawAllTags.length > 0) {
     const rows = await required('tags-component link query', () => db.runQuery(
-      `MATCH (host:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tag:RIA_UNIV_ConceptInstance)
-       WHERE tag.namespace = $namespace AND tag.concept = 'tag' AND r.relationship = 'has_tag'
+      `MATCH (host:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tag:RIA_UNIV_ConceptInstance ${scope})
+       WHERE tag.concept = 'tag' AND r.relationship = 'has_tag'
        ${RECORD_HOST_OWNER_MATCH}
-       RETURN tag.node_id AS record_node_id, ${RECORD_HOST_RETURN}`, { namespace },
+       RETURN tag.node_id AS record_node_id, ${RECORD_HOST_RETURN}`,
     ));
     for (const row of rows) {
       const tag = tagById.get(Number(row.record_node_id));
@@ -518,7 +522,8 @@ export async function aggregateExportData(
       db.runQuery(
         `MATCH (c:RIA_UNIV_ConceptInstance)
          WHERE c.node_id IN $nodeIds
-         RETURN c.node_id AS node_id, c.concept AS concept, c.namespace AS namespace,
+         ${namespaceRowOf('c', 'cns')}
+         RETURN c.node_id AS node_id, c.concept AS concept, cns.name AS namespace,
                 c.attributes AS attributes`,
         { nodeIds: Array.from(componentNodeIds) },
       ),
@@ -583,6 +588,7 @@ export async function aggregateExportData(
     raw: ConceptInstanceData;
     riskRating: ConceptInstanceData | null;
     linkedReqIds: number[];
+    riskReductionReqIds: number[];
     oa: MalfunctionWithTarget | undefined;
   }
 
@@ -594,10 +600,10 @@ export async function aggregateExportData(
   const riskRatingByFm = new Map<number, ConceptInstanceData>();
   const riskRatingRows = await required('bulk risk-rating query', () =>
     db.runQuery(
-      `MATCH (rr:RIA_UNIV_ConceptInstance)<-[r:RIA_UNIV_INSTANCE_REL]-(fm:RIA_UNIV_ConceptInstance)
-       WHERE rr.namespace = $namespace AND rr.concept = 'risk_rating'
+      `MATCH (rr:RIA_UNIV_ConceptInstance ${scope})<-[r:RIA_UNIV_INSTANCE_REL]-(fm:RIA_UNIV_ConceptInstance)
+       WHERE rr.concept = 'risk_rating'
          AND r.relationship = 'has_risk_rating' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS fm_node_id, rr.node_id AS node_id, rr.namespace AS namespace,
+       RETURN fm.node_id AS fm_node_id, rr.node_id AS node_id, $namespace AS namespace,
               rr.concept AS concept, rr.metamodel AS metamodel, rr.attributes AS attributes`,
       { namespace },
     ),
@@ -619,17 +625,37 @@ export async function aggregateExportData(
   const linkedReqsByFm = new Map<number, number[]>();
   const linkedReqRows = await required('bulk has_safety_requirements query', () =>
     db.runQuery(
-      `MATCH (req:RIA_UNIV_ConceptInstance)<-[r:RIA_UNIV_INSTANCE_REL]-(fm:RIA_UNIV_ConceptInstance)
-       WHERE req.namespace = $namespace AND req.concept = 'requirement'
+      `MATCH (req:RIA_UNIV_ConceptInstance ${scope})<-[r:RIA_UNIV_INSTANCE_REL]-(fm:RIA_UNIV_ConceptInstance)
+       WHERE req.concept = 'requirement'
          AND r.relationship = 'has_safety_requirements' AND fm.concept = 'malfunction'
        RETURN fm.node_id AS fm_node_id, req.node_id AS req_node_id`,
-      { namespace },
     ),
   );
   for (const row of linkedReqRows) {
     const fmId = Number(row.fm_node_id);
     if (!linkedReqsByFm.has(fmId)) linkedReqsByFm.set(fmId, []);
     linkedReqsByFm.get(fmId)!.push(Number(row.req_node_id));
+  }
+
+  const reductionsByFm = new Map<number, Set<number>>();
+  const reductionRows = await required('bulk risk reduction requirement query', () =>
+    db.runQuery(
+      `MATCH (fm:RIA_UNIV_ConceptInstance ${scope})-[r:RIA_UNIV_INSTANCE_REL]->(req:RIA_UNIV_ConceptInstance)
+       WHERE fm.concept = 'malfunction' AND r.relationship = $internal AND req.concept = 'requirement'
+       RETURN fm.node_id AS fm_node_id, req.node_id AS req_node_id
+       UNION
+       MATCH (fm:RIA_UNIV_ConceptInstance ${scope})-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(req:RIA_UNIV_ConceptInstance)
+       WHERE fm.concept = 'malfunction' AND r.relationship = $external
+       RETURN fm.node_id AS fm_node_id, req.node_id AS req_node_id
+       ORDER BY fm_node_id, req_node_id`,
+      requirementRelationships.riskReduction,
+    ),
+  );
+  for (const row of reductionRows) {
+    const fmId = Number(row.fm_node_id);
+    let ids = reductionsByFm.get(fmId);
+    if (!ids) reductionsByFm.set(fmId, ids = new Set());
+    ids.add(Number(row.req_node_id));
   }
 
   const enrichedMalfunctions: MalfunctionEnriched[] = [];
@@ -652,6 +678,7 @@ export async function aggregateExportData(
       raw: fm,
       riskRating,
       linkedReqIds: allReqIds,
+      riskReductionReqIds: [...(reductionsByFm.get(fm.node_id) ?? [])].sort((a, b) => a - b),
       oa: occursAtByFm.get(fm.node_id),
     });
   }
@@ -664,11 +691,10 @@ export async function aggregateExportData(
     const taskLinkRows = await required(
       'task-fm link query',
       () => db.runQuery(
-        `MATCH (task:RIA_UNIV_ConceptInstance)<-[r:RIA_UNIV_INSTANCE_REL]-(fm:RIA_UNIV_ConceptInstance)
-         WHERE task.namespace = $namespace AND task.concept = 'safety_task'
+        `MATCH (task:RIA_UNIV_ConceptInstance ${scope})<-[r:RIA_UNIV_INSTANCE_REL]-(fm:RIA_UNIV_ConceptInstance)
+         WHERE task.concept = 'safety_task'
            AND r.relationship = 'has_safety_tasks' AND fm.concept = 'malfunction'
          RETURN fm.node_id AS fm_node_id, task.node_id AS task_node_id`,
-        { namespace },
       ),
     );
     for (const row of taskLinkRows) {
@@ -721,7 +747,7 @@ export async function aggregateExportData(
     else acc.functionalMFs.push(em);
   }
   const usedTasks = new Set(enrichedMalfunctions.flatMap(em => tasksByFm.get(em.raw.node_id) ?? []));
-  const usedRequirements = new Set(enrichedMalfunctions.flatMap(em => em.linkedReqIds));
+  const usedRequirements = new Set(enrichedMalfunctions.flatMap(em => [...em.linkedReqIds, ...em.riskReductionReqIds]));
   // A note reported under its malfunction is linked, not unassigned.
   const usedNotes = new Set(
     [...notesByComponent.values(), ...notesByMalfunction.values()].flat().map(note => note.node_id),
@@ -768,6 +794,10 @@ export async function aggregateExportData(
       for (const reqId of em.linkedReqIds) allReqNodeIds.add(reqId);
     }
 
+    // Allocate IDs for existing violation links first to preserve their numbering.
+    for (const em of [...acc.functionalMFs, ...acc.receiverPortMFs, ...acc.providerPortMFs]) {
+      for (const reqId of em.riskReductionReqIds) allReqNodeIds.add(reqId);
+    }
     if (compId === UNASSIGNED) for (const req of unlinkedRequirements) allReqNodeIds.add(req.node_id);
     const reqIdMap = new Map<number, string>();
     let reqCounter = 1;
@@ -855,6 +885,9 @@ export async function aggregateExportData(
         propagatesToIds,
         taskIds,
         reqIds,
+        riskReductionReqIds: em.riskReductionReqIds
+          .map(rid => reqIdMap.get(rid))
+          .filter((id): id is string => id != null),
         riskRating,
         reviews: reviewsByFm.get(em.raw.node_id) ?? [],
         // IDs are scoped to the malfunction's own ID so they stay unique and
@@ -884,7 +917,8 @@ export async function aggregateExportData(
         () => db.runQuery(
           `MATCH (r:RIA_UNIV_ConceptInstance)
            WHERE r.node_id IN $nodeIds
-           RETURN r.node_id AS node_id, r.namespace AS namespace,
+           ${namespaceRowOf('r', 'rns')}
+           RETURN r.node_id AS node_id, rns.name AS namespace,
                   r.concept AS concept, r.metamodel AS metamodel,
                   r.attributes AS attributes`,
           { nodeIds: missingReqNodeIds },

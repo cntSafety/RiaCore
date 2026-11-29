@@ -1,0 +1,23 @@
+.asil-select.ant-select {
+  --asil-field-inset: 3px;
+  padding-inline: var(--asil-field-inset);
+  column-gap: 1px;
+}
+
+.asil-select.ant-select .ant-select-clear {
+  inset-inline-end: var(--asil-field-inset);
+}
+
+.asil-select.ant-select .ant-select-content {
+  margin-inline-end: 0;
+  text-align: start;
+}
+
+.asil-select .ant-select-content .ant-tag {
+  white-space: nowrap;
+}
+
+.asil-select.ant-select-dropdown .ant-select-item {
+  padding-inline: 3px;
+  text-align: start;
+}

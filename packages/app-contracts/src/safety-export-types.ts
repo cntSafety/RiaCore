@@ -42,7 +42,9 @@ export interface MalfunctionExportData {
   /** IDs of malfunctions that this one propagates TO (outgoing / propagates_to direction). */
   propagatesToIds: string[];
   taskIds: string[];
+  /** Requirements the malfunction could violate. */
   reqIds: string[];
+  riskReductionReqIds?: string[];
   riskRating: RiskRatingData | null;
   /** Review items attached to this malfunction. */
   reviews: ReviewExportData[];

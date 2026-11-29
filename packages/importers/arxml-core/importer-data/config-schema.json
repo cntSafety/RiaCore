@@ -1,0 +1,116 @@
+{
+  "configVersion": 1,
+  "groups": [
+    {
+      "id": "source",
+      "title": "Source Files",
+      "description": "Choose the folder holding the ARXML files and control which of them are scanned."
+    },
+    {
+      "id": "elements",
+      "title": "Element Categories",
+      "description": "Select the model content included in this import."
+    }
+  ],
+  "properties": [
+    {
+      "key": "project_dir",
+      "label": "Source Directory",
+      "type": "path",
+      "kind": "directory",
+      "required": true,
+      "requiredMessage": "Select the directory holding the ARXML source files",
+      "group": "source",
+      "order": 10,
+      "placeholder": "../sources/arxml or an absolute path",
+      "mustExist": true
+    },
+    {
+      "key": "files_include",
+      "label": "Include Patterns",
+      "type": "globList",
+      "default": [
+        "**/*.arxml"
+      ],
+      "group": "source",
+      "order": 20,
+      "placeholder": "**/*.arxml",
+      "matchUnder": "project_dir",
+      "mustMatch": true,
+      "extensions": [
+        ".arxml"
+      ],
+      "excludedBy": "files_exclude"
+    },
+    {
+      "key": "files_exclude",
+      "label": "Exclude Patterns",
+      "type": "globList",
+      "group": "source",
+      "order": 30,
+      "placeholder": "ECUC/**",
+      "matchUnder": "project_dir"
+    },
+    {
+      "key": "elements",
+      "label": "Element Categories",
+      "type": "multiEnum",
+      "default": [
+        "swc_types",
+        "ports",
+        "port_interfaces",
+        "data_types",
+        "swc_behavior",
+        "bsw_modules",
+        "connectors",
+        "communication",
+        "system",
+        "ecuc"
+      ],
+      "group": "elements",
+      "order": 10,
+      "options": [
+        {
+          "value": "swc_types",
+          "label": "SW-Component Types"
+        },
+        {
+          "value": "ports",
+          "label": "Ports"
+        },
+        {
+          "value": "port_interfaces",
+          "label": "Port Interfaces"
+        },
+        {
+          "value": "data_types",
+          "label": "Data Types"
+        },
+        {
+          "value": "swc_behavior",
+          "label": "SWC Behavior"
+        },
+        {
+          "value": "bsw_modules",
+          "label": "BSW Modules"
+        },
+        {
+          "value": "connectors",
+          "label": "Connectors"
+        },
+        {
+          "value": "communication",
+          "label": "Communication"
+        },
+        {
+          "value": "system",
+          "label": "System"
+        },
+        {
+          "value": "ecuc",
+          "label": "ECU Configuration"
+        }
+      ]
+    }
+  ]
+}

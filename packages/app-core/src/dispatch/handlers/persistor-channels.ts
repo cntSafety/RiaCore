@@ -19,8 +19,13 @@
  */
 import * as path from 'node:path';
 import { createPersistorService, createImportLogger, createPersistorLoadLogger } from '../../index.js';
+import { DbGenerationChangedError } from '../../db/db-module.js';
+import type { StoreResult } from '../../persistor/persistor-types.js';
 import { runStoreCommitHook } from '../../git/store-commit-hook.js';
 import type { createRegistry } from '../channel-registry.js';
+import { runInStoreChain, storeInChain } from '../../persistor/persistor-store.js';
+import { assertNoSnapshotDrift } from '../../workspace/snapshot-baseline.js';
+import { activeRunsRefusal } from '../../importers/active-runs.js';
 
 function errorContext(error: unknown): Record<string, unknown> {
   if (!(error instanceof Error)) return { error: String(error) };
@@ -58,8 +63,30 @@ export function registerPersistorChannels(
     const logger = deps.loggers.workspace(payload.workingDir);
 
     try {
-      const svc = createPersistorService(deps.dbModule, logger);
-      const storeResult = await svc.store(payload);
+      const { joinAutoSave, ...params } = payload;
+      const { workingDir, namespace } = params;
+      const coordinator = deps.autoSave;
+      let storeResult: StoreResult;
+      if (joinAutoSave && namespace && !params.scope && !params.allowSnapshotMismatch && coordinator) {
+        // Flush before taking the store chain: the coordinator needs that chain
+        // to publish. This also joins a timer-driven store already in flight.
+        const generation = deps.dbModule.getGeneration?.();
+        await coordinator.flush({ requireSuccess: true });
+        storeResult = await runInStoreChain(workingDir, async () => {
+          const currentGeneration = deps.dbModule.getGeneration?.();
+          if (generation !== undefined && currentGeneration !== undefined && currentGeneration !== generation) {
+            throw new DbGenerationChangedError(generation, currentGeneration);
+          }
+          const stored = coordinator.storedNamespace(workingDir, namespace);
+          if (!stored) return storeInChain(params, deps.dbModule, logger);
+          // Even an already-published edit must pass the drift fence before
+          // the explicit caller can report success or run its Git hook.
+          assertNoSnapshotDrift(workingDir, false, logger);
+          return stored;
+        });
+      } else {
+        storeResult = await createPersistorService(deps.dbModule, logger).store(params);
+      }
 
       // Update workspace lifecycle badge: "New workspace" / "Loaded from ria-data"
       // → "Exported to ria-data" so the UI reflects the current state without
@@ -92,6 +119,12 @@ export function registerPersistorChannels(
 
   registry.register('persistor.load', async (payload, deps, _ctx) => {
     const startedAt = Date.now();
+    // A load replaces the metamodel and source layers a running import has
+    // already written to, and removes namespaces the snapshot does not list,
+    // its staging namespace included. It is refused while a run is in
+    // progress or awaits confirmation (plan WP13), instead of failing that run.
+    const refusal = activeRunsRefusal(deps.dbModule, 'Loading the snapshot');
+    if (refusal) throw new Error(refusal);
     const wsResult = await deps.workspaceService.open({ workingDir: payload.workingDir });
     if (!wsResult.ok) throw new Error(wsResult.error);
 

@@ -19,18 +19,19 @@ specific copyright and attribution remain in upstream license files and
 publisher metadata; canonical templates are not substituted for attribution.
 https://github.com/spdx/license-list-data/tree/v3.27.0/text
 
-native-manifest.json pins the portable Git payload, LadybugDB source release,
-Git LFS Go modules and Credential Manager/.NET package versions. It records
+native-manifest.json pins the portable Git payload, Git LFS Go modules and
+Credential Manager/.NET package versions. It records
 upstream URLs and document hashes. Go license files are collected from exact
 version ZIPs at proxy.golang.org. NuGet files preserve nuspec authors,
 copyright, license expression/file and repository commit, together with
 embedded license and notice documents. Linux and Windows native asset notices
 are conservatively retained alongside macOS evidence.
 
-LadybugDB licenses are taken from the v0.19.1 source tree's LICENSE and
-third_party license files. Node's full distribution LICENSE and Electron's
-LICENSE and LICENSES.chromium.html are collected from the build runtime and
-downloaded Electron distribution, not from these supplemental texts.
+RiaGraph's native license texts (its own LICENSE, bundled third-party
+libraries and statically linked OpenSSL) ship inside the pinned binding and are
+collected from the package, not from these supplemental texts. Node's full
+distribution LICENSE and Electron's LICENSE and LICENSES.chromium.html are
+collected from the build runtime and downloaded Electron distribution.
 
 Updating dependencies
 ---------------------

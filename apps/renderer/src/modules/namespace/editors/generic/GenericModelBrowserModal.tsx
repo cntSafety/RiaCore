@@ -40,6 +40,7 @@ interface GenericModelBrowserModalProps {
   namespace: string;
   /** Adds selection controls around the same tree/search used by View. */
   selection?: {
+    analysisNamespace: string;
     targetLabel: string;
     namespaces: { value: string; label: string }[];
     onNamespaceChange: (namespace: string) => void;
@@ -166,13 +167,13 @@ export function GenericModelBrowserModal({ open, onClose, namespace, selection }
             key={selection ? namespace : undefined}
             ref={treePanelRef}
             onSelect={handleSelect}
-            safetyNamespace=""
+            safetyNamespace={selection?.analysisNamespace ?? ''}
             browseNamespace={namespace}
             selectionOnly={!!selection}
             renderNodeSuffix={selection ? (element) => selection.isLinked(element)
               ? <Text type="secondary" style={{ marginLeft: 8 }}>Linked</Text>
               : null : undefined}
-          /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="No available imported sources. Check Settings → Imported Requirement Linking." />}
+          /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="Connect a requirements source to this analysis on the workspace canvas." />}
         </div>
 
         {/* Right: CenterPanel — rich element details from the analysis view */}

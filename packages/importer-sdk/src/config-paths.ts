@@ -105,3 +105,22 @@ export function normalizeStoredPath(configured: string | undefined | null): stri
   const trimmed = typeof configured === 'string' ? configured.trim() : '';
   return trimmed ? toPosix(trimmed) : '';
 }
+
+/**
+ * Resolve every `path` property of a configuration against the workspace root
+ * (importer plug-in proposal §4: the core resolves every path property before
+ * the importer sees it). Unset values are omitted; set values become absolute
+ * by the single anchor rule of {@link resolveWorkspacePath}.
+ */
+export function resolvePathProperties(
+  workspaceRoot: string,
+  values: Record<string, unknown>,
+  pathKeys: readonly string[],
+): Record<string, string> {
+  const resolved: Record<string, string> = {};
+  for (const key of pathKeys) {
+    const raw = values[key];
+    if (typeof raw === 'string' && raw.trim().length > 0) resolved[key] = resolveWorkspacePath(workspaceRoot, raw);
+  }
+  return resolved;
+}

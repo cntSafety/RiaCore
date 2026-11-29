@@ -17,14 +17,20 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import { Select, type SelectProps } from 'antd';
+import type { Ref } from 'react';
+import { Select, type GetRef, type SelectProps } from 'antd';
 import { ASIL_UNSET_LABEL, ASIL_UNSET_VALUE, useAsilOptionGroups } from '../config/asilColors';
 import { useSafetyProfileMetadata } from '../hooks/useSafetyProfileMetadata';
 import { AsilTag } from './AsilTag';
 
+import './asil-select.css';
+
+const ASIL_FIELD_WIDTH = 70;
+
 export interface AsilSelectProps extends Omit<SelectProps<string>,
   'options' | 'mode' | 'labelInValue' | 'value' | 'defaultValue' | 'onChange' |
-  'allowClear' | 'optionRender' | 'labelRender' | 'placeholder'> {
+  'popupMatchSelectWidth' | 'allowClear' | 'optionRender' | 'labelRender' | 'placeholder'> {
+  ref?: Ref<GetRef<typeof Select>>;
   value?: string | null;
   onChange?: (value: string) => void;
   /** Filters use "All ASIL"; authoring always uses the default "Not set". */
@@ -32,7 +38,7 @@ export interface AsilSelectProps extends Omit<SelectProps<string>,
 }
 
 /** One profile-backed ASIL editor for dialogs, forms and table cells. */
-export function AsilSelect({ value, onChange, emptyLabel = ASIL_UNSET_LABEL, loading, disabled, ...props }: AsilSelectProps) {
+export function AsilSelect({ value, onChange, emptyLabel = ASIL_UNSET_LABEL, loading, disabled, style, ...props }: AsilSelectProps) {
   const profile = useSafetyProfileMetadata();
   const groups = useAsilOptionGroups(profile.asilGroups);
   const renderValue = (asil: string) => asil
@@ -42,8 +48,10 @@ export function AsilSelect({ value, onChange, emptyLabel = ASIL_UNSET_LABEL, loa
   return (
     <Select<string>
       aria-label={props.id ? undefined : 'ASIL'}
-      popupMatchSelectWidth={240}
       {...props}
+      rootClassName={['asil-select', props.rootClassName].filter(Boolean).join(' ')}
+      style={{ ...style, width: ASIL_FIELD_WIDTH, flexShrink: 0 }}
+      popupMatchSelectWidth={ASIL_FIELD_WIDTH}
       value={value ?? ASIL_UNSET_VALUE}
       onChange={(next) => onChange?.(next ?? ASIL_UNSET_VALUE)}
       allowClear={Boolean(value)}

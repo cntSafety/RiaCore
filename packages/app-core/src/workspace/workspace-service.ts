@@ -38,16 +38,22 @@ import {
 } from './sync-evaluation.js';
 import { migrateLegacyConnections } from './connection-migration.js';
 import { createLayoutService } from '../namespaces/layout-service.js';
-import { SCHEMA_VERSION } from '../db/schema.js';
+import { DB_LAYOUT_VERSION, SCHEMA_VERSION } from '../db/schema.js';
 import { describeIncompatibleSchema, MIN_READABLE_SCHEMA_VERSION } from '../db/schema-compat.js';
 import { detectUnreplayableWal, walPathFor } from '../db/wal-recovery.js';
-import { assertGraphEngineUsableInProcess, graphDbExists, graphDbUntrusted, primaryDbPath, removeGraphDbFiles } from '../db/graph-engine.js';
+import { assertGraphEngineUsableInProcess, graphDbExists, graphEngineConfigError, primaryDbPath, removeGraphDbFiles } from '../db/graph-engine.js';
 import { runAllCleanups } from '../infra/cleanup-service.js';
 import { DEFAULT_CHECKS } from './default-checks.js';
 import { createBuiltInMetamodelRegistry } from '../profiles/builtin-metamodel-registry.js';
 import { seedDefaultViews } from '../views/view-service.js';
 import { createImportWriteService } from '../importers/import-write-service.js';
 import { parseLinkMLSchema } from '../importers/linkml-parser.js';
+import { convertLegacySourceConfigurations } from '../importers/source-config.js';
+import { convertLegacyMetamodelBindings } from '../importers/metamodel-identity-conversion.js';
+import { advanceWorkspaceRevision } from './workspace-revision.js';
+import { recoverPublication } from '../importers/publication.js';
+import { bindCategoryLinkPolicyWorkspace } from '../ucm/link-policy.js';
+import type { IAutoSaveCoordinator } from '../persistor/auto-save-coordinator.js';
 
 // Serialized content written verbatim to ria-data/checks.json for new (or
 // check-less) workspaces. The source of truth is the typed DEFAULT_CHECKS
@@ -238,10 +244,10 @@ function pendingDecisionFrom(evaluation: SyncEvaluation): PendingSyncDecision | 
 /**
  * Returns `true` when the given `DbStatus` indicates the on-disk database is
  * stale relative to the current code — either because it could not be opened
- * cleanly (`state === 'error'`) or because its stored schema version does not
- * equal `SCHEMA_VERSION` (`migrationNeeded === true`).
+ * cleanly (`state === 'error'`) or because its stored version does not equal
+ * the database layout version `DB_LAYOUT_VERSION` (`migrationNeeded === true`).
  *
- * A cleanly opened database whose `schemaVersion` equals `SCHEMA_VERSION` is
+ * A cleanly opened database whose `schemaVersion` equals `DB_LAYOUT_VERSION` is
  * never classified as stale.
  *
  * Exported for property-based testing only; treat as internal otherwise.
@@ -298,6 +304,7 @@ export function createWorkspaceService(
   persistorFactory: (workingDir: string) => IPersistorService,
   onLoadProgress?: (event: LoadProgressPushEvent) => void,
   logger?: AppCoreLogger,
+  getAutoSave?: () => Pick<IAutoSaveCoordinator, 'flush' | 'workspaceClosed'>,
 ): IWorkspaceService {
   // Lifecycle_Mutex: serialises open / create / close (and the forceRecheck
   // branch of open) so overlapping lifecycle operations cannot interleave.
@@ -388,6 +395,27 @@ export function createWorkspaceService(
       return { ok: false, dbStatus, error: `Database open failed: ${dbStatus.error}` };
     }
 
+    // Interactive cross-namespace writes read the category link policy mode
+    // of the workspace this handle belongs to (plan WP23).
+    bindCategoryLinkPolicyWorkspace(dbModule, workingDir);
+
+    // Publication recovery (importer plug-in plan WP12), before anything reads
+    // the database: an interrupted publication is rolled back or completed,
+    // and staging generations of interrupted runs are dropped. A database that
+    // needs a schema rebuild is read-only; its rebuilt successor recovers. A
+    // module without an exclusive scope cannot publish, so it has nothing to
+    // recover (test doubles).
+    if (!dbStatus.readOnly && typeof dbModule.runExclusive === 'function') {
+      try {
+        await recoverPublication(dbModule, workingDir, logger as never, { discardStale: true });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        logger?.error?.('Workspace open: publication recovery failed', { workingDir, error: message });
+        await dbModule.close();
+        return { ok: false, dbStatus: { state: 'error', path: dbPath, error: message }, error: `Publication recovery failed: ${message}` };
+      }
+    }
+
     return { ok: true, dbStatus };
   }
 
@@ -417,7 +445,7 @@ export function createWorkspaceService(
 
     // delete Db_Directory recursively, then Db_Wal when present.
     try {
-      // Every file of the configured graph engine(s): db + db.wal for ladybug.
+      // The RiaGraph database and its WAL (db.riag, db.riag.wal).
       await removeGraphDbFiles(dbPath);
     } catch (cleanupErr) {
       logger?.warn?.('performFreshLoad: failed to remove stale DB files', {
@@ -461,7 +489,7 @@ export function createWorkspaceService(
       logger?.error?.('performFreshLoad: load failed, cleaning up partial DB', { workingDir, error: errMsg });
       await dbModule.close();
       try {
-        // Every file of the configured graph engine(s): db + db.wal for ladybug.
+        // The RiaGraph database and its WAL (db.riag, db.riag.wal).
         await removeGraphDbFiles(dbPath);
       } catch (cleanupErr) {
         logger?.warn?.('performFreshLoad: failed to clean up partial DB after load failure', {
@@ -647,8 +675,8 @@ export function createWorkspaceService(
   }
 
   /**
-   * Seed the shipped built-in metamodels (currently COMMON_MODEL) used only as
-   * a view's immediate metamodel (docs/coreSpecs/RiaViews.md, IBuiltInMetamodelRegistry).
+   * Seed shipped built-in metamodels for views (COMMON_MODEL) and core
+   * categorization (RIA_UCM), without creating model namespaces.
    * `registerMetamodelFromSchema` is already idempotent by metamodel name, so
    * repeated workspace opens are a no-op after the first. Registering a
    * metamodel is metamodel data, not schema, so it does not bump SCHEMA_VERSION;
@@ -668,6 +696,48 @@ export function createWorkspaceService(
       });
     }
 
+    // One-time conversion of stored flat source configurations to the
+    // configuration envelope (importer plug-in plan WP3). DB only, like the
+    // metamodel seed above: the converted records reach ria-data/ with the next
+    // store, and every reader converts on read, so a workspace loaded later
+    // from unconverted files behaves the same. Idempotent and non-fatal.
+    try {
+      const conversion = await convertLegacySourceConfigurations(dbModule);
+      if (conversion.converted.length > 0) {
+        logger?.info?.(`Converted ${conversion.converted.length} source configuration(s) to the configuration envelope`, {
+          sources: conversion.converted,
+        });
+      }
+      for (const skipped of conversion.skipped) {
+        logger?.warn?.(`Source configuration not converted: ${skipped.reason}`, { sourceId: skipped.sourceId });
+      }
+    } catch (err) {
+      logger?.warn?.('Source configuration conversion failed (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    // One-time conversion of bare importer metamodel names to schema
+    // identities (importer plug-in plan WP9, schema 1.7.0): version 1 of the
+    // owning family, with the package descriptor's identity when the stored
+    // rows match it and a legacy identity otherwise. DB only and idempotent,
+    // like the configuration conversion above.
+    try {
+      const conversion = await convertLegacyMetamodelBindings(dbModule);
+      if (conversion.converted.length > 0) {
+        logger?.info?.(`Converted ${conversion.converted.length} metamodel binding(s) to schema identities`, {
+          metamodels: conversion.converted,
+        });
+      }
+      for (const skipped of conversion.skipped) {
+        logger?.warn?.(`Metamodel binding not converted: ${skipped.reason}`, { metamodel: skipped.name });
+      }
+    } catch (err) {
+      logger?.warn?.('Metamodel identity conversion failed (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
     // Give every imported namespace a default CommonModel view if it has none.
     // Sits here, right after the metamodel it depends on is registered, because
     // this is the one place *every* entry point passes through: the desktop
@@ -676,6 +746,10 @@ export function createWorkspaceService(
     // the dispatcher missed the CLI entirely, which is how `views list` came to
     // report nothing after a CLI import. Idempotent and best-effort.
     await seedDefaultViews(dbModule, undefined, 'workspace open');
+    // The registrations, conversions and seeded views above are trusted bulk
+    // writes at open (plan WP11). Nothing captures a revision during open, so
+    // this only keeps the counter honest for later captures.
+    advanceWorkspaceRevision(dbModule, 'workspace-open');
   }
 
   async function openLocked(config: WorkspaceConfig): Promise<Result<WorkspaceInfo>> {
@@ -702,22 +776,30 @@ export function createWorkspaceService(
         return { ok: false, error: `Working directory not writable: ${config.workingDir}` };
       }
 
-      // if a prior workspace's Case B load is still running, bound-await
-      // it before switching. Bumping the epoch first neutralises that load's completion
-      // closures so a switch-during-load ends on the new workspace. This
-      // runs before the same-directory fast path inside `if (state.isOpen)`; a same-dir
-      // re-open during a load simply lets the load settle, then the fast path returns.
-      // A workspace on the other native graph engine than the one this process
-      // has loaded cannot be opened here (GraphEngineProcessSwitchError). Fail
-      // before anything is closed: the desktop worker restarts and repeats this.
+      // A workspace configured for another RiaGraph binding than the one this
+      // process has loaded cannot be opened here (GraphEngineProcessSwitchError).
+      // Fail before anything is closed: the desktop worker restarts and repeats this.
       assertGraphEngineUsableInProcess(path.join(config.workingDir, 'db'));
+      // A graph-engine.json naming the retired ladybug engine or shadow mode (or
+      // an otherwise invalid one) is refused before the lifecycle runs, so no
+      // database is created, rebuilt or deleted on its account.
+      const engineConfigError = graphEngineConfigError(path.join(config.workingDir, 'db'));
+      if (engineConfigError) {
+        logger?.error?.('Workspace open refused: unusable graph engine configuration', { workingDir: config.workingDir, error: engineConfigError });
+        return { ok: false, error: engineConfigError };
+      }
 
-      if (currentLoad) {
+      if (state.isOpen && state.config?.workingDir !== config.workingDir) {
+        // A direct switch owns the same teardown as Close Workspace. Flush
+        // against the old DB and baseline before giving the new directory the handle.
+        await closeLocked();
+      } else if (currentLoad) {
+        // Bound the prior Case B load even on a same-directory recheck.
         epoch += 1;
         await withTimeout(currentLoad, LOAD_TIMEOUT_MS);
       }
 
-      // Close any previously open workspace
+      // Reopening the same workspace may use the existing handle.
       if (state.isOpen) {
         // If already open with the same directory AND the DB file still exists,
         // return current state immediately without re-running lifecycle detection.
@@ -894,7 +976,7 @@ export function createWorkspaceService(
             },
           };
         }
-        logger?.info?.('Closing previous workspace before re-open or switching', {
+        logger?.info?.('Closing previous workspace before re-open', {
           previousWorkingDir: state.config?.workingDir ?? null,
           nextWorkingDir: config.workingDir,
           dbMissing: state.dbPath ? !graphDbExists(state.dbPath) : false,
@@ -903,33 +985,16 @@ export function createWorkspaceService(
         resetState();
       }
 
-      recoverAtomicPublication(config.workingDir);
       const dbPath = path.join(config.workingDir, 'db');
 
-      // Step 3: Probe filesystem state
-      let dbExists = graphDbExists(dbPath);
-      const classification = await classifyRiaData(config.workingDir);
-      const riaDataValid = riaDataIsReadable(classification);
-
-      // The master's file was last the shadow of another engine in a session
-      // that crashed or diverged: its data may differ from the workspace's.
-      // Rebuild from ria-data when there is a snapshot; otherwise it is all
-      // there is, and it is opened as it is.
-      if (dbExists && graphDbUntrusted(dbPath)) {
-        if (riaDataValid) {
-          logger?.warn?.('Database file was an untrusted shadow of another graph engine; rebuilding it from ria-data', {
-            workingDir: config.workingDir,
-            dbPath: primaryDbPath(dbPath),
-          });
-          await removeGraphDbFiles(dbPath);
-          dbExists = false;
-        } else {
-          logger?.warn?.('Database file was an untrusted shadow of another graph engine and there is no ria-data snapshot; opening it as it is', {
-            workingDir: config.workingDir,
-            dbPath: primaryDbPath(dbPath),
-          });
-        }
+      // Do not run recovery over an incompatible snapshot already on disk.
+      // If a journal restores another snapshot, classify the restored manifest.
+      let classification = await classifyRiaData(config.workingDir);
+      if (classification.kind !== 'incompatible' && recoverAtomicPublication(config.workingDir)) {
+        classification = await classifyRiaData(config.workingDir);
       }
+      const dbExists = graphDbExists(dbPath);
+      const riaDataValid = riaDataIsReadable(classification);
 
       logger?.info?.('Workspace lifecycle detection', {
         workingDir: config.workingDir, dbExists, riaDataValid, riaData: classification.kind,
@@ -940,6 +1005,22 @@ export function createWorkspaceService(
       // previous open of the same directory would keep refusing saves after the
       // condition was resolved.
       setPendingSyncDecision(config.workingDir, null);
+
+      // Refuse before WAL cleanup, database open, or any on-disk initialization.
+      // The stale-DB recovery cases below can delete and rebuild the local cache.
+      if (classification.kind === 'incompatible') {
+        const warning = describeIncompatibleSchema(classification.compatibility);
+        logger?.error?.('Lifecycle: ria-data schema version is out of range — refusing to open', {
+          workingDir: config.workingDir,
+          dbExists,
+          declaredSchemaVersion: classification.compatibility.version,
+          expectedSchemaVersion: SCHEMA_VERSION,
+          minReadableSchemaVersion: MIN_READABLE_SCHEMA_VERSION,
+          reason: classification.compatibility.reason,
+        });
+
+        return { ok: false, error: warning };
+      }
 
       // A write-ahead log with no database beside it is orphaned — whatever it
       // described is gone. Cases A and B create a fresh database at this exact
@@ -1010,42 +1091,6 @@ export function createWorkspaceService(
             lifecycleAction: 'opened_manifest_unusable',
             lifecycleWarning: warning,
           },
-        };
-      }
-
-      // ── The schema version is out of range → OPEN NOTHING, WRITE NOTHING ────
-      // Ahead of A–D and ahead of any `openDb`, which is the whole point: the
-      // stale-DB branch of Case D deletes the database before rebuilding it from
-      // the snapshot, so a refusal taken any later would destroy the database AND
-      // refuse the load, leaving the user worse off than before they opened.
-      //
-      // Unlike the unusable-manifest case above, the database is NOT opened here.
-      // There is no useful degraded session to offer: the snapshot cannot be
-      // read, and a database belonging to a different generation cannot be
-      // interpreted either. Opening one would only invite writes against it.
-      //
-      // `writeDefaultChecks`, `ensureNamespaceWiring` and
-      // `ensureBuiltInMetamodelsRegistered` are all skipped — the first two write
-      // into `ria-data/`, and none of them may run against a snapshot this build
-      // does not understand.
-      if (classification.kind === 'incompatible') {
-        const warning = describeIncompatibleSchema(classification.compatibility);
-        logger?.error?.('Lifecycle: ria-data schema version is out of range — refusing to open', {
-          workingDir: config.workingDir,
-          dbExists,
-          declaredSchemaVersion: classification.compatibility.version,
-          expectedSchemaVersion: SCHEMA_VERSION,
-          minReadableSchemaVersion: MIN_READABLE_SCHEMA_VERSION,
-          reason: classification.compatibility.reason,
-        });
-
-        // Returned as a failure, not as an open-with-warning. Every
-        // `lifecycleAction` above describes a workspace that IS open; this one is
-        // not, and reporting it as open would let the renderer offer actions
-        // against a workspace with no database behind them.
-        return {
-          ok: false,
-          error: warning,
         };
       }
 
@@ -1165,7 +1210,7 @@ export function createWorkspaceService(
           logger?.error?.('Case B: load failed, cleaning up DB', { workingDir: config.workingDir, error: errMsg });
           await dbModule.close();
           try {
-            // Every file of the configured graph engine(s): db + db.wal for ladybug.
+            // The RiaGraph database and its WAL (db.riag, db.riag.wal).
             await removeGraphDbFiles(dbPath);
           } catch (cleanupErr) {
             logger?.warn?.('Case B: failed to clean up DB after load failure', { error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr) });
@@ -1233,11 +1278,11 @@ export function createWorkspaceService(
             workingDir: config.workingDir,
             dbPath,
             detectedSchemaVersion: detectedVersion,
-            expectedSchemaVersion: SCHEMA_VERSION,
+            expectedSchemaVersion: DB_LAYOUT_VERSION,
           });
           // do NOT delete the Db_Directory.
           // set lifecycleAction = 'load_failed', record warning.
-          const warning = `Stale database detected (schema version: ${detectedVersion}, expected: ${SCHEMA_VERSION}). No ria-data snapshot is available to rebuild from. The database has not been modified.`;
+          const warning = `Stale database detected (schema version: ${detectedVersion}, expected: ${DB_LAYOUT_VERSION}). No ria-data snapshot is available to rebuild from. The database has not been modified.`;
           state = { config, dbPath, dbStatus: openResult.dbStatus, isOpen: true, lifecycleAction: 'load_failed', lifecycleWarning: warning };
           commitStatus();
           return {
@@ -1353,7 +1398,7 @@ export function createWorkspaceService(
           workingDir: config.workingDir,
           dbPath,
           detectedSchemaVersion: detectedVersion,
-          expectedSchemaVersion: SCHEMA_VERSION,
+          expectedSchemaVersion: DB_LAYOUT_VERSION,
         });
         // Set state so getStatus() returns meaningful info during the rebuild.
         state = { config, dbPath, dbStatus: openResult.dbStatus, isOpen: true, lifecycleAction: 'loading_from_ria_data' };
@@ -1553,6 +1598,11 @@ export function createWorkspaceService(
       const riaDataDir = path.join(config.workingDir, 'ria-data');
       // As in open(): before anything is written.
       assertGraphEngineUsableInProcess(dbPath);
+      const engineConfigError = graphEngineConfigError(dbPath);
+      if (engineConfigError) {
+        logger?.error?.('Workspace create refused: unusable graph engine configuration', { workingDir: config.workingDir, error: engineConfigError });
+        return { ok: false, error: engineConfigError };
+      }
 
       // Step 3: Check for existing workspace data
       const dbExists = graphDbExists(dbPath);
@@ -1602,6 +1652,16 @@ export function createWorkspaceService(
 
   async function closeLocked(): Promise<void> {
       logger?.info?.('Workspace close requested', { workingDir: state.config?.workingDir ?? null, dbPath: state.dbPath });
+      // Drain the host's guarded auto-save while this workspace still owns the
+      // DB and its drift baseline. The lifecycle mutex keeps a later open behind it.
+      const autoSave = state.isOpen ? getAutoSave?.() : undefined;
+      if (autoSave) {
+        try {
+          await autoSave.flush();
+        } catch (error) {
+          logger?.warn?.('Auto-save flush on workspace close failed', { error: String(error) });
+        }
+      }
       // Drop the snapshot baseline: the next open re-establishes it, and a stale
       // baseline from a previous session must never be compared against a
       // freshly opened workspace.
@@ -1617,6 +1677,8 @@ export function createWorkspaceService(
         await withTimeout(inflight, LOAD_TIMEOUT_MS);
       }
       await dbModule.close();
+      // A refused store can leave a retry armed. It belongs to the released DB.
+      autoSave?.workspaceClosed();
       // resetState() commits a closed snapshot, so the workspace ends closed
       // even if the superseded load later settles.
       resetState();

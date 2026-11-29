@@ -26,6 +26,7 @@ import { parseTable, serializeRecord } from './serializer.js';
 import { loadAttributeMetadata, normalizeRow } from './persistor-helpers.js';
 import { resolveStableIdFromMeta, replaceNodeIdsWithStableIds } from './stable-id.js';
 import { getTablesByLayer } from './table-registry.js';
+import { inNamespace, loadNamespaceDirectory } from '../namespaces/engine-namespaces.js';
 
 /** Native filesystem containment; manifest carrier names remain relative. */
 export function resolveSnapshotPath(root: string, carrier: string, paths: Pick<typeof path, 'resolve' | 'relative' | 'isAbsolute' | 'sep'> = path): string {
@@ -54,11 +55,17 @@ export async function verifySafetySnapshot(workingDir: string, db: IDbModule): P
   if (JSON.stringify(namespaces.map(row => row.name).sort()) !== JSON.stringify(manifest.namespaces.map(ns => ns.name).sort())) throw new Error('Saved snapshot namespace membership differs from graph');
   const { nodeKeyAttrs } = await loadAttributeMetadata(db);
   const identities = new Map<number, string>();
+  // Content is selected by engine namespace (docs/knowledge/persistence/native-namespaces.md);
+  // the compared `namespace` field is the manifest's name, as the store wrote it.
+  const namespaceDirectory = await loadNamespaceDirectory(db);
   for (const ns of manifest.namespaces) {
     // Manifest directories are snapshot-relative model carriers, not absolute paths.
     const directory = resolveSnapshotPath(root, ns.directory);
-    const concepts = await db.runQuery(`MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $namespace
-      RETURN ci.node_id AS node_id, ci.namespace AS namespace, ci.concept AS concept, ci.metamodel AS metamodel, ci.attributes AS attributes`, { namespace: ns.name });
+    const engineNamespace = namespaceDirectory.engineOf(ns.name);
+    if (engineNamespace === undefined) throw new Error('Saved snapshot namespace membership differs from graph');
+    const sel = inNamespace(engineNamespace);
+    const concepts = await db.runQuery(`MATCH (ci:RIA_UNIV_ConceptInstance ${sel})
+      RETURN ci.node_id AS node_id, $namespace AS namespace, ci.concept AS concept, ci.metamodel AS metamodel, ci.attributes AS attributes`, { namespace: ns.name });
     const seen = new Set<string>();
     for (const row of concepts) {
       const stable = resolveStableIdFromMeta(String(row.attributes), String(row.concept), nodeKeyAttrs);
@@ -68,8 +75,8 @@ export async function verifySafetySnapshot(workingDir: string, db: IDbModule): P
     const readSection = (section: string) => fs.readdirSync(path.join(directory, section))
       .filter(name => name.endsWith('.json')).flatMap(name => parseTable(fs.readFileSync(path.join(directory, section, name), 'utf8')));
     sameRecords(`${ns.name} concepts`, readSection('concepts'), concepts, ['attributes'], ['node_id']);
-    const relationships = await db.runQuery(`MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE ri.namespace = $namespace
-      RETURN ri.namespace AS namespace, ri.relationship AS relationship, ri.metamodel AS metamodel,
+    const relationships = await db.runQuery(`MATCH (ri:RIA_UNIV_RelationshipInstance ${sel})
+      RETURN $namespace AS namespace, ri.relationship AS relationship, ri.metamodel AS metamodel,
       ri.source_node_id AS source_node_id, ri.target_node_id AS target_node_id, ri.attributes AS attributes`, { namespace: ns.name });
     const expected = relationships.map(row => {
       const source = identities.get(Number(row.source_node_id));

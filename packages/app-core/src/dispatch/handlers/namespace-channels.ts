@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { requirementRelationships } from '../../safety/requirement-links.js';
 import type { NamespaceInfo, SearchResultNode, NamespaceCrossNsConnectionInfo } from '@riacore/app-contracts';
 import type { TreeReferenceNode } from '@riacore/app-contracts';
 import type { TreeNodeLocation, TreeNodeLocationLevel } from '@riacore/app-contracts';
@@ -26,6 +27,33 @@ import { resolveAncestorPath } from '../utils/ancestor-path.js';
 import { e } from '../utils/cypher.js';
 import { extractNodeName } from '../utils/node-name.js';
 import { deleteNamespace } from '../../persistor/persistor-helpers.js';
+import { userNamespaceNode } from '../../namespaces/reserved-namespaces.js';
+import {
+  findEngineNamespace,
+  inNamespace,
+  isEngineNamespaceId,
+  loadSearchNamespaceDirectory,
+  namespaceSelector,
+} from '../../namespaces/engine-namespaces.js';
+
+/**
+ * The engine namespace stored on a `RIA_UNIV_Namespace` row
+ * (docs/knowledge/persistence/native-namespaces.md), or null when the row has
+ * none. Such a namespace has no content, as with `findEngineNamespace`.
+ */
+function engineNamespaceOfRow(value: unknown): string | null {
+  return isEngineNamespaceId(value) ? value : null;
+}
+
+/**
+ * A clause binding `alias` to the `RIA_UNIV_Namespace` row of the namespace
+ * element `variable` is a member of, so `alias.name` returns its RiaCore name
+ * (null when there is none). Content carries no `namespace` property any more.
+ * Both arguments are fixed identifiers of the statement, never input.
+ */
+function namespaceRowOf(variable: string, alias: string): string {
+  return `OPTIONAL MATCH (${alias}:RIA_UNIV_Namespace) WHERE ${alias}.engine_namespace = namespace(${variable})`;
+}
 
 /**
  * Compute a relevance score for a search hit. Lower is better.
@@ -133,24 +161,24 @@ interface TreeSiblingRow extends TreeChildSortKey {
 /** Read-only declaration projection. Both importers expose direct typing through
  * has_type/has_definition. Do not infer inheritance or overrides from names. */
 async function loadDefinitionMembers(
-  db: IDbModule, namespace: string, usageIds: number[], containmentRels: readonly string[],
+  db: IDbModule, engineNamespace: string | null, usageIds: number[], containmentRels: readonly string[],
   hiddenConcepts: ReadonlySet<string>, showAll?: boolean,
 ): Promise<Map<number, TreeSiblingRow[]>> {
   const result = new Map<number, TreeSiblingRow[]>();
-  if (!usageIds.length || !containmentRels.length) return result;
+  if (!usageIds.length || !containmentRels.length || engineNamespace === null) return result;
+  // Typing, definition and member are members of the browsed namespace.
+  const sel = inNamespace(engineNamespace);
   const rows = await db.runQuery(
-    `MATCH (typing:RIA_UNIV_RelationshipInstance)
-     WHERE typing.namespace = $namespace AND typing.source_node_id IN $usageIds
+    `MATCH (typing:RIA_UNIV_RelationshipInstance ${sel})
+     WHERE typing.source_node_id IN $usageIds
        AND typing.relationship IN ['has_type', 'has_definition']
-     MATCH (definition:RIA_UNIV_ConceptInstance {node_id: typing.target_node_id})
-     WHERE definition.namespace = $namespace
+     MATCH (definition:RIA_UNIV_ConceptInstance {node_id: typing.target_node_id} ${sel})
      MATCH (ownership:RIA_UNIV_RelationshipInstance)
      WHERE ownership.source_node_id = definition.node_id AND ownership.relationship IN $containmentRels
-     MATCH (member:RIA_UNIV_ConceptInstance {node_id: ownership.target_node_id})
-     WHERE member.namespace = $namespace
+     MATCH (member:RIA_UNIV_ConceptInstance {node_id: ownership.target_node_id} ${sel})
      RETURN DISTINCT typing.source_node_id AS usage_id, definition.concept AS definition_concept,
        member.node_id AS node_id, member.concept AS concept, member.attributes AS attributes`,
-    { namespace, usageIds, containmentRels: [...containmentRels] },
+    { usageIds, containmentRels: [...containmentRels] },
   );
   for (const row of rows) {
     if (!String(row.definition_concept).endsWith('_definition')) continue;
@@ -181,7 +209,7 @@ async function loadDefinitionMembers(
  */
 async function loadOrderedTreeSiblings(
   dbModule: IDbModule,
-  namespace: string,
+  engineNamespace: string | null,
   parentNodeId: number | undefined,
   opts: {
     containmentRels: readonly string[];
@@ -212,23 +240,25 @@ async function loadOrderedTreeSiblings(
     })
     .sort(compareTreeChildrenByConceptThenName);
 
+  // Root elements are the namespace's own content (inline selector); a
+  // namespace without an engine namespace has none.
+  const rootSel = engineNamespace === null ? null : inNamespace(engineNamespace);
+
   // Flat namespace (no containment rels): every node is a root, nothing nests.
   if (containmentRels.length === 0) {
-    if (parentNodeId !== undefined) return { rows: [], totalCount: 0 };
-    const flatWhere = `ci.namespace = $namespace${ciHiddenClause}`;
+    if (parentNodeId !== undefined || rootSel === null) return { rows: [], totalCount: 0 };
+    const flatWhere = `true${ciHiddenClause}`;
     const [countRows, dataRows] = await Promise.all([
       dbModule.runQuery(
-        `MATCH (ci:RIA_UNIV_ConceptInstance)
+        `MATCH (ci:RIA_UNIV_ConceptInstance ${rootSel})
                  WHERE ${flatWhere}
                  RETURN count(DISTINCT ci) AS cnt`,
-        { namespace },
       ),
       dbModule.runQuery(
-        `MATCH (ci:RIA_UNIV_ConceptInstance)
+        `MATCH (ci:RIA_UNIV_ConceptInstance ${rootSel})
                  WHERE ${flatWhere}
                  WITH DISTINCT ci
                  RETURN ci.node_id AS node_id, ci.concept AS concept, ci.attributes AS attributes`,
-        { namespace },
       ),
     ]);
     return { rows: toOrderedRows(dataRows), totalCount: Number(countRows[0]?.cnt ?? 0) };
@@ -237,26 +267,24 @@ async function loadOrderedTreeSiblings(
   const relFilter = containmentRels.map(r => `'${e(r)}'`).join(', ');
 
   if (parentNodeId === undefined) {
+    if (rootSel === null) return { rows: [], totalCount: 0 };
     // The root branch pins on the *child* (`NOT EXISTS { ...->(ci) }`), which
     // uses the backward direction and is safe.
-    const whereClause = `ci.namespace = $namespace
-                 AND NOT EXISTS {
+    const whereClause = `NOT EXISTS {
                    MATCH (parent:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(ci)
                    WHERE r.relationship IN [${relFilter}]
                  }${ciHiddenClause}`;
     const [countRows, dataRows] = await Promise.all([
       dbModule.runQuery(
-        `MATCH (ci:RIA_UNIV_ConceptInstance)
+        `MATCH (ci:RIA_UNIV_ConceptInstance ${rootSel})
                  WHERE ${whereClause}
                  RETURN count(DISTINCT ci) AS cnt`,
-        { namespace },
       ),
       dbModule.runQuery(
-        `MATCH (ci:RIA_UNIV_ConceptInstance)
+        `MATCH (ci:RIA_UNIV_ConceptInstance ${rootSel})
                  WHERE ${whereClause}
                  WITH DISTINCT ci
                  RETURN ci.node_id AS node_id, ci.concept AS concept, ci.attributes AS attributes`,
-        { namespace },
       ),
     ]);
     return { rows: toOrderedRows(dataRows), totalCount: Number(countRows[0]?.cnt ?? 0) };
@@ -297,7 +325,7 @@ async function loadOrderedTreeSiblings(
 
   const ownRows = toOrderedRows(dataRows);
   if (opts.includeDefinitionMembers && opts.metamodel?.startsWith('SysMLv2') && String(parentRows[0]?.concept).endsWith('_usage')) {
-    const members = await loadDefinitionMembers(dbModule, namespace, [parentNodeId], containmentRels, hiddenConcepts, showAll);
+    const members = await loadDefinitionMembers(dbModule, engineNamespace, [parentNodeId], containmentRels, hiddenConcepts, showAll);
     const ownIds = new Set(childIds);
     ownRows.push(...(members.get(parentNodeId) ?? []).filter(row => !ownIds.has(row.node_id)));
     ownRows.sort(compareTreeChildrenByConceptThenName);
@@ -331,15 +359,14 @@ export function registerNamespaceChannels(
   registry: ReturnType<typeof createRegistry>,
 ): void {
   // ── namespaces.list ──────────────────────────────────────────────────────────
-  // Returns all user-visible namespaces. Namespaces with role
+  // Returns all user-visible namespaces. Reserved namespaces (staging,
+  // retired and Git-update generations, plan WP10) and namespaces with role
   // 'supervised_update_temp' are excluded because they are internal
-  // transient artefacts of the supervised-update workflow and should
-  // never be presented directly to the user.
+  // transient artefacts and should never be presented directly to the user.
   registry.register('namespaces.list', async (_payload, deps, _ctx) => {
     const rows = await deps.dbModule.runQuery(
       `MATCH (ns:RIA_UNIV_Namespace)
-       WHERE ns.namespace_role <> 'supervised_update_temp'
-          OR ns.namespace_role IS NULL
+       WHERE ${userNamespaceNode('ns')}
        OPTIONAL MATCH (ns)-[:RIA_META_DEFINEDBY]->(mm:RIA_META_Metamodel)
        RETURN ns.name AS name,
               ns.namespace_role AS role,
@@ -385,14 +412,19 @@ export function registerNamespaceChannels(
     // from a *different* analysis (e.g. a monitoring analysis vs a design one).
     const scope = typeof scopeNamespace === 'string' && scopeNamespace.length > 0 ? scopeNamespace : undefined;
 
-    // Verify namespace exists and get its metamodel
+    // Verify namespace exists and get its metamodel and engine namespace
     const nsRows = await deps.dbModule.runQuery(
-      `MATCH (ns:RIA_UNIV_Namespace {name: $namespace}) RETURN ns.metamodel AS metamodel`,
+      `MATCH (ns:RIA_UNIV_Namespace {name: $namespace})
+       RETURN ns.metamodel AS metamodel, ns.engine_namespace AS engine_namespace`,
       { namespace },
     );
     if (nsRows.length === 0) throw new Error(`Namespace '${namespace}' not found`);
 
     const metamodel = String(nsRows[0]?.metamodel ?? '');
+    const engineNamespace = engineNamespaceOfRow(nsRows[0]?.engine_namespace);
+    // The analysis scope as an engine namespace; '' (never a `namespace(x)`
+    // result) when the scope names no namespace, so scoped conditions match nothing.
+    const scopeEngine = scope === undefined ? undefined : (await findEngineNamespace(deps.dbModule, scope)) ?? '';
 
     // Resolve containment rels via cached lookup (avoids repeated DB queries)
     const containmentRels = await ctx.getContainmentRels(deps.dbModule, metamodel);
@@ -417,7 +449,7 @@ export function registerNamespaceChannels(
     // can never disagree.
     const { rows: sortedRows, totalCount } = await loadOrderedTreeSiblings(
       deps.dbModule,
-      namespace,
+      engineNamespace,
       parentNodeId,
       { containmentRels, hiddenConcepts, showAll, metamodel, includeDefinitionMembers },
     );
@@ -445,45 +477,44 @@ export function registerNamespaceChannels(
     const relFilter = containmentRels.map(r => `'${e(r)}'`).join(', ');
 
     const definitionMembers = includeDefinitionMembers && metamodel.startsWith('SysMLv2')
-      ? await loadDefinitionMembers(deps.dbModule, namespace,
+      ? await loadDefinitionMembers(deps.dbModule, engineNamespace,
         pageRows.filter(row => row.concept.endsWith('_usage')).map(row => row.node_id),
         containmentRels, hiddenConcepts, showAll)
       : new Map<number, TreeSiblingRow[]>();
-    const children = await Promise.all(pageRows.map(async ({ node_id: nodeId, concept, name, attrs, isReference }) => {
-      const asil = concept === 'malfunction' ? String(attrs.malfunction_asil ?? '') : '';
-      const [childCountRows, crossNsCountRows] = await Promise.all([
-        // Does this child have its own (visible) containment children?
-        // When filtering, join to the grandchild ConceptInstance and exclude
-        // hidden concepts so a node whose only children are hidden reports
-        // hasChildren:false (Req 5.1); when showAll, any child counts (Req 5.2).
+    // Expand arrows need only the ids with a match. Resolve the whole visible
+    // page together, retaining the same hidden-concept and analysis scope.
+    const nodeIds = pageRows.map(row => row.node_id);
+    const expandable = new Set<number>(definitionMembers.keys());
+    if (nodeIds.length > 0) {
+      const [containment, references] = await Promise.all([
         deps.dbModule.runQuery(
-          applyHiddenFilter
-            ? `MATCH (ri:RIA_UNIV_RelationshipInstance)
-               WHERE ri.source_node_id = $nodeId AND ri.relationship IN [${relFilter}]
-               MATCH (gc:RIA_UNIV_ConceptInstance {node_id: ri.target_node_id})
-               WHERE NOT gc.concept IN [${hiddenList}]
-               RETURN count(DISTINCT ri.target_node_id) AS cnt`
-            : `MATCH (ri:RIA_UNIV_RelationshipInstance)
-               WHERE ri.source_node_id = $nodeId AND ri.relationship IN [${relFilter}]
-               RETURN count(DISTINCT ri.target_node_id) AS cnt`, { nodeId },
+          `MATCH (ri:RIA_UNIV_RelationshipInstance)
+           WHERE ri.source_node_id IN $nodeIds AND ri.relationship IN [${relFilter}]
+           ${applyHiddenFilter ? `MATCH (gc:RIA_UNIV_ConceptInstance {node_id: ri.target_node_id})
+             WHERE NOT gc.concept IN [${hiddenList}]` : ''}
+           RETURN DISTINCT ri.source_node_id AS node_id`, { nodeIds },
         ),
         deps.dbModule.runQuery(
-          // Match the references exposed on expansion. A need with only notes
-          // must still have an expand arrow, scoped to the current analysis.
-          `MATCH (ref:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]-(tgt:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-           WHERE r.relationship IN ['occurs_at', 'has_notes', 'has_tag']${scope ? ' AND (ref.namespace = $scope OR tgt.namespace = $scope)' : ''}
-           RETURN count(ref) AS cnt`, scope ? { nodeId, scope } : { nodeId },
+          `MATCH (ref:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]-(tgt:RIA_UNIV_ConceptInstance)
+           WHERE tgt.node_id IN $nodeIds AND r.relationship IN ['occurs_at', 'has_notes', 'has_tag']
+           ${scopeEngine !== undefined ? 'AND (namespace(ref) = $scopeEngine OR namespace(tgt) = $scopeEngine)' : ''}
+           RETURN DISTINCT tgt.node_id AS node_id`, scopeEngine !== undefined ? { nodeIds, scopeEngine } : { nodeIds },
         ),
       ]);
+      for (const row of containment) expandable.add(Number(row.node_id));
+      for (const row of references) expandable.add(Number(row.node_id));
+    }
+    const children = pageRows.map(({ node_id: nodeId, concept, name, attrs, isReference }) => {
+      const asil = concept === 'malfunction' ? String(attrs.malfunction_asil ?? '') : '';
       return {
         node_id: nodeId,
         concept,
         name,
-        hasChildren: Number(childCountRows[0]?.cnt ?? 0) > 0 || Number(crossNsCountRows[0]?.cnt ?? 0) > 0 || (definitionMembers.get(nodeId)?.length ?? 0) > 0,
+        hasChildren: expandable.has(nodeId),
         asil,
         ...(isReference ? { isReference: true } : {}),
       };
-    }));
+    });
 
     const hasMore = (effectiveOffset + children.length) < totalCount;
 
@@ -502,13 +533,14 @@ export function registerNamespaceChannels(
       // its host element), so they must not be scoped by the analysis namespace.
       const refRowsOutgoing = await deps.dbModule.runQuery(
         `MATCH (authored:RIA_UNIV_ConceptInstance)-[xr:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance {node_id: $parentNodeId})
-         WHERE xr.relationship IN ['occurs_at', 'has_notes', 'has_tag']${scope ? " AND (xr.relationship <> 'occurs_at' OR authored.namespace = $scope)" : ''}
+         WHERE xr.relationship IN ['occurs_at', 'has_notes', 'has_tag']${scopeEngine !== undefined ? " AND (xr.relationship <> 'occurs_at' OR namespace(authored) = $scopeEngine)" : ''}
+         ${namespaceRowOf('authored', 'authoredNs')}
          RETURN authored.node_id AS node_id,
                 authored.concept AS concept,
                 authored.attributes AS attributes,
-                authored.namespace AS sourceNamespace,
+                authoredNs.name AS sourceNamespace,
                 xr.relationship AS relationship`,
-        scope ? { parentNodeId, scope } : { parentNodeId },
+        scopeEngine !== undefined ? { parentNodeId, scopeEngine } : { parentNodeId },
       );
 
       // Query 2 (incoming): find nodes that parentNodeId points TO.
@@ -521,13 +553,14 @@ export function registerNamespaceChannels(
       // host element), so they must not be scoped.
       const refRowsIncoming = await deps.dbModule.runQuery(
         `MATCH (tgt:RIA_UNIV_ConceptInstance {node_id: $parentNodeId})-[xr:RIA_UNIV_CROSSNS_INSTANCE_REL]->(ref:RIA_UNIV_ConceptInstance)
-         WHERE xr.relationship IN ['occurs_at', 'has_notes', 'has_tag']${scope ? " AND (xr.relationship = 'occurs_at' OR ref.namespace = $scope)" : ''}
+         WHERE xr.relationship IN ['occurs_at', 'has_notes', 'has_tag']${scopeEngine !== undefined ? " AND (xr.relationship = 'occurs_at' OR namespace(ref) = $scopeEngine)" : ''}
+         ${namespaceRowOf('ref', 'refNs')}
          RETURN ref.node_id AS node_id,
                 ref.concept AS concept,
                 ref.attributes AS attributes,
-                ref.namespace AS sourceNamespace,
+                refNs.name AS sourceNamespace,
                 xr.relationship AS relationship`,
-        scope ? { parentNodeId, scope } : { parentNodeId },
+        scopeEngine !== undefined ? { parentNodeId, scopeEngine } : { parentNodeId },
       );
 
       const allRefRows = [...refRowsOutgoing, ...refRowsIncoming];
@@ -539,7 +572,7 @@ export function registerNamespaceChannels(
           node_id: Number(row.node_id),
           concept,
           name: extractNodeName(attrs, concept),
-          sourceNamespace: String(row.sourceNamespace),
+          sourceNamespace: String(row.sourceNamespace ?? ''),
           relationship: String(row.relationship),
           asil,
         };
@@ -582,12 +615,14 @@ export function registerNamespaceChannels(
     const { namespace, nodeId, showAll, includeDefinitionMembers } = payload;
 
     const nsRows = await deps.dbModule.runQuery(
-      `MATCH (ns:RIA_UNIV_Namespace {name: $namespace}) RETURN ns.metamodel AS metamodel`,
+      `MATCH (ns:RIA_UNIV_Namespace {name: $namespace})
+       RETURN ns.metamodel AS metamodel, ns.engine_namespace AS engine_namespace`,
       { namespace },
     );
     if (nsRows.length === 0) throw new Error(`Namespace '${namespace}' not found`);
 
     const metamodel = String(nsRows[0]?.metamodel ?? '');
+    const engineNamespace = engineNamespaceOfRow(nsRows[0]?.engine_namespace);
     const containmentRels = await ctx.getContainmentRels(deps.dbModule, metamodel);
     const hiddenConcepts = await ctx.getHiddenConcepts(deps.dbModule, metamodel);
 
@@ -600,7 +635,7 @@ export function registerNamespaceChannels(
     for (const wantedId of [...ancestors, nodeId]) {
       const { rows, totalCount } = await loadOrderedTreeSiblings(
         deps.dbModule,
-        namespace,
+        engineNamespace,
         parentNodeId,
         { containmentRels, hiddenConcepts, showAll, metamodel, includeDefinitionMembers },
       );
@@ -637,17 +672,23 @@ export function registerNamespaceChannels(
     let structuralRows: Record<string, unknown>[];
     let authoredRows: Record<string, unknown>[];
 
+    // Elements are selected by membership in engine namespaces
+    // (docs/knowledge/persistence/native-namespaces.md); the directory says
+    // which namespaces are user-visible and which are authored.
+    const dir = await loadSearchNamespaceDirectory(deps.dbModule, payload.analysisNamespace, payload.namespace);
+    // Scoped results may only navigate to anchors inside the same visible namespaces.
+    const scoped = payload.analysisNamespace !== undefined || payload.namespace !== undefined;
+    if (scoped && dir.entries.length === 0) return { results: [], totalCount: 0, hasMore: false };
+    const targetScope = scoped ? ' ' + namespaceSelector(dir.userEngineNamespaces()) : '';
+
     try {
-      // Query structural elements (imported namespaces only; exclude temp namespaces
-      // so supervised-update artefacts are never surfaced in search results)
+      // Query structural elements of user namespaces: reserved generations and
+      // supervised-update scratch namespaces are never surfaced in search results.
       structuralRows = await deps.dbModule.runQuery(
-        `MATCH (ci:RIA_UNIV_ConceptInstance)
+        `MATCH (ci:RIA_UNIV_ConceptInstance ${namespaceSelector(dir.userEngineNamespaces())})
          WHERE toLower(ci.attributes) CONTAINS $queryLower
-           AND NOT EXISTS {
-             MATCH (ns:RIA_UNIV_Namespace {name: ci.namespace})
-             WHERE ns.namespace_role = 'supervised_update_temp'
-           }
-         RETURN ci.node_id AS nodeId, ci.namespace AS namespace, ci.concept AS concept,
+         ${namespaceRowOf('ci', 'ciNs')}
+         RETURN ci.node_id AS nodeId, ciNs.name AS namespace, ci.concept AS concept,
                 ci.attributes AS attributes, ci.metamodel AS metamodel`,
         { queryLower },
       );
@@ -656,20 +697,16 @@ export function registerNamespaceChannels(
     }
 
     try {
-      // Get authored namespaces first
-      const authoredNsRows = await deps.dbModule.runQuery(
-        `MATCH (ns:RIA_UNIV_Namespace) WHERE ns.namespace_role = 'authored' RETURN ns.name AS name`,
-        {},
-      );
-      const authoredNamespaces = authoredNsRows.map(r => String(r.name));
+      const authoredEngineNamespaces = dir.entries
+        .filter((entry) => entry.role === 'authored')
+        .map((entry) => entry.engineNamespace);
 
-      if (authoredNamespaces.length > 0) {
-        const nsFilter = authoredNamespaces.map(n => `'${e(n)}'`).join(', ');
+      if (authoredEngineNamespaces.length > 0) {
         authoredRows = await deps.dbModule.runQuery(
-          `MATCH (ci:RIA_UNIV_ConceptInstance)
-           WHERE ci.namespace IN [${nsFilter}]
-             AND toLower(ci.attributes) CONTAINS $queryLower
-           RETURN ci.node_id AS nodeId, ci.namespace AS namespace, ci.concept AS concept,
+          `MATCH (ci:RIA_UNIV_ConceptInstance ${namespaceSelector(authoredEngineNamespaces)})
+           WHERE toLower(ci.attributes) CONTAINS $queryLower
+           ${namespaceRowOf('ci', 'ciNs')}
+           RETURN ci.node_id AS nodeId, ciNs.name AS namespace, ci.concept AS concept,
                   ci.attributes AS attributes, ci.metamodel AS metamodel`,
           { queryLower },
         );
@@ -746,7 +783,7 @@ export function registerNamespaceChannels(
         nodeType = 'malfunction';
       } else if (conceptLower === 'safety_task') {
         nodeType = 'safety-task';
-      } else if (conceptLower === 'safety_requirement') {
+      } else if (conceptLower === 'requirement' || conceptLower === 'safety_requirement') {
         nodeType = 'requirement';
       } else if (conceptLower === 'safety_note') {
         nodeType = 'safety-note';
@@ -763,9 +800,11 @@ export function registerNamespaceChannels(
         // We filter to targets in a different namespace to skip intra-namespace
         // edges like propagation links between authored elements.
         const crossNsRows = await deps.dbModule.runQuery(
-          `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(target:RIA_UNIV_ConceptInstance)
-           WHERE target.namespace <> ci.namespace
-           RETURN target.node_id AS targetId, target.namespace AS targetNamespace, target.metamodel AS targetMetamodel
+          `MATCH (ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(target:RIA_UNIV_ConceptInstance${targetScope})
+           WHERE namespace(target) <> namespace(ci)
+             AND (ci.concept <> 'malfunction' OR r.relationship = 'occurs_at')
+           ${namespaceRowOf('target', 'targetNs')}
+           RETURN target.node_id AS targetId, targetNs.name AS targetNamespace, target.metamodel AS targetMetamodel
            ORDER BY targetId
            LIMIT 1`,
           { nodeId },
@@ -790,21 +829,22 @@ export function registerNamespaceChannels(
           // via an intra-namespace RIA_UNIV_INSTANCE_REL edge, not a CROSSNS edge.
           // Walk up to the parent malfunction and follow its CROSSNS edge to get the
           // structural anchor so the item is not incorrectly shown as "unlinked".
-          const intraParentRelMap: Partial<Record<string, string>> = {
-            safety_task:  'has_safety_tasks',
-            requirement:  'has_safety_requirements',
-            safety_note:  'has_safety_notes',
-            review_item:  'has_review',
+          const intraParentRelMap: Partial<Record<string, string[]>> = {
+            safety_task:  ['has_safety_tasks'],
+            requirement:  Object.values(requirementRelationships).map(group => group.internal),
+            safety_note:  ['has_safety_notes'],
+            review_item:  ['has_review'],
           };
           const intraRel = intraParentRelMap[concept];
           if (intraRel) {
             const parentRows = await deps.dbModule.runQuery(
-              `MATCH (parent:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
-               WHERE r.relationship = $rel
-               RETURN parent.node_id AS parentId, parent.namespace AS parentNamespace, parent.metamodel AS parentMetamodel
+              `MATCH (parent:RIA_UNIV_ConceptInstance${targetScope})-[r:RIA_UNIV_INSTANCE_REL]->(ci:RIA_UNIV_ConceptInstance {node_id: $nodeId})
+               WHERE r.relationship IN $rels
+               ${namespaceRowOf('parent', 'parentNs')}
+               RETURN parent.node_id AS parentId, parentNs.name AS parentNamespace, parent.metamodel AS parentMetamodel
                ORDER BY parentId
                LIMIT 1`,
-              { nodeId, rel: intraRel },
+              { nodeId, rels: intraRel },
             );
             if (parentRows.length > 0) {
               const parentId = Number(parentRows[0]?.parentId);
@@ -812,9 +852,11 @@ export function registerNamespaceChannels(
               if (Number.isFinite(parentId)) {
                 // Follow the parent's CROSSNS edge to find the structural anchor
                 const parentCrossNsRows = await deps.dbModule.runQuery(
-                  `MATCH (parent:RIA_UNIV_ConceptInstance {node_id: $parentId})-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(target:RIA_UNIV_ConceptInstance)
-                   WHERE target.namespace <> parent.namespace
-                   RETURN target.node_id AS targetId, target.namespace AS targetNamespace, target.metamodel AS targetMetamodel
+                  `MATCH (parent:RIA_UNIV_ConceptInstance {node_id: $parentId})-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(target:RIA_UNIV_ConceptInstance${targetScope})
+                   WHERE namespace(target) <> namespace(parent)
+                     AND (parent.concept <> 'malfunction' OR r.relationship = 'occurs_at')
+                   ${namespaceRowOf('target', 'targetNs')}
+                   RETURN target.node_id AS targetId, targetNs.name AS targetNamespace, target.metamodel AS targetMetamodel
                    ORDER BY targetId
                    LIMIT 1`,
                   { parentId },
@@ -861,11 +903,15 @@ export function registerNamespaceChannels(
   registry.register('namespaces.previewDeleteImpact', async (payload, deps, _ctx) => {
     const { namespace } = payload;
 
+    // A namespace without an engine namespace has no content, so nothing that
+    // namespaces.delete would remove besides name-keyed records.
+    const engineNamespace = await findEngineNamespace(deps.dbModule, namespace);
+    const sel = engineNamespace === null ? null : inNamespace(engineNamespace);
+
     // Count nodes in namespace
-    const countRows = await deps.dbModule.runQuery(
-      `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $namespace
+    const countRows = sel === null ? [] : await deps.dbModule.runQuery(
+      `MATCH (ci:RIA_UNIV_ConceptInstance ${sel})
        RETURN count(ci) AS cnt`,
-      { namespace },
     );
     const nodeCount = Number(countRows[0]?.cnt ?? 0);
 
@@ -890,28 +936,29 @@ export function registerNamespaceChannels(
       };
     };
 
+    // Cross-namespace edges are global. namespaces.delete removes every one
+    // whose endpoint is a member of the namespace, in either direction, so the
+    // preview selects them by endpoint membership too.
     // Cross-NS connections where this namespace is SOURCE
-    const sourceEdgeRows = await deps.dbModule.runQuery(
-      `MATCH (src:RIA_UNIV_ConceptInstance)-[xr:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
-       WHERE xr.source_namespace = $namespace
+    const sourceEdgeRows = sel === null ? [] : await deps.dbModule.runQuery(
+      `MATCH (src:RIA_UNIV_ConceptInstance ${sel})-[xr:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
+       ${namespaceRowOf('tgt', 'otherNs')}
        RETURN xr.relationship AS relationship,
-              tgt.namespace AS otherNamespace,
+              otherNs.name AS otherNamespace,
               tgt.node_id AS otherNodeId,
               tgt.concept AS otherConcept,
               tgt.attributes AS otherAttributes`,
-      { namespace },
     );
 
     // Cross-NS connections where this namespace is TARGET
-    const targetEdgeRows = await deps.dbModule.runQuery(
-      `MATCH (src:RIA_UNIV_ConceptInstance)-[xr:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
-       WHERE xr.target_namespace = $namespace
+    const targetEdgeRows = sel === null ? [] : await deps.dbModule.runQuery(
+      `MATCH (src:RIA_UNIV_ConceptInstance)-[xr:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance ${sel})
+       ${namespaceRowOf('src', 'otherNs')}
        RETURN xr.relationship AS relationship,
-              src.namespace AS otherNamespace,
+              otherNs.name AS otherNamespace,
               src.node_id AS otherNodeId,
               src.concept AS otherConcept,
               src.attributes AS otherAttributes`,
-      { namespace },
     );
 
     const crossNsConnections: NamespaceCrossNsConnectionInfo[] = [

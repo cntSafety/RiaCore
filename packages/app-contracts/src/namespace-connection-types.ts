@@ -17,6 +17,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import type { ImportedEndpointPolicy } from './metamodel-types.js';
+
 /**
  * DTOs for the manual namespace-connections feature.
  *
@@ -78,4 +80,45 @@ export type CrossNsLinkUnconnectedMode = 'prompt' | 'restrict';
 
 export interface CrossNsLinkSettings {
   unconnectedNamespaceMode: CrossNsLinkUnconnectedMode;
+}
+
+/**
+ * Workspace setting for the category link policy (UCM proposal, G7), stored in
+ * `ria-config/category-link-policy.yaml`. `warn` is the default: links whose
+ * imported endpoint fails its policy are created and reported; `enforce`
+ * refuses them; `off` skips the policy when links are written.
+ */
+export type CategoryLinkPolicyMode = 'off' | 'warn' | 'enforce';
+
+/** Why an existing link fails its policy. */
+export type CategoryLinkPolicyViolationReason =
+  /** The endpoint's UCM categories match no alternative. */
+  | 'violated'
+  /** The endpoint's namespace has no UCM categorization (no rule snapshot). */
+  | 'uncategorized';
+
+export interface CategoryLinkPolicyViolation {
+  edgeId: number;
+  relationship: string;
+  metamodel: string;
+  authoredNamespace: string;
+  authoredNodeId: number;
+  importedNamespace: string;
+  importedNodeId: number;
+  importedStablePath: string;
+  /** The endpoint's UCM categories (empty when uncategorized). */
+  categories: string[];
+  policy: ImportedEndpointPolicy;
+  /** False when the relationship declares no policy and `ucm:Element` applies. */
+  policyDeclared: boolean;
+  reason: CategoryLinkPolicyViolationReason;
+}
+
+export interface CategoryLinkPolicyReport {
+  mode: CategoryLinkPolicyMode;
+  /** Cross-namespace links with an imported endpoint that were evaluated. */
+  checkedLinks: number;
+  violations: CategoryLinkPolicyViolation[];
+  /** Relationships without a declared policy, as `<metamodel>.<relationship>`. */
+  undeclaredPolicies: string[];
 }

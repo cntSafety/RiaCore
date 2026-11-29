@@ -3,14 +3,24 @@ const path = require('node:path');
 
 const sourceNotice = path.resolve(__dirname, '../../../THIRD-PARTY-NOTICES.txt');
 
+/**
+ * Whether native-libs/ carries a dynamically linked OpenSSL: the macOS
+ * after-pack step copies Homebrew's libssl/libcrypto there when a packaged
+ * native module links them (mac-native-libraries.cjs). RiaGraph links OpenSSL
+ * statically and ships its own license (license-bundle.cjs).
+ */
+function bundlesOpenSsl(nativeDir) {
+  return fs.existsSync(nativeDir) && fs.readdirSync(nativeDir).some(name => /^lib(ssl|crypto)\./.test(name));
+}
+
 function validateRuntimeNotices(resourcesDir, platform) {
   const packagedNotice = path.join(resourcesDir, 'THIRD-PARTY-NOTICES.txt');
   if (!fs.existsSync(packagedNotice)) throw new Error(`Third-party runtime notices are missing: ${packagedNotice}`);
   if (!fs.readFileSync(packagedNotice).equals(fs.readFileSync(sourceNotice))) {
     throw new Error(`Third-party runtime notices differ from the release source: ${packagedNotice}`);
   }
-  if (platform === 'mac') {
-    const nativeDir = path.join(resourcesDir, 'native-libs');
+  const nativeDir = path.join(resourcesDir, 'native-libs');
+  if (platform === 'mac' && bundlesOpenSsl(nativeDir)) {
     for (const name of ['OpenSSL-LICENSE.txt', 'OpenSSL-AUTHORS.md', 'OpenSSL-VERSION.txt']) {
       const file = path.join(nativeDir, name);
       if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8').trim().length === 0) {
@@ -26,4 +36,4 @@ function validateRuntimeNotices(resourcesDir, platform) {
   }
 }
 
-module.exports = { validateRuntimeNotices };
+module.exports = { validateRuntimeNotices, bundlesOpenSsl };

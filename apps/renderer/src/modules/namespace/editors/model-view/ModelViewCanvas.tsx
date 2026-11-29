@@ -34,6 +34,14 @@
  * Model positions are neither saved nor restored: persistence belongs to the
  * workspace overview where namespaces are connected.
  *
+ * ## Folding
+ *
+ * With folding switched on, parallel connections between two tiles are drawn as
+ * one bundle into one port per side (`modelFolding.ts`, #136). The fold is applied
+ * to the query's graph before anything else reads it, so layout, routing and the
+ * tiles treat a bundle as an ordinary edge. The switch is durable; which bundles
+ * the reader has unfolded is remembered per diagram for the session.
+ *
  * ## Who owns a position
  *
  * React Flow owns positions while the canvas is mounted; this component owns
@@ -88,7 +96,11 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { Alert, Button, Spin, Tooltip, theme } from 'antd';
-import { ApartmentOutlined, InfoCircleOutlined, ReloadOutlined, WarningOutlined } from '@ant-design/icons';
+import {
+  ApartmentOutlined, InfoCircleOutlined, NodeCollapseOutlined, ReloadOutlined, WarningOutlined,
+} from '@ant-design/icons';
+import { api } from '../../../../api/riacore';
+import { useWorkspaceStore } from '../../../../store/workspaceStore';
 import type { EdgeSection, ElkPoint } from '../safety-analysis/utils/elkLayout';
 import { useCommonModelPresentation } from '../../../../hooks/usePresentation';
 import { useModelView, type ModelExpansion } from '../../../../hooks/useModelView';
@@ -108,10 +120,12 @@ import {
   type TileSide,
 } from './modelElkInput';
 import { RoutedModelEdge, type EdgeEmphasis, type RoutedModelEdgeData } from './RoutedModelEdge';
-import type { ModelGraph, ModelTile } from './modelGraph';
+import type { ModelEdge, ModelGraph, ModelTile } from './modelGraph';
+import { foldParallelConnections } from './modelFolding';
 import { useAsilPalette } from '../safety-analysis/config/asilColors';
 
 const NODE_TYPES = { modelTile: ModelTileNode };
+const NO_UNFOLDED: readonly string[] = [];
 const EDGE_TYPES = { routed: RoutedModelEdge };
 
 /**
@@ -555,7 +569,23 @@ function ModelViewCanvasInner({
 
   const [expansions, setExpansions] = useState<ModelExpansion[]>([]);
   const query = useModelView(namespace, nodeId, workspaceKey, expansions, safetyNamespace);
-  const graph = query.data?.graph;
+  const viewIdentity = `${workspaceKey ?? ''}\u0001${namespace}\u0001${nodeId}`;
+
+  // Folding is a transform of the fetched graph, so it has to happen before the
+  // structure signature is taken: switching it, or unfolding one bundle, is a
+  // change of shape and re-lays the canvas exactly as an expansion does.
+  const foldingEnabled = useWorkspaceStore((s) => s.modelViewFolding);
+  const setFoldingEnabled = useWorkspaceStore((s) => s.setModelViewFolding);
+  const unfoldedKeys = useWorkspaceStore((s) => s.modelViewUnfolded[viewIdentity] ?? NO_UNFOLDED);
+  const setBundleOpen = useWorkspaceStore((s) => s.setModelViewBundleOpen);
+  const fetchedGraph = query.data?.graph;
+  const folding = useMemo(
+    () => (fetchedGraph && foldingEnabled
+      ? foldParallelConnections(fetchedGraph, new Set(unfoldedKeys))
+      : undefined),
+    [fetchedGraph, foldingEnabled, unfoldedKeys],
+  );
+  const graph = folding?.graph ?? fetchedGraph;
   // A layout result belongs to one exact graph shape. Until ELK has settled
   // that shape, keep its provisional nodes and straight fallback edges hidden;
   // otherwise React Flow briefly paints every new tile at a carried/default
@@ -570,7 +600,6 @@ function ModelViewCanvasInner({
   const [fitRevision, setFitRevision] = useState(0);
   const autoLayoutRunId = useRef(0);
   const autoLayoutStartedFor = useRef<string | null>(null);
-  const viewIdentity = `${workspaceKey ?? ''}\u0001${namespace}\u0001${nodeId}`;
   const layoutIdentity = `${viewIdentity}\u0001${structureKey}`;
   const layoutIdentityRef = useRef(layoutIdentity);
   layoutIdentityRef.current = layoutIdentity;
@@ -741,6 +770,9 @@ function ModelViewCanvasInner({
     // The visual encoding moves onto `data` so the routed component applies it.
     setEdges(resolvedGraph.edges.map((edge) => ({
       id: edge.id,
+      // A folded bundle answers a double-click by unfolding. `nopan` keeps that
+      // double-click from also reaching the pane's zoom handler.
+      ...(edge.fold?.folded ? { className: 'nopan' } : {}),
       source: edge.source,
       target: edge.target,
       sourceHandle: edge.sourceHandle,
@@ -765,8 +797,14 @@ function ModelViewCanvasInner({
         // Weight is the second channel. Colour alone is weak on a thin line, and
         // in the light theme adjacent levels are only ~1.43:1 apart, so a D route
         // is both deeper and visibly heavier than an A route.
-        strokeWidth: edge.kind === 'ownership' ? 2 : asilPalette.weight(edge.maxAsil),
+        // A bundle is a little heavier than any one of its members, so it reads
+        // as several lines drawn as one even before the count is read.
+        strokeWidth: (edge.kind === 'ownership' ? 2 : asilPalette.weight(edge.maxAsil))
+          + (edge.fold?.folded ? 1 : 0),
         strokeDasharray: edge.dashed ? '6 4' : edge.kind === 'ownership' ? '2 3' : undefined,
+        ...(edge.fold?.folded
+          ? { foldCount: edge.fold.count, badgeFill: token.colorBgContainer, badgeText: token.colorText }
+          : {}),
       } satisfies RoutedModelEdgeData,
       // Connection endpoint order is for routing, not declared flow direction.
       // This includes symmetric SysML bindings as well as ordinary connectors.
@@ -824,6 +862,49 @@ function ModelViewCanvasInner({
     setSelectedEdgeId((current) => (current === edge.id ? null : edge.id));
   }, []);
   const clearSelectedEdge = useCallback(() => setSelectedEdgeId(null), []);
+
+  // ── Folding gestures ──────────────────────────────────────────────────────
+  // Read through a ref, so the handlers stay stable across refetches.
+  const foldOfEdge = useMemo(() => new Map(
+    (graph?.edges ?? [])
+      .filter((edge): edge is ModelEdge & { fold: NonNullable<ModelEdge['fold']> } => edge.fold !== undefined)
+      .map((edge) => [edge.id, edge.fold]),
+  ), [graph]);
+  const foldOfEdgeRef = useRef(foldOfEdge);
+  foldOfEdgeRef.current = foldOfEdge;
+
+  const toggleFolding = useCallback(() => {
+    setFoldingEnabled(!foldingEnabled);
+  }, [foldingEnabled, setFoldingEnabled]);
+
+  /** Double-click a folded bundle to unfold it; every other bundle stays as it is. */
+  const handleEdgeDoubleClick = useCallback((event: React.MouseEvent, edge: { id: string }) => {
+    const fold = foldOfEdgeRef.current.get(edge.id);
+    if (!fold?.folded) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setBundleOpen(viewIdentity, fold.key, true);
+  }, [setBundleOpen, viewIdentity]);
+
+  /**
+   * The connector's pop-up menu: unfold a bundle, or fold an unfolded one back.
+   *
+   * Only connectors that belong to a foldable bundle have one, so right-clicking
+   * any other route behaves exactly as it did before folding existed.
+   */
+  const handleEdgeContextMenu = useCallback((event: React.MouseEvent, edge: { id: string }) => {
+    const fold = foldOfEdgeRef.current.get(edge.id);
+    if (!fold) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const item = fold.folded
+      ? { id: 'modelView.fold.unfold', label: `Unfold ${fold.count} connections` }
+      : { id: 'modelView.fold.refold', label: `Fold ${fold.count} parallel connections` };
+    void api.contextMenu.show([item]).then((choice) => {
+      // A folded bundle opens; an open one folds back.
+      if (choice === item.id) setBundleOpen(viewIdentity, fold.key, fold.folded);
+    });
+  }, [setBundleOpen, viewIdentity]);
 
   /**
    * Move every tile the user has not placed by hand, and resize the frames.
@@ -1065,7 +1146,9 @@ function ModelViewCanvasInner({
   const nodeCount = useRef(0);
   nodeCount.current = nodes.length;
   const showingPlaceholder = query.isPlaceholderData;
-  const fitKey = `${expansions.length}:${fitRevision}`;
+  // Switching folding redraws most of a dense canvas, so it re-frames; unfolding
+  // one bundle does not, because the reader is looking at that bundle.
+  const fitKey = `${expansions.length}:${fitRevision}:${foldingEnabled ? 'folded' : 'open'}`;
   useEffect(() => {
     if (showingPlaceholder || nodeCount.current === 0 || !nodesInitialized) return;
     if (structureKey === '' || settledStructure !== structureKey) return;
@@ -1129,6 +1212,8 @@ function ModelViewCanvasInner({
         // again, to let go. Clicking a tile clears it too — the user has moved on
         // to a different question by then.
         onEdgeClick={handleEdgeClick}
+        onEdgeDoubleClick={handleEdgeDoubleClick}
+        onEdgeContextMenu={handleEdgeContextMenu}
         onPaneClick={clearSelectedEdge}
         onNodeClick={clearSelectedEdge}
         nodesConnectable={false}
@@ -1167,6 +1252,23 @@ function ModelViewCanvasInner({
                   aria-pressed={legendOpen}
                 >
                   Legend
+                </Button>
+              </Tooltip>
+              <Tooltip
+                title={foldingEnabled
+                  ? `Show every connection${folding && folding.folded.size > 0
+                    ? ` (${folding.folded.size} bundle${folding.folded.size === 1 ? '' : 's'} folded)` : ''}`
+                  : 'Fold parallel connections between the same two elements into one'}
+              >
+                <Button
+                  size="small"
+                  icon={<NodeCollapseOutlined />}
+                  onClick={toggleFolding}
+                  type={foldingEnabled ? 'primary' : 'default'}
+                  aria-label="Toggle connection folding"
+                  aria-pressed={foldingEnabled}
+                >
+                  Fold
                 </Button>
               </Tooltip>
               <Button
@@ -1321,6 +1423,23 @@ function Legend() {
           borderTop: `2px dashed ${token.colorTextSecondary}`,
         }} />
         <span style={caption}>delegation / binding</span>
+      </div>
+      {/* A folded bundle: several parallel connections drawn as one. */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <span style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          minWidth: 16,
+          height: 14,
+          borderRadius: 7,
+          border: `1.5px solid ${token.colorTextSecondary}`,
+          fontSize: 9,
+          fontWeight: 600,
+          color: token.colorText,
+          boxSizing: 'border-box',
+        }}>3</span>
+        <span style={caption}>folded connections</span>
       </div>
     </div>
   );

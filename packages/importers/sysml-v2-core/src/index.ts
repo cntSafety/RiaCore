@@ -26,7 +26,7 @@
 
 import { importerAssetPath } from '@riacore/importer-sdk';
 import type { ImporterDescriptor } from '@riacore/importer-sdk';
-import { createSysmlV2Runtime } from './sysml-v2-runtime.js';
+import { sysmlV2Importer } from './sysml-v2-runtime.js';
 
 const metamodelPath = importerAssetPath('@riacore/importer-sysml-v2', 'importer-data/metamodel/sysml-v2.linkml.yaml', __dirname);
 
@@ -38,10 +38,11 @@ export const sysmlV2ImporterDescriptor: ImporterDescriptor = {
   sourceType: 'sysml_v2_json',
   metamodelPath,
   configTemplatePath,
-  createRuntime: () => createSysmlV2Runtime(),
 };
 
-export type { ImporterDescriptor, ImporterRuntime, ImporterContext, ImporterResult } from '@riacore/importer-sdk';
+export { sysmlV2Importer };
+
+export type { ImporterDescriptor } from '@riacore/importer-sdk';
 export { loadSchema, registerMetamodelFromSchema } from './metamodel-loader.js';
 export type { LinkMLSchema, LinkMLClass, LinkMLSlot, RegisterMetamodelFn } from './metamodel-loader.js';
 export { loadImportConfig, resolveFiles } from './config-loader.js';

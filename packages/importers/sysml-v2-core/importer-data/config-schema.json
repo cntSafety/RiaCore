@@ -1,0 +1,48 @@
+{
+  "configVersion": 1,
+  "groups": [
+    {
+      "id": "source",
+      "title": "Source Files",
+      "description": "Choose the SysML JSON export folder and scan patterns."
+    }
+  ],
+  "properties": [
+    {
+      "key": "project_dir",
+      "label": "Source Directory",
+      "type": "path",
+      "kind": "directory",
+      "required": true,
+      "requiredMessage": "Select the folder containing SysML JSON files",
+      "description": "Folder containing exported SysML v2 JSON files. Absolute, or relative to the workspace root.",
+      "group": "source",
+      "order": 10,
+      "placeholder": "../sources/sysml or an absolute path",
+      "mustExist": true
+    },
+    {
+      "key": "files_include",
+      "label": "Include Patterns",
+      "type": "globList",
+      "group": "source",
+      "order": 20,
+      "placeholder": "**/*.json",
+      "matchUnder": "project_dir",
+      "mustMatch": true,
+      "extensions": [
+        ".json"
+      ],
+      "excludedBy": "files_exclude"
+    },
+    {
+      "key": "files_exclude",
+      "label": "Exclude Patterns",
+      "type": "globList",
+      "group": "source",
+      "order": 30,
+      "placeholder": "**/node_modules/**",
+      "matchUnder": "project_dir"
+    }
+  ]
+}

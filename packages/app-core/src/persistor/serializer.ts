@@ -52,8 +52,15 @@ export function serializeRecord(
   jsonColumns: string[],
   omitColumns: string[]
 ): string {
-  const omitSet = new Set(omitColumns);
-  const jsonSet = new Set(jsonColumns);
+  return serializeRecordWithColumns(record, new Set(jsonColumns), new Set(omitColumns));
+}
+
+/** Reuse the column sets while serializing a table's records. */
+function serializeRecordWithColumns(
+  record: Record<string, unknown>,
+  jsonSet: ReadonlySet<string>,
+  omitSet: ReadonlySet<string>,
+): string {
 
   // Build a new object with omitted columns removed and JSON columns inlined
   const processed = Object.create(null) as Record<string, unknown>;
@@ -116,6 +123,28 @@ export function serializeTable(
 ): string {
   const omitSet = new Set(omitColumns);
   const jsonSet = new Set(jsonColumns);
+
+  // A table usually has one row shape. Computing its ordered key union once
+  // avoids allocating and sorting that union for every tied pair. A key absent
+  // from both records must still be skipped: inherited properties must not
+  // participate merely because a third record owns that key.
+  const secondaryKeySet = new Set<string>();
+  let minimumSecondaryKeys = Number.POSITIVE_INFINITY;
+  for (const record of records) {
+    let count = 0;
+    for (const key of Object.keys(record)) {
+      if (key !== sortKey && !omitSet.has(key)) {
+        secondaryKeySet.add(key);
+        count++;
+      }
+    }
+    minimumSecondaryKeys = Math.min(minimumSecondaryKeys, count);
+  }
+  const secondaryKeys = [...secondaryKeySet].sort();
+  // Avoid turning a table of sparsely populated, disjoint row shapes into a
+  // scan of every table column per comparison. Such tables retain the original
+  // pair-local key union; ordinary fixed-schema tables take the allocation-free path.
+  const useTableKeys = secondaryKeys.length <= minimumSecondaryKeys * 2 + 8;
 
   // Comparison values must be canonical, not raw.
   //
@@ -186,11 +215,10 @@ export function serializeTable(
     }
 
     // Tie-break: compare remaining columns alphabetically
-    const allKeys = new Set([...Object.keys(a), ...Object.keys(b)]);
-    const secondaryKeys = [...allKeys]
-      .filter(k => k !== sortKey && !omitSet.has(k))
-      .sort();
-    for (const key of secondaryKeys) {
+    const keys = useTableKeys ? secondaryKeys : [...new Set([...Object.keys(a), ...Object.keys(b)])]
+      .filter(key => key !== sortKey && !omitSet.has(key)).sort();
+    for (const key of keys) {
+      if (!Object.hasOwn(a, key) && !Object.hasOwn(b, key)) continue;
       const aStr = cmp(a, key, true);
       const bStr = cmp(b, key, true);
       if (aStr < bStr) return -1;
@@ -201,7 +229,7 @@ export function serializeTable(
 
   if (sorted.length === 0) return "[]\n";
 
-  const recordLines = sorted.map(record => serializeRecord(record, jsonColumns, omitColumns));
+  const recordLines = sorted.map(record => serializeRecordWithColumns(record, jsonSet, omitSet));
   return "[\n" + recordLines.join(",\n") + "\n]\n";
 }
 

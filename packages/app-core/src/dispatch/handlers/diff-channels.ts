@@ -34,7 +34,7 @@ import type { createRegistry } from '../channel-registry.js';
 import { createDiffService, createThreeWayDiffService } from '../../diff/diff-service.js';
 import { renderDiffHtmlReport } from '../../diff/diff-html-report.js';
 import { createMergeService } from '../../diff/merge-service.js';
-import { createPersistorService } from '../../index.js';
+import { createPersistorService, requireCompleteStore } from '../../index.js';
 import { deleteNamespace } from '../../persistor/persistor-helpers.js';
 import { runStoreCommitHook } from '../../git/store-commit-hook.js';
 
@@ -286,6 +286,7 @@ export function registerDiffChannels(registry: Registry): void {
     logger.info('diff.applyMerge: persisting DB to ria-data/', { workingDir });
     try {
       const storeResult = await createPersistorService(deps.dbModule, persistLogger).store({ workingDir });
+      if (deps.awaitAutoSave) requireCompleteStore(storeResult);
       logger.info('diff.applyMerge: persist complete');
       // Run the auto-commit hook so that the files written here are staged
       // consistently with files written via the persistor.store IPC channel.
@@ -362,7 +363,8 @@ export function registerDiffChannels(registry: Registry): void {
     const persistLogger = deps.loggers.workspace(workingDir);
     logger.info('diff.applyThreeWayMerge: persisting DB to ria-data/', { workingDir });
     try {
-      await createPersistorService(deps.dbModule, persistLogger).store({ workingDir });
+      const storeResult = await createPersistorService(deps.dbModule, persistLogger).store({ workingDir });
+      if (deps.awaitAutoSave) requireCompleteStore(storeResult);
       logger.info('diff.applyThreeWayMerge: persist complete');
     } catch (persistErr) {
       logger.error('diff.applyThreeWayMerge: persist FAILED', {

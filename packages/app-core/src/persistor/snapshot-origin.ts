@@ -151,38 +151,24 @@ export async function writeSnapshotOrigin(
   origin: SnapshotOrigin,
   logger?: ImportLogger,
 ): Promise<void> {
-  const entries = Object.entries(origin);
+  const rows = Object.entries(origin).map(([key, hash]) => ({ key, hash }));
   try {
-    if (dbModule.beginTransaction) {
-      const txn = await dbModule.beginTransaction();
-      try {
-        await txn.runQuery(`MATCH (o:${ORIGIN_TABLE}) DELETE o`);
-        for (const [key, hash] of entries) {
-          await txn.runQuery(
-            `CREATE (:${ORIGIN_TABLE} {key: $key, hash: $hash})`,
-            { key, hash },
-          );
-        }
-        await txn.commit();
-      } catch (err) {
-        await txn.rollback().catch(() => undefined);
-        throw err;
-      }
+    // A single graph statement is atomic both inside an existing transaction
+    // and on the exclusive connection used by a normal store. The aggregation
+    // starts the insertion once, including when there are no old rows.
+    if (rows.length) {
+      await dbModule.runQuery(
+        `OPTIONAL MATCH (o:${ORIGIN_TABLE}) DELETE o
+         WITH count(*) AS removed
+         UNWIND $rows AS row CREATE (:${ORIGIN_TABLE} {key: row.key, hash: row.hash})`,
+        { rows },
+      );
     } else {
-      // No transaction support (a stub module in a test, for instance). The
-      // wholesale replacement is still the right shape; it simply loses the
-      // atomicity guarantee, and the only cost of losing it is an extra load.
       await dbModule.runQuery(`MATCH (o:${ORIGIN_TABLE}) DELETE o`);
-      for (const [key, hash] of entries) {
-        await dbModule.runQuery(
-          `CREATE (:${ORIGIN_TABLE} {key: $key, hash: $hash})`,
-          { key, hash },
-        );
-      }
     }
     logger?.debug?.(
-      `snapshot-origin: recorded ${entries.length} origin row(s)`,
-      { keys: entries.length },
+      `snapshot-origin: recorded ${rows.length} origin row(s)`,
+      { keys: rows.length },
     );
   } catch (err) {
     logger?.error?.(

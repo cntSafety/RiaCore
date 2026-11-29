@@ -31,9 +31,45 @@ export interface ProvisionConfigResult {
 }
 
 export interface ImporterInfo {
+  /** Manifest ID of the importer package (`riaimporter.json`). */
+  id?: string;
   name: string;
   label: string;
   version: string;
   sourceType: string;
   hasConfigTemplate: boolean;
+  /** Manifest `presentation`: tile label, icon name and accent color. */
+  presentation?: ImporterPresentationInfo;
+  /**
+   * How the importer's metamodel is named in a workspace, so namespaces and
+   * elements can be attributed to it without naming importers in the UI.
+   */
+  metamodel?: ImporterMetamodelInfo;
+}
+
+export interface ImporterConceptPresentation {
+  icon?: string;
+  color?: string;
+}
+
+export interface ImporterPresentationInfo {
+  label: string;
+  /** An icon name the renderer resolves (for example an Ant Design icon name). */
+  icon?: string;
+  /** `#rrggbb`. */
+  color?: string;
+  /**
+   * Per-concept decoration from package data. A key ending in `*` is a prefix
+   * pattern (`need_*`) for generated concept names.
+   */
+  concepts?: Record<string, ImporterConceptPresentation>;
+}
+
+export interface ImporterMetamodelInfo {
+  /** Metamodel family name. */
+  family: string;
+  /** `family`: registered as the family name; `per-namespace`: `<family>_<namespace>`. */
+  registeredName: 'family' | 'per-namespace';
+  /** Legacy registered names. */
+  aliases?: string[];
 }

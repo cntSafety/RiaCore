@@ -83,6 +83,71 @@ function selectVersion(root: NeedsRoot, explicitVersion?: string): string {
   return keys.sort()[keys.length - 1];
 }
 
+/**
+ * Fields every Sphinx-Needs need carries. They are declared on `need_base`
+ * even when needs.json has no `needs_schema` (minimal files, older exports),
+ * because the shipped categorization rules match on `type` and project
+ * `title`, `id` and `content`, and the generated effective schema is
+ * validated strictly against them (RIA-GAP-176).
+ */
+export const CORE_NEED_FIELDS: Readonly<Record<string, JsonSchemaProperty>> = {
+  id: { type: 'string', description: 'Need ID' },
+  type: { type: 'string', description: 'Need type' },
+  type_name: { type: 'string', description: 'Display name of the need type' },
+  title: { type: 'string', description: 'Need title' },
+  content: { type: 'string', description: 'Need content' },
+  status: { type: ['string', 'null'], description: 'Need status' },
+  tags: { type: 'array', items: { type: 'string' }, description: 'Need tags' },
+  docname: { type: ['string', 'null'], description: 'Document the need is defined in' },
+  links: { field_type: 'links', type: 'array', items: { type: 'string' }, description: 'Links to other needs' },
+};
+
+/** The JSON type of one field value for an inferred property; null when it cannot be one. */
+function inferredType(value: unknown): string | null {
+  if (typeof value === 'string') return 'string';
+  if (typeof value === 'boolean') return 'boolean';
+  if (typeof value === 'number') return Number.isInteger(value) ? 'integer' : 'number';
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) return 'array';
+  return null;
+}
+
+/**
+ * The need properties of a needs.json version: its `needs_schema` when
+ * present, else fields inferred from the needs themselves (scalars and
+ * string lists; `_back` backlink fields are left to their link fields), with
+ * the core fields added where missing. A complete `needs_schema` already
+ * declares the core fields, so its generated schema is unchanged.
+ */
+function needProperties(
+  schema: Record<string, JsonSchemaProperty> | undefined,
+  needs: Record<string, unknown>[],
+): Record<string, JsonSchemaProperty> {
+  const properties: Record<string, JsonSchemaProperty> = { ...(schema ?? {}) };
+  if (!schema) {
+    const inferred = new Map<string, Set<string>>();
+    for (const need of needs) {
+      for (const [field, value] of Object.entries(need)) {
+        if (field in CORE_NEED_FIELDS || field.endsWith('_back') || value === null || value === undefined) continue;
+        const type = inferredType(value);
+        const types = inferred.get(field) ?? new Set<string>();
+        types.add(type ?? 'unsupported');
+        inferred.set(field, types);
+      }
+    }
+    for (const [field, types] of [...inferred].sort(([a], [b]) => a.localeCompare(b))) {
+      if (types.has('unsupported')) continue;
+      const [only] = types;
+      properties[field] = types.size === 1 && only === 'array'
+        ? { type: 'array', items: { type: 'string' } }
+        : { type: types.size === 1 ? only : 'string' };
+    }
+  }
+  for (const [field, property] of Object.entries(CORE_NEED_FIELDS)) {
+    if (!(field in properties)) properties[field] = property;
+  }
+  return properties;
+}
+
 export function parseNeedsFile(needsFilePath: string, explicitVersion?: string): ParsedNeedsModel {
   const raw = readFileSync(needsFilePath, 'utf-8');
   const root = JSON.parse(raw) as NeedsRoot;
@@ -94,7 +159,7 @@ export function parseNeedsFile(needsFilePath: string, explicitVersion?: string):
   }
 
   const needsMap = versionBlock.needs ?? {};
-  const properties = versionBlock.needs_schema?.properties ?? {};
+  const properties = needProperties(versionBlock.needs_schema?.properties, Object.values(needsMap));
   const linkFieldNames = Object.entries(properties)
     .filter(([, p]) => p.field_type === 'links')
     .map(([name]) => name)

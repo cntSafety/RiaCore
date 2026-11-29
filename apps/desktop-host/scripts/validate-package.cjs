@@ -4,7 +4,8 @@ const { execFileSync } = require('node:child_process');
 const { MINIMUM_MACOS_VERSION, validateMacNativeLibraries } = require('./mac-native-libraries.cjs');
 const { validateWindowsVcRuntime } = require('./windows-vc-runtime.cjs');
 const { validateRuntimeNotices } = require('./runtime-notices.cjs');
-const { validateReleaseLicenses } = require('./license-bundle.cjs');
+const { validateReleaseLicenses, packagedPackages } = require('./license-bundle.cjs');
+const { validateStagedImporterPackages } = require('./importer-packages.cjs');
 const { validateRendererPackage } = require('./renderer-package.cjs');
 
 const desktopHostDir = path.resolve(__dirname, '..');
@@ -108,30 +109,18 @@ function validateDatabase(nodeBinary, appDir, platform) {
       console.log('Database native module loaded and query passed');
     })().catch(error => { console.error(error); process.exitCode = 1; });
   `;
-  // Each engine in a process of its own, as RiaCore runs them: ladybug and
-  // RiaGraph never share one (graph-engine.ts).
-  const engines = [{ name: 'ladybug', dir: path.join(appDir, 'node_modules', '@ladybugdb', 'core') }];
+  // RiaGraph is the only graph engine (ladybug and shadow mode are retired).
   const riagraphDir = packagedRiaGraphDir(path.dirname(appDir), platform);
-  if (fs.existsSync(riagraphDir) || process.env.RIACORE_PACKAGE_WITHOUT_RIAGRAPH !== '1') {
-    engines.push({ name: 'RiaGraph', dir: riagraphDir });
-    validateRiaGraphBuild(riagraphDir);
-  } else {
-    console.warn('[RiaCore]   WARNING: package built without RiaGraph (RIACORE_PACKAGE_WITHOUT_RIAGRAPH=1)');
+  validateRiaGraphBuild(riagraphDir);
+  if (!fs.existsSync(path.join(riagraphDir, 'package.json'))) fail(`RiaGraph is not packaged at ${riagraphDir}`);
+  try {
+    const result = execFileSync(nodeBinary, ['-e', script, riagraphDir], {
+      cwd: appDir, env, encoding: 'utf8', timeout: 60_000,
+    });
+    console.log(`[RiaCore]   RiaGraph: ${result.trim()}`);
+  } catch (error) {
+    fail(`bundled Node cannot use the packaged RiaGraph database: ${error.stderr?.toString() || error.message}`);
   }
-  for (const engine of engines) {
-    if (!fs.existsSync(path.join(engine.dir, 'package.json'))) fail(`${engine.name} is not packaged at ${engine.dir}`);
-    try {
-      const result = execFileSync(nodeBinary, ['-e', script, engine.dir], {
-        cwd: appDir, env, encoding: 'utf8', timeout: 60_000,
-      });
-      console.log(`[RiaCore]   ${engine.name}: ${result.trim()}`);
-    } catch (error) {
-      fail(`bundled Node cannot use the packaged ${engine.name} database: ${error.stderr?.toString() || error.message}`);
-    }
-  }
-  // Shadow mode runs the second engine through this host in a child process.
-  const shadowHost = path.join(appDir, 'node_modules', '@riacore', 'app-core', 'dist', 'db', 'graph-engine-shadow-host.js');
-  if (!fs.existsSync(shadowHost)) fail(`the graph engine shadow host is missing: ${shadowHost}`);
 }
 
 /** Where a package carries RiaGraph (electron-builder.yml extraResources). */
@@ -157,6 +146,25 @@ function validateRiaGraphBuild(riagraphDir) {
   console.log(`[RiaCore]   RiaGraph ${info.version} (${String(info.commit).slice(0, 9)}, ${info.platform}, OpenSSL ${info.openssl}) matches the lock`);
 }
 
+/**
+ * Importer plug-ins (plan WP18): the signed packages verify against the
+ * shipped policy key and the app's own plug-in scan accepts them; a release
+ * build refuses a development key; no importer package is staged under
+ * app/node_modules; every third-party package an importer bundles has a
+ * release license entry.
+ */
+function validateImporterPlugins(resourcesDir) {
+  const staged = validateStagedImporterPackages(path.join(resourcesDir, 'plugins'), { appCatalogCheck: true });
+  for (const dir of packagedPackages(path.join(resourcesDir, 'app'))) {
+    if (fs.existsSync(path.join(dir, 'riaimporter.json'))) fail(`an importer package is staged under app/node_modules: ${dir}`);
+  }
+  const ids = new Set(JSON.parse(fs.readFileSync(path.join(resourcesDir, 'licenses', 'inventory.json'), 'utf8')).components.map(c => c.id));
+  for (const pkg of staged.packages) {
+    for (const id of pkg.components) if (!ids.has(id)) fail(`${pkg.file} bundles ${id}, which has no release license entry`);
+  }
+  console.log(`[RiaCore]   ${staged.packages.length} importer plug-ins signed by ${staged.signingKey.name}${staged.signingKey.development ? ' (DEVELOPMENT key)' : ''} verified`);
+}
+
 async function main() {
   const platform = parsePlatform();
   const rootIndex = process.argv.indexOf('--package-root');
@@ -173,6 +181,7 @@ async function main() {
   const licenseCount = validateReleaseLicenses(resourcesDir);
   console.log(`[RiaCore]   GPL release license and ${licenseCount} third-party license entries verified`);
   console.log('[RiaCore]   Third-party runtime notices and platform license files are present');
+  validateImporterPlugins(resourcesDir);
 
   const gitDir = path.join(resourcesDir, 'git');
   const gitBinary = path.join(gitDir, platform === 'win' ? 'cmd/git.exe' : 'bin/git');

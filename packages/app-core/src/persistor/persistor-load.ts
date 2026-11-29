@@ -34,7 +34,6 @@ import { resolveStableIdFromMeta, buildStableIdLookupFromMeta } from './stable-i
 import type { PersistorLoadParams, LoadResult, Manifest } from './persistor-types.js';
 import { LOAD_BATCH_SIZE } from './persistor-types.js';
 import {
-  e,
   sqlVal,
   emitProgress,
   batchInsertNodes,
@@ -50,7 +49,50 @@ import {
 import { computeNamespaceHashFromFiles, computeMetaHash } from './persistor.js';
 import { computeUniverseFileHash } from './persistor-store.js';
 import { originFromManifest, writeSnapshotOrigin } from './snapshot-origin.js';
+import { RESERVED_NAMESPACE_PREFIX, isReservedNamespaceName } from '../namespaces/reserved-namespaces.js';
 import type { LoadPlan } from '../workspace/sync-state.js';
+import { readCategorySnapshot, replaceNamespaceCategories } from './category-links.js';
+import { verifyOrRebuildCategorization } from '../ucm/categorizer.js';
+import {
+  createNamespaceRecord,
+  inNamespace,
+  loadNamespaceDirectory,
+  type NamespaceQueryRunner,
+} from '../namespaces/engine-namespaces.js';
+
+/**
+ * Create RiaCore namespace `name` for a load: its engine namespace and the
+ * `RIA_UNIV_Namespace` row pointing to it, before any of its content
+ * (docs/knowledge/persistence/native-namespaces.md, Lifecycle → Load). The
+ * pointer is generated here and never read from ria-data: snapshot files and
+ * the manifest carry no engine namespace. Returns the engine namespace the
+ * namespace's content is written into.
+ */
+async function createLoadedNamespace(
+  runner: NamespaceQueryRunner,
+  entry: { name: string; metamodel: string; role: string; owningApplication: string; contentHash: string },
+): Promise<string> {
+  return createNamespaceRecord(runner, {
+    name: entry.name,
+    metamodel: entry.metamodel,
+    role: entry.role,
+    owningApplication: entry.owningApplication,
+    contentHash: entry.contentHash,
+  });
+}
+
+/**
+ * The concept insert of a load: rows are members of `engineNamespace` (inline
+ * target), so they carry no `namespace` property.
+ */
+function conceptInsertStatement(engineNamespace: string): string {
+  return `UNWIND $rows AS row
+CREATE (:RIA_UNIV_ConceptInstance {
+  concept:    row.concept,
+  metamodel:  row.metamodel,
+  attributes: row.attributes
+} ${inNamespace(engineNamespace)})`;
+}
 
 /**
  * Universe and sourcemaster edges whose endpoints this load is about to
@@ -305,6 +347,27 @@ function assertManifestNamespaceIdentity(manifest: Manifest, manifestPath: strin
   );
 }
 
+/**
+ * Fail the load before it writes anything when the snapshot lists a namespace
+ * under the reserved prefix (plan WP10). RiaCore never exports reserved
+ * namespaces, so such an entry was written by hand or by a build before WP10;
+ * loading it would hide its content and the next store would drop it. The
+ * snapshot on disk stays untouched, so renaming the entry recovers it.
+ */
+function assertNoReservedNamespaces(manifest: Manifest, manifestPath: string): void {
+  const reserved = manifest.namespaces
+    .map((entry) => (entry as { name?: unknown }).name)
+    .filter((name): name is string => isReservedNamespaceName(name));
+  if (reserved.length === 0) return;
+  throw new Error(
+    `Cannot load: '${manifestPath}' lists ${reserved.length} namespace(s) whose name starts with ` +
+    `'${RESERVED_NAMESPACE_PREFIX}', a prefix reserved for RiaCore's internal namespaces: ` +
+    reserved.map((name) => `'${name}'`).join(', ') + '. ' +
+    `Rename them in ria-data (the manifest entry and the namespace directory) before opening the workspace; ` +
+    `nothing was loaded.`,
+  );
+}
+
 export async function load(
   params: PersistorLoadParams,
   dbModule: IDbModule,
@@ -508,6 +571,7 @@ export async function load(
   // function's own comment for why there is no fallback and why the recovery
   // wording deliberately omits `repairManifest`.
   assertManifestNamespaceIdentity(manifest, manifestPath);
+  assertNoReservedNamespaces(manifest, manifestPath);
 
   // ── Load plan ──────────────────────────────────────────────────────────────
   // Which domains this run clears and re-imports. Supplied by the open path,
@@ -584,6 +648,12 @@ export async function load(
   for (const row of existingHashRows) {
     existingHashes.set(String(row.name ?? ''), String(row.content_hash ?? ''));
   }
+
+  // Pure preflight before any clear. Honor the same plan/delta skip as model
+  // loading: skipped namespaces remain DB-authoritative and are not read here.
+  const categorySnapshots = new Map(manifest.namespaces.filter(ns => plannedNamespaces.has(ns.name)
+    && !(manifest.namespace_hashes?.[ns.name] && existingHashes.get(ns.name) === manifest.namespace_hashes[ns.name]))
+    .map(ns => [ns.name, readCategorySnapshot(ns.name, path.join(exportDir, ns.directory ?? ns.name), exportDir)]));
 
   // An explicit full load adopts snapshot membership as well as content. A
   // supplied open-time plan must preserve DB-only work outside its scope.
@@ -830,16 +900,15 @@ export async function load(
         const namespaceRole = (nsEntry as { namespace_role?: string }).namespace_role ?? '';
         const namespaceOwningApplication = (nsEntry as { namespace_owning_application?: string }).namespace_owning_application ?? '';
 
-        // Create namespace node
-        await tx.runQuery(
-          `CREATE (:RIA_UNIV_Namespace {
-            name: '${e(namespace)}',
-            metamodel: '${e(metamodel)}',
-            namespace_role: '${e(namespaceRole)}',
-            namespace_owning_application: '${e(namespaceOwningApplication)}',
-            content_hash: '${e(manifestHash)}'
-          })`
-        );
+        // Create the namespace (engine namespace + row) before its content.
+        const engineNamespace = await createLoadedNamespace(tx, {
+          name: namespace,
+          metamodel,
+          role: namespaceRole,
+          owningApplication: namespaceOwningApplication,
+          contentHash: manifestHash,
+        });
+        const sel = inNamespace(engineNamespace);
 
         // Insert concept instances
         const conceptsDir = path.join(nsDir, 'concepts');
@@ -851,19 +920,12 @@ export async function load(
             const concept = file.replace('.json', '');
             const records = parseTable(fs.readFileSync(path.join(conceptsDir, file), 'utf-8'));
             const conceptRows = records.map(r => ({
-              namespace: namespace,
               concept: concept,
               metamodel: metamodel,
               attributes: JSON.stringify(r.attributes ?? {}),
             }));
             await batchInsertNodes(
-              `UNWIND $rows AS row
-CREATE (:RIA_UNIV_ConceptInstance {
-  namespace:  row.namespace,
-  concept:    row.concept,
-  metamodel:  row.metamodel,
-  attributes: row.attributes
-})`,
+              conceptInsertStatement(engineNamespace),
               conceptRows,
               dbModule,
               tx
@@ -876,9 +938,8 @@ CREATE (:RIA_UNIV_ConceptInstance {
 
         // Build stable-id → node_id lookup (query within the transaction)
         const insertedConcepts = await tx.runQuery(
-          `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $namespace
+          `MATCH (ci:RIA_UNIV_ConceptInstance ${sel})
            RETURN ci.node_id AS node_id, ci.concept AS concept, ci.attributes AS attributes`,
-          { namespace }
         );
         const stableIdToNodeId = buildStableIdLookupFromMeta(
           insertedConcepts as Array<{ node_id: unknown; concept: unknown; attributes: unknown }>,
@@ -921,7 +982,6 @@ CREATE (:RIA_UNIV_ConceptInstance {
               const recordRelType = String(record.relationship ?? relType);
               const attrsStr = JSON.stringify(record.attributes ?? {});
               relRows.push({
-                namespace: namespace,
                 relationship: recordRelType,
                 metamodel: metamodel,
                 source_node_id: sourceNodeId,
@@ -951,14 +1011,16 @@ CREATE (:RIA_UNIV_ConceptInstance {
             // The insert returns each instance's assigned edge_id, so the
             // graph-level INSTANCE_REL edges are wired without reading the
             // RelationshipInstance table back (see insertRelationshipInstances).
-            const edgeRelRows = await insertRelationshipInstances(relRows, tx ?? dbModule);
-            await createInstanceRelEdges(edgeRelRows, tx ?? dbModule);
+            const edgeRelRows = await insertRelationshipInstances(relRows, tx, engineNamespace);
+            await createInstanceRelEdges(edgeRelRows, tx, engineNamespace);
             totalRecordsImported += relRows.length;
             logger.debug(`${namespace} relationships/${file} — ${relRows.length} records`, { namespace, relType, records: relRows.length });
             emitProgress(params.onProgress, { phase: 'relationships', message: `${namespace}: ${relType} — ${relRows.length} records`, current: relIdx + 1, total: relFiles.length }, logger);
           }
         }
 
+        totalRecordsImported += await replaceNamespaceCategories(tx, namespace, categorySnapshots.get(namespace)!, false);
+        if (categorySnapshots.get(namespace)!.ruleSnapshot) await verifyOrRebuildCategorization(tx, namespace, categorySnapshots.get(namespace)!.ruleSnapshot!);
         await tx.commit();
       } catch (err) {
         await tx.rollback();
@@ -976,16 +1038,15 @@ CREATE (:RIA_UNIV_ConceptInstance {
       const namespaceRole = (nsEntry as { namespace_role?: string }).namespace_role ?? '';
       const namespaceOwningApplication = (nsEntry as { namespace_owning_application?: string }).namespace_owning_application ?? '';
 
-      // Create namespace node
-      await dbModule.runQuery(
-        `CREATE (:RIA_UNIV_Namespace {
-          name: '${e(namespace)}',
-          metamodel: '${e(metamodel)}',
-          namespace_role: '${e(namespaceRole)}',
-          namespace_owning_application: '${e(namespaceOwningApplication)}',
-          content_hash: '${e(manifestHash)}'
-        })`
-      );
+      // Create the namespace (engine namespace + row) before its content.
+      const engineNamespace = await createLoadedNamespace(dbModule, {
+        name: namespace,
+        metamodel,
+        role: namespaceRole,
+        owningApplication: namespaceOwningApplication,
+        contentHash: manifestHash,
+      });
+      const sel = inNamespace(engineNamespace);
 
       // Insert concept instances
       const conceptsDir = path.join(nsDir, 'concepts');
@@ -997,19 +1058,12 @@ CREATE (:RIA_UNIV_ConceptInstance {
           const concept = file.replace('.json', '');
           const records = parseTable(fs.readFileSync(path.join(conceptsDir, file), 'utf-8'));
           const conceptRows = records.map(r => ({
-            namespace: namespace,
             concept: concept,
             metamodel: metamodel,
             attributes: JSON.stringify(r.attributes ?? {}),
           }));
           await batchInsertNodes(
-            `UNWIND $rows AS row
-CREATE (:RIA_UNIV_ConceptInstance {
-  namespace:  row.namespace,
-  concept:    row.concept,
-  metamodel:  row.metamodel,
-  attributes: row.attributes
-})`,
+            conceptInsertStatement(engineNamespace),
             conceptRows,
             dbModule
           );
@@ -1021,9 +1075,8 @@ CREATE (:RIA_UNIV_ConceptInstance {
 
       // Build stable-id → node_id lookup
       const insertedConcepts = await dbModule.runQuery(
-        `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $namespace
+        `MATCH (ci:RIA_UNIV_ConceptInstance ${sel})
          RETURN ci.node_id AS node_id, ci.concept AS concept, ci.attributes AS attributes`,
-        { namespace }
       );
       const stableIdToNodeId = buildStableIdLookupFromMeta(
         insertedConcepts as Array<{ node_id: unknown; concept: unknown; attributes: unknown }>,
@@ -1066,7 +1119,6 @@ CREATE (:RIA_UNIV_ConceptInstance {
             const recordRelType = String(record.relationship ?? relType);
             const attrsStr = JSON.stringify(record.attributes ?? {});
             relRows.push({
-              namespace: namespace,
               relationship: recordRelType,
               metamodel: metamodel,
               source_node_id: sourceNodeId,
@@ -1095,8 +1147,8 @@ CREATE (:RIA_UNIV_ConceptInstance {
           }
           // See the transactional twin above: the insert returns the assigned
           // edge_ids, so no read-back scan of RelationshipInstance is needed.
-          const edgeRelRows = await insertRelationshipInstances(relRows, dbModule);
-          await createInstanceRelEdges(edgeRelRows, dbModule);
+          const edgeRelRows = await insertRelationshipInstances(relRows, dbModule, engineNamespace);
+          await createInstanceRelEdges(edgeRelRows, dbModule, engineNamespace);
           totalRecordsImported += relRows.length;
           logger.debug(`${namespace} relationships/${file} — ${relRows.length} records`, { namespace, relType, records: relRows.length });
           emitProgress(params.onProgress, { phase: 'relationships', message: `${namespace}: ${relType} — ${relRows.length} records`, current: relIdx + 1, total: relFiles.length }, logger);
@@ -1104,6 +1156,10 @@ CREATE (:RIA_UNIV_ConceptInstance {
       }
     }
 
+    if (!dbModule.beginTransaction) {
+      totalRecordsImported += await replaceNamespaceCategories(dbModule, namespace, categorySnapshots.get(namespace)!, false);
+      if (categorySnapshots.get(namespace)!.ruleSnapshot) await verifyOrRebuildCategorization(dbModule, namespace, categorySnapshots.get(namespace)!.ruleSnapshot!);
+    }
     namespacesImported.push(namespace);
     // Emit namespace_done after successful import (1-based index)
     emitNamespaceProgress('namespace_done', namespace, nsIdx + 1);
@@ -1140,11 +1196,15 @@ CREATE (:RIA_UNIV_ConceptInstance {
   // native imported node, so a global stableId-only map can silently bind a
   // cross-namespace edge to the wrong copy after load.
   const crossNsStableIdMap = new Map<string, number>(); // namespace + stableId → nodeId
+  // One directory read after the namespace loop: every loaded and skipped
+  // namespace has its row (and engine namespace) by now.
+  const directory = await loadNamespaceDirectory(dbModule);
   for (const ns of allNamespaces) {
+    const engineNamespace = directory.engineOf(ns);
+    if (engineNamespace === undefined) continue; // no row, so no content to resolve against
     const ciRows = await dbModule.runQuery(
-      `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = $ns
+      `MATCH (ci:RIA_UNIV_ConceptInstance ${inNamespace(engineNamespace)})
        RETURN ci.node_id AS node_id, ci.concept AS concept, ci.attributes AS attributes`,
-      { ns }
     );
     for (const row of ciRows) {
       // createCrossNsRelationship always stores stable_path as the external ID
@@ -1493,13 +1553,15 @@ CREATE (:RIA_UNIV_ConceptInstance {
 
       // Bulk-fetch all cross-namespace edge_ids in one query instead of issuing
       // one query per row (N+1 problem), same pattern as intra-namespace edges above.
+      // Cross-namespace records are global and keep namespace NAMES, passed
+      // as a parameter.
       const srcNamespaces = [...new Set(crossNsInstRows.map(r => String(r.source_namespace ?? '')))];
-      const nsListLiteral = srcNamespaces.map(ns => `'${e(ns)}'`).join(', ');
       const allCrossNsEdgeIds = await dbModule.runQuery(
-        `MATCH (x:RIA_UNIV_CrossNSRelationshipInstance) WHERE x.source_namespace IN [${nsListLiteral}]
+        `MATCH (x:RIA_UNIV_CrossNSRelationshipInstance) WHERE x.source_namespace IN $namespaces
          RETURN x.source_node_id AS source_node_id, x.target_node_id AS target_node_id,
                 x.edge_id AS edge_id, x.relationship AS relationship, x.metamodel AS metamodel,
-                x.source_namespace AS source_namespace, x.target_namespace AS target_namespace`
+                x.source_namespace AS source_namespace, x.target_namespace AS target_namespace`,
+        { namespaces: srcNamespaces },
       );
       const crossNsEdgeIdMap = new Map<string, typeof allCrossNsEdgeIds[0]>();
       for (const r of allCrossNsEdgeIds) {

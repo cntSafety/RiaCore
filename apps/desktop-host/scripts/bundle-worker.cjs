@@ -17,7 +17,7 @@ function bundleWorker(appDir, mode = process.env.RIACORE_PACKAGE_WORKER || 'bund
       format: 'cjs',
       target: 'node24',
       // Keep native addons and optional runtime-resolved bindings on disk.
-      external: ['@ladybugdb/core', '@riagraph/core', 'neo4j-driver', 'dugite/package.json'],
+      external: ['@riagraph/core', 'neo4j-driver', 'dugite/package.json'],
       sourcemap: 'external',
       sourcesContent: false,
       metafile: true,

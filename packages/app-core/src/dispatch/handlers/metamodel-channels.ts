@@ -17,7 +17,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import type { MetamodelProfileMetadata, MetamodelRenderingConfig } from '@riacore/app-contracts';
+import { readRegisteredProfileMetadata } from '../../profiles/registered-metadata.js';
+import type { MetamodelRenderingConfig } from '@riacore/app-contracts';
 import type { createRegistry } from '../channel-registry.js';
 
 /**
@@ -33,27 +34,7 @@ export function registerMetamodelChannels(
   // ── metamodel.getProfileMetadata ────────────────────────────────────────────
   // Returns the normalized LinkML metadata snapshot persisted at registration.
   registry.register('metamodel.getProfileMetadata', async (payload, deps, _ctx) => {
-    const rows = await deps.dbModule.runQuery(
-      `MATCH (m:RIA_META_Metamodel)
-       WHERE m.name = $metamodel
-       RETURN m.profile_metadata AS metadata`,
-      { metamodel: payload.metamodel },
-    );
-    if (rows.length === 0) {
-      throw new Error(`Metamodel "${payload.metamodel}" is not registered`);
-    }
-
-    const raw = rows[0]?.metadata;
-    if (typeof raw !== 'string' || raw.length === 0) {
-      throw new Error(`Metamodel "${payload.metamodel}" has no profile metadata snapshot`);
-    }
-
-    const parsed = JSON.parse(raw) as Partial<MetamodelProfileMetadata>;
-    if (!parsed.schema || !Array.isArray(parsed.classes) ||
-        !Array.isArray(parsed.slots) || !Array.isArray(parsed.enums)) {
-      throw new Error(`Metamodel "${payload.metamodel}" has an invalid profile metadata snapshot`);
-    }
-    return parsed as MetamodelProfileMetadata;
+    return readRegisteredProfileMetadata(deps.dbModule, payload.metamodel);
   }, {
     requiresWorkspace: true,
     category: 'metamodel',

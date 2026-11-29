@@ -43,6 +43,10 @@
 
 import type { CleanupStepResult, CleanupReport } from '@riacore/app-contracts';
 import type { IDbModule } from '../db/db-module.js';
+import { advanceWorkspaceRevision } from '../workspace/workspace-revision.js';
+import { heldReservedNamespaces } from '../importers/active-runs.js';
+import { deleteNamespaceCategorization } from '../persistor/category-links.js';
+import { dropEngineNamespaceIfExists, findEngineNamespace, inNamespace } from '../namespaces/engine-namespaces.js';
 
 // Re-export for convenience so callers can import the types from here too
 export type { CleanupStepResult, CleanupReport };
@@ -64,11 +68,19 @@ async function cleanupTempNamespaces(db: IDbModule): Promise<CleanupStepResult> 
      RETURN ns.name AS name`,
   );
 
-  if (nsRows.length === 0) {
-    return { name: 'tempNamespaces', removedCount: 0 };
+  // A Git update in progress holds its scratch namespace (plan WP13): an
+  // explicit cleanup skips it instead of deleting it under the running update.
+  const held = heldReservedNamespaces(db);
+  const all = nsRows.map(r => String(r.name ?? ''));
+  const names = all.filter((name) => !held.has(name));
+  const skipped = all.length - names.length;
+  if (names.length === 0) {
+    return {
+      name: 'tempNamespaces',
+      removedCount: 0,
+      ...(skipped > 0 ? { details: `Kept ${skipped} temp namespace(s) of an import run in progress` } : {}),
+    };
   }
-
-  const names = nsRows.map(r => String(r.name ?? ''));
 
   // Delete in dependency order (mirrors deleteNamespace in persistor-helpers)
   for (const ns of names) {
@@ -84,15 +96,27 @@ async function cleanupTempNamespaces(db: IDbModule): Promise<CleanupStepResult> 
     );
     const cascadedViewNames = cascadedViewRows.map((row) => String(row.name ?? '')).filter((n) => n.length > 0);
 
+    // Category links are members of the namespace and would keep its engine
+    // namespace from being dropped; the shared boundary removes them first.
+    await deleteNamespaceCategorization(db, ns);
+
+    // Content is a member of the namespace's engine namespace
+    // (docs/knowledge/persistence/native-namespaces.md) and is selected inline;
+    // cross-namespace records and namespace relations carry names.
+    const engineNamespace = await findEngineNamespace(db, ns);
+    const sel = engineNamespace === null ? null : inNamespace(engineNamespace);
+
     const stmts = [
-      `MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance)
-       WHERE a.namespace = '${esc}' OR b.namespace = '${esc}' DELETE r`,
-      `MATCH (ri:RIA_UNIV_RelationshipInstance) WHERE ri.namespace = '${esc}' DELETE ri`,
-      `MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance)
-       WHERE a.namespace = '${esc}' OR b.namespace = '${esc}' DELETE r`,
+      ...(sel === null ? [] : [
+        `MATCH (:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL ${sel}]->(:RIA_UNIV_ConceptInstance) DELETE r`,
+        `MATCH (ri:RIA_UNIV_RelationshipInstance ${sel}) DELETE ri`,
+        // Global edges; either endpoint in the deleted namespace removes the edge.
+        `MATCH (a:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(b:RIA_UNIV_ConceptInstance)
+         WHERE namespace(a) = '${engineNamespace}' OR namespace(b) = '${engineNamespace}' DELETE r`,
+      ]),
       `MATCH (x:RIA_UNIV_CrossNSRelationshipInstance)
        WHERE x.source_namespace = '${esc}' OR x.target_namespace = '${esc}' DELETE x`,
-      `MATCH (ci:RIA_UNIV_ConceptInstance) WHERE ci.namespace = '${esc}' DETACH DELETE ci`,
+      ...(sel === null ? [] : [`MATCH (ci:RIA_UNIV_ConceptInstance ${sel}) DETACH DELETE ci`]),
       `MATCH (nr:RIA_UNIV_NamespaceRelation)-[r:RIA_UNIV_NSR_SOURCE]->()
        WHERE nr.source_namespace = '${esc}' OR nr.target_namespace = '${esc}' DELETE r`,
       `MATCH (nr:RIA_UNIV_NamespaceRelation)-[r:RIA_UNIV_NSR_TARGET]->()
@@ -121,6 +145,8 @@ async function cleanupTempNamespaces(db: IDbModule): Promise<CleanupStepResult> 
     for (const stmt of stmts) {
       await db.runQuery(stmt);
     }
+    // Restrictive: fails, instead of deleting, if any member row survived.
+    if (engineNamespace !== null) await dropEngineNamespaceIfExists(db, engineNamespace);
   }
 
   await db.checkpoint();
@@ -128,7 +154,8 @@ async function cleanupTempNamespaces(db: IDbModule): Promise<CleanupStepResult> 
   return {
     name: 'tempNamespaces',
     removedCount: names.length,
-    details: `Removed temp namespace(s): ${names.join(', ')}`,
+    details: `Removed temp namespace(s): ${names.join(', ')}` +
+      (skipped > 0 ? `; kept ${skipped} of an import run in progress` : ''),
   };
 }
 
@@ -138,15 +165,21 @@ async function cleanupTempNamespaces(db: IDbModule): Promise<CleanupStepResult> 
 // After a namespace is deleted, its ConceptInstance nodes should be gone too.
 // This step is a safety net for cases where deletion was interrupted or only
 // partially completed (e.g. process kill mid-transaction).
+//
+// A concept instance belongs to an engine namespace; it is dangling when no
+// RIA_UNIV_Namespace row points to that engine namespace (an orphan, invariant
+// I3) or when it is in GLOBAL, where `namespace(ci)` is null and matches no row
+// (invariant I4). docs/knowledge/persistence/native-namespaces.md.
+const DANGLING_CONCEPT = `NOT EXISTS {
+       MATCH (ns:RIA_UNIV_Namespace) WHERE ns.engine_namespace = namespace(ci)
+     }`;
 
 async function cleanupDanglingNodes(db: IDbModule): Promise<CleanupStepResult> {
   // Find concept instances whose namespace does not correspond to any
   // existing RIA_UNIV_Namespace node.
   const countRows = await db.runQuery(
     `MATCH (ci:RIA_UNIV_ConceptInstance)
-     WHERE NOT EXISTS {
-       MATCH (ns:RIA_UNIV_Namespace) WHERE ns.name = ci.namespace
-     }
+     WHERE ${DANGLING_CONCEPT}
      RETURN count(ci) AS cnt`,
   );
   const count = Number(countRows[0]?.cnt ?? 0);
@@ -155,28 +188,21 @@ async function cleanupDanglingNodes(db: IDbModule): Promise<CleanupStepResult> {
     return { name: 'danglingNodes', removedCount: 0 };
   }
 
-  // Delete edges first, then the orphan nodes themselves
+  // Delete edges first, then the orphan nodes themselves. Each direction is
+  // its own statement: RiaGraph refuses to delete an undirected match.
+  for (const table of ['RIA_UNIV_INSTANCE_REL', 'RIA_UNIV_CROSSNS_INSTANCE_REL']) {
+    for (const pattern of [`(ci)-[r:${table}]->()`, `()-[r:${table}]->(ci)`]) {
+      await db.runQuery(
+        `MATCH (ci:RIA_UNIV_ConceptInstance)
+         WHERE ${DANGLING_CONCEPT}
+         MATCH ${pattern}
+         DELETE r`,
+      );
+    }
+  }
   await db.runQuery(
     `MATCH (ci:RIA_UNIV_ConceptInstance)
-     WHERE NOT EXISTS {
-       MATCH (ns:RIA_UNIV_Namespace) WHERE ns.name = ci.namespace
-     }
-     MATCH (ci)-[r:RIA_UNIV_INSTANCE_REL]-()
-     DELETE r`,
-  );
-  await db.runQuery(
-    `MATCH (ci:RIA_UNIV_ConceptInstance)
-     WHERE NOT EXISTS {
-       MATCH (ns:RIA_UNIV_Namespace) WHERE ns.name = ci.namespace
-     }
-     MATCH (ci)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]-()
-     DELETE r`,
-  );
-  await db.runQuery(
-    `MATCH (ci:RIA_UNIV_ConceptInstance)
-     WHERE NOT EXISTS {
-       MATCH (ns:RIA_UNIV_Namespace) WHERE ns.name = ci.namespace
-     }
+     WHERE ${DANGLING_CONCEPT}
      DETACH DELETE ci`,
   );
 
@@ -328,6 +354,9 @@ export async function runAllCleanups(
 
   const finishedAt = new Date().toISOString();
   const totalRemoved = steps.reduce((sum, s) => sum + s.removedCount, 0);
+  // Cleanup runs at workspace open without the dispatcher; a step that removed
+  // something, or failed part-way, changed committed content (plan WP11).
+  if (totalRemoved > 0 || errors.length > 0) advanceWorkspaceRevision(db, 'cleanup');
 
   return { startedAt, finishedAt, steps, totalRemoved, errors };
 }

@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import { SafetyInputError } from '../../safety/safety-input-error.js';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { ConceptInstanceData } from '@riacore/app-contracts';
@@ -25,6 +26,12 @@ import { aggregateExportData } from './safety-export-aggregator.js';
 import { generateSphinxNeedsRst } from './sphinx-needs-generator.js';
 import { generateSafetyXlsx } from './safety-xlsx-generator.js';
 import { exportSafetyOkf } from './safety-okf-export.js';
+import { requirementsForRole } from '../../safety/requirement-links.js';
+import { namespaceRowOf, optionalNamespaceScope } from '../../safety/namespace-scope.js';
+
+function safetyCommandError(result: { error: string; code?: string }): Error {
+  return result.code === 'INVALID_SAFETY_INPUT' ? new SafetyInputError(result.error) : new Error(result.error);
+}
 
 /**
  * Register all safety channels.
@@ -59,14 +66,14 @@ export function registerSafetyChannels(
   registry.register('safety.createMalfunction', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.createMalfunction(payload);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
   registry.register('safety.updateMalfunction', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.updateMalfunction(payload.nodeId, payload.updates);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -133,10 +140,8 @@ export function registerSafetyChannels(
 
   registry.register('safety.getPropagationsForComponent', async (payload, deps, _ctx) => {
     const { structuralNodeId } = payload;
-    const analysisScope = {
-      allAnalyses: payload.safetyNamespace === undefined,
-      safetyNamespace: payload.safetyNamespace ?? '',
-    };
+    // Malfunctions of one analysis (its engine namespace), or of every analysis.
+    const analysisScope = await optionalNamespaceScope(deps.dbModule, payload.safetyNamespace);
 
     const containmentRelRows = await deps.dbModule.runQuery(
       `MATCH (r:RIA_META_Relationship)
@@ -180,7 +185,8 @@ export function registerSafetyChannels(
     const structuralAttrRows = await deps.dbModule.runQuery(
       `MATCH (n:RIA_UNIV_ConceptInstance)
        WHERE n.node_id IN $nodeIds
-       RETURN n.node_id AS node_id, n.namespace AS namespace, n.concept AS concept, n.attributes AS attributes`,
+       ${namespaceRowOf('n', 'nns')}
+       RETURN n.node_id AS node_id, nns.name AS namespace, n.concept AS concept, n.attributes AS attributes`,
       { nodeIds: structuralNodeIds },
     );
 
@@ -226,13 +232,14 @@ export function registerSafetyChannels(
 
     // Step 2: Find this analysis's malfunctions on the shared structural nodes.
     const fmRows = await deps.dbModule.runQuery(
-      `MATCH (fm:RIA_UNIV_ConceptInstance)-[oa:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
+      `MATCH (fm:RIA_UNIV_ConceptInstance ${analysisScope})-[oa:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
        WHERE oa.relationship = 'occurs_at' AND tgt.node_id IN $structuralIds AND fm.concept = 'malfunction'
-         AND ($allAnalyses OR fm.namespace = $safetyNamespace)
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       ${namespaceRowOf('tgt', 'tgtns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes,
-              tgt.node_id AS oa_node_id, tgt.namespace AS oa_namespace, tgt.concept AS oa_concept, tgt.attributes AS oa_attributes`,
-      { structuralIds: structuralNodeIds, ...analysisScope },
+              tgt.node_id AS oa_node_id, tgtns.name AS oa_namespace, tgt.concept AS oa_concept, tgt.attributes AS oa_attributes`,
+      { structuralIds: structuralNodeIds },
     );
 
     const internalNodeIds = new Set(fmRows.map(r => Number(r.node_id)));
@@ -289,15 +296,16 @@ export function registerSafetyChannels(
     }> = [];
     if (boundaryNodeIds.size > 0) {
       const boundaryRows = await deps.dbModule.runQuery(
-        `MATCH (fm:RIA_UNIV_ConceptInstance)
+        `MATCH (fm:RIA_UNIV_ConceptInstance ${analysisScope})
          WHERE fm.node_id IN $boundaryIds AND fm.concept = 'malfunction'
-           AND ($allAnalyses OR fm.namespace = $safetyNamespace)
          OPTIONAL MATCH (fm)-[oa:RIA_UNIV_CROSSNS_INSTANCE_REL]->(oaTgt:RIA_UNIV_ConceptInstance)
            WHERE oa.relationship = 'occurs_at'
-         RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+         ${namespaceRowOf('fm', 'fmns')}
+         ${namespaceRowOf('oaTgt', 'oans')}
+         RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
                 fm.metamodel AS metamodel, fm.attributes AS attributes,
-                oaTgt.node_id AS oa_node_id, oaTgt.namespace AS oa_namespace, oaTgt.concept AS oa_concept, oaTgt.attributes AS oa_attributes`,
-        { boundaryIds: Array.from(boundaryNodeIds), ...analysisScope },
+                oaTgt.node_id AS oa_node_id, oans.name AS oa_namespace, oaTgt.concept AS oa_concept, oaTgt.attributes AS oa_attributes`,
+        { boundaryIds: Array.from(boundaryNodeIds) },
       );
       boundaryNodes = boundaryRows.map(row => ({
         node_id: Number(row.node_id),
@@ -326,7 +334,7 @@ export function registerSafetyChannels(
   registry.register('safety.createRiskRating', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.createRiskRating(payload);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -339,8 +347,8 @@ export function registerSafetyChannels(
 
   registry.register('safety.updateRiskRating', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
-    const result = await deps.safetyCommands.updateRiskRating(payload.nodeId, payload.updates);
-    if (!result.ok) throw new Error(result.error);
+    const result = await deps.safetyCommands.updateRiskRating(payload.nodeId, payload.updates, payload.resetAxes);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -359,7 +367,7 @@ export function registerSafetyChannels(
       payload.namespace, payload.name, payload.description, payload.status, payload.type,
       payload.responsible, payload.reference,
     );
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -392,7 +400,8 @@ export function registerSafetyChannels(
     const rows = await deps.dbModule.runQuery(
       `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(task:RIA_UNIV_ConceptInstance)
        WHERE task.node_id = $nodeId AND r.relationship = 'has_safety_tasks' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes
        ORDER BY node_id
        LIMIT 1`,
@@ -413,7 +422,8 @@ export function registerSafetyChannels(
     const rows = await deps.dbModule.runQuery(
       `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(rr:RIA_UNIV_ConceptInstance)
        WHERE rr.node_id = $nodeId AND r.relationship = 'has_risk_rating' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes
        ORDER BY node_id
        LIMIT 1`,
@@ -435,7 +445,8 @@ export function registerSafetyChannels(
     const directRows = await deps.dbModule.runQuery(
       `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(ri:RIA_UNIV_ConceptInstance)
        WHERE ri.node_id = $nodeId AND r.relationship = 'has_review' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes
        ORDER BY node_id
        LIMIT 1`,
@@ -458,7 +469,8 @@ export function registerSafetyChannels(
        WHERE ri.node_id = $nodeId AND rev.relationship = 'has_review' AND rr.concept = 'risk_rating'
        MATCH (fm:RIA_UNIV_ConceptInstance)-[parent:RIA_UNIV_INSTANCE_REL]->(rr)
        WHERE parent.relationship = 'has_risk_rating' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes
        ORDER BY node_id
        LIMIT 1`,
@@ -485,7 +497,7 @@ export function registerSafetyChannels(
   registry.register('safety.updateSafetyTask', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.updateSafetyTask(payload.nodeId, payload.updates);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -503,7 +515,7 @@ export function registerSafetyChannels(
     const result = await deps.safetyCommands.createFunctionalInsufficiency(
       payload.namespace, payload.name, payload.description, payload.source,
     );
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -545,12 +557,14 @@ export function registerSafetyChannels(
     const rows = await deps.dbModule.runQuery(
       `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(fi:RIA_UNIV_ConceptInstance)
        WHERE fi.node_id = $nodeId AND r.relationship = 'has_functional_insufficiencies' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes
        UNION
        MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(fi:RIA_UNIV_ConceptInstance)
        WHERE fi.node_id = $nodeId AND r.relationship = 'has_functional_insufficiencies' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes`,
       { nodeId: payload.functionalInsufficiencyNodeId },
     );
@@ -566,7 +580,7 @@ export function registerSafetyChannels(
   registry.register('safety.updateFunctionalInsufficiency', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.updateFunctionalInsufficiency(payload.nodeId, payload.updates);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -584,7 +598,7 @@ export function registerSafetyChannels(
     const result = await deps.safetyCommands.createTriggeringCondition(
       payload.namespace, payload.name, payload.description, payload.source,
     );
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -623,12 +637,14 @@ export function registerSafetyChannels(
     const rows = await deps.dbModule.runQuery(
       `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(tc:RIA_UNIV_ConceptInstance)
        WHERE tc.node_id = $nodeId AND r.relationship = 'has_triggering_conditions' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes
        UNION
        MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tc:RIA_UNIV_ConceptInstance)
        WHERE tc.node_id = $nodeId AND r.relationship = 'has_triggering_conditions' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes`,
       { nodeId: payload.triggeringConditionNodeId },
     );
@@ -644,7 +660,7 @@ export function registerSafetyChannels(
   registry.register('safety.updateTriggeringCondition', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.updateTriggeringCondition(payload.nodeId, payload.updates);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -661,8 +677,9 @@ export function registerSafetyChannels(
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.createRequirement(
       payload.namespace, payload.name, payload.reqId, payload.reqText, payload.asil, payload.linkedToUrl,
+      payload.failureModeNodeId, payload.role,
     );
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -683,7 +700,7 @@ export function registerSafetyChannels(
   registry.register('safety.unlinkRequirementFromFm', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.unlinkRequirementFromFm(
-      payload.failureModeNodeId, payload.requirementNodeId,
+      payload.failureModeNodeId, payload.requirementNodeId, payload.role,
     );
     if (!result.ok) throw new Error(result.error);
     return result.data;
@@ -692,7 +709,7 @@ export function registerSafetyChannels(
   registry.register('safety.updateRequirement', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.updateRequirement(payload.nodeId, payload.updates);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -710,7 +727,7 @@ export function registerSafetyChannels(
     const result = await deps.safetyCommands.createSafetyNote(
       payload.namespace, payload.noteText, payload.targetNodeId,
     );
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -731,7 +748,7 @@ export function registerSafetyChannels(
   registry.register('safety.updateSafetyNote', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.updateSafetyNote(payload.nodeId, payload.updates);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -749,7 +766,7 @@ export function registerSafetyChannels(
     const result = await deps.safetyCommands.createReviewItem(
       payload.namespace, payload.reviewerComment, payload.reviewedElementId, payload.name,
     );
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -777,7 +794,7 @@ export function registerSafetyChannels(
   registry.register('safety.updateReviewItem', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.updateReviewItem(payload.nodeId, payload.updates);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -794,7 +811,8 @@ export function registerSafetyChannels(
     const rows = await deps.dbModule.runQuery(
       `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
        WHERE tgt.node_id = $targetNodeId AND r.relationship = 'occurs_at' AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes`,
       { targetNodeId: payload.targetNodeId },
     );
@@ -829,17 +847,14 @@ export function registerSafetyChannels(
     for (const nodeId of targetNodeIds) result[nodeId] = [];
     if (targetNodeIds.length === 0) return result;
 
+    const analysisScope = await optionalNamespaceScope(deps.dbModule, payload.safetyNamespace);
     const rows = await deps.dbModule.runQuery(
-      `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
+      `MATCH (fm:RIA_UNIV_ConceptInstance ${analysisScope})-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(tgt:RIA_UNIV_ConceptInstance)
        WHERE tgt.node_id IN $targetNodeIds AND r.relationship = 'occurs_at' AND fm.concept = 'malfunction'
-         AND ($allAnalyses OR fm.namespace = $safetyNamespace)
-       RETURN tgt.node_id AS target_node_id, fm.node_id AS node_id, fm.namespace AS namespace,
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN tgt.node_id AS target_node_id, fm.node_id AS node_id, fmns.name AS namespace,
               fm.concept AS concept, fm.metamodel AS metamodel, fm.attributes AS attributes`,
-      {
-        targetNodeIds,
-        allAnalyses: payload.safetyNamespace === undefined,
-        safetyNamespace: payload.safetyNamespace ?? '',
-      },
+      { targetNodeIds },
     );
     for (const row of rows) {
       const targetNodeId = Number(row.target_node_id);
@@ -860,16 +875,17 @@ export function registerSafetyChannels(
     // Resolve requirement ids via RelationshipInstance, then fetch the nodes by id.
     const idRows = await deps.dbModule.runQuery(
       `MATCH (ri:RIA_UNIV_RelationshipInstance)
-       WHERE ri.source_node_id = $nodeId AND ri.relationship = 'has_safety_requirements'
+       WHERE ri.source_node_id = $nodeId AND ri.relationship = $relationship
        RETURN ri.target_node_id AS node_id`,
-      { nodeId: payload.failureModeNodeId },
+      { nodeId: payload.failureModeNodeId, relationship: requirementsForRole(payload.role).internal },
     );
     const reqIds = [...new Set(idRows.map(r => Number(r.node_id)))];
     const rows = reqIds.length > 0
       ? await deps.dbModule.runQuery(
           `MATCH (req:RIA_UNIV_ConceptInstance)
            WHERE req.node_id IN $ids AND req.concept = 'requirement'
-           RETURN req.node_id AS node_id, req.namespace AS namespace, req.concept AS concept,
+           ${namespaceRowOf('req', 'reqns')}
+           RETURN req.node_id AS node_id, reqns.name AS namespace, req.concept AS concept,
                   req.metamodel AS metamodel, req.attributes AS attributes`,
           { ids: reqIds },
         )
@@ -885,17 +901,20 @@ export function registerSafetyChannels(
 
   registry.register('safety.getMalfunctionsForRequirement', async (payload, deps, _ctx) => {
     // Match both same-namespace (INSTANCE_REL) and cross-namespace (CROSSNS_INSTANCE_REL) edges
+    const relationships = Object.values(requirementsForRole(payload.role));
     const rows = await deps.dbModule.runQuery(
       `MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_INSTANCE_REL]->(req:RIA_UNIV_ConceptInstance)
-       WHERE req.node_id = $nodeId AND r.relationship IN ['has_safety_requirements', 'has_direct_requirements'] AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       WHERE req.node_id = $nodeId AND r.relationship IN $relationships AND fm.concept = 'malfunction'
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes
        UNION
        MATCH (fm:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(req:RIA_UNIV_ConceptInstance)
-       WHERE req.node_id = $nodeId AND r.relationship IN ['has_safety_requirements', 'has_direct_requirements'] AND fm.concept = 'malfunction'
-       RETURN fm.node_id AS node_id, fm.namespace AS namespace, fm.concept AS concept,
+       WHERE req.node_id = $nodeId AND r.relationship IN $relationships AND fm.concept = 'malfunction'
+       ${namespaceRowOf('fm', 'fmns')}
+       RETURN fm.node_id AS node_id, fmns.name AS namespace, fm.concept AS concept,
               fm.metamodel AS metamodel, fm.attributes AS attributes`,
-      { nodeId: payload.requirementNodeId },
+      { nodeId: payload.requirementNodeId, relationships },
     );
     return rows.map(row => ({
       node_id: Number(row.node_id),
@@ -907,9 +926,18 @@ export function registerSafetyChannels(
   }, { requiresWorkspace: true, category: CATEGORY });
 
   registry.register('safety.linkRequirementToFm', async (payload, deps, _ctx) => {
+    const relationship = requirementsForRole(payload.role).internal;
+    if (payload.role === 'riskReduction') {
+      if (!deps.safetyCommands) throw new Error('Safety commands not configured');
+      const result = await deps.safetyCommands.linkRiskReductionRequirement(
+        payload.failureModeNodeId, payload.requirementNodeId, 'internal',
+      );
+      if (!result.ok) throw new Error(result.error);
+      return result.data;
+    }
     if (!deps.instanceService) throw new Error('Instance service not configured');
     const result = await deps.instanceService.createRelationship(
-      payload.failureModeNodeId, payload.requirementNodeId, 'has_safety_requirements',
+      payload.failureModeNodeId, payload.requirementNodeId, relationship,
     );
     if (!result.ok) throw new Error(result.error);
     return result.data;
@@ -918,7 +946,7 @@ export function registerSafetyChannels(
   registry.register('safety.linkDirectRequirementToFm', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.linkDirectRequirementToFm(
-      payload.failureModeNodeId, payload.requirementNodeId,
+      payload.failureModeNodeId, payload.requirementNodeId, payload.role,
     );
     if (!result.ok) throw new Error(result.error);
     return result.data;
@@ -927,21 +955,33 @@ export function registerSafetyChannels(
   registry.register('safety.unlinkDirectRequirementFromFm', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.unlinkDirectRequirementFromFm(
-      payload.failureModeNodeId, payload.requirementNodeId,
+      payload.failureModeNodeId, payload.requirementNodeId, payload.role,
     );
     if (!result.ok) throw new Error(result.error);
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
   registry.register('safety.getDirectRequirementsForFm', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
-    const result = await deps.safetyCommands.getDirectRequirementsForFm(payload.failureModeNodeId);
+    const result = await deps.safetyCommands.getDirectRequirementsForFm(payload.failureModeNodeId, payload.role);
+    if (!result.ok) throw new Error(result.error);
+    return result.data;
+  }, { requiresWorkspace: true, category: CATEGORY });
+
+  registry.register('safety.listImportedRequirementSources', async (payload, deps) => {
+    if (!deps.safetyCommands) throw new Error('Safety commands not configured');
+    const result = await deps.safetyCommands.listImportedRequirementSources(payload.namespace);
     if (!result.ok) throw new Error(result.error);
     return result.data;
   }, { requiresWorkspace: true, category: CATEGORY });
 
   registry.register('safety.searchRequirementsAcrossNamespaces', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
-    const result = await deps.safetyCommands.searchRequirementsAcrossNamespaces(payload.query ?? '');
+    const result = await deps.safetyCommands.searchRequirementsAcrossNamespaces(
+      payload.query ?? '',
+      typeof payload.namespace === 'string' && payload.namespace.length > 0 ? payload.namespace : undefined,
+      payload.role,
+      payload.scope,
+    );
     if (!result.ok) throw new Error(result.error);
     return result.data;
   }, { requiresWorkspace: true, category: CATEGORY });
@@ -959,7 +999,8 @@ export function registerSafetyChannels(
       ? await deps.dbModule.runQuery(
           `MATCH (n:RIA_UNIV_ConceptInstance)
            WHERE n.node_id IN $ids AND n.concept = 'safety_note'
-           RETURN n.node_id AS node_id, n.namespace AS namespace, n.concept AS concept,
+           ${namespaceRowOf('n', 'nns')}
+           RETURN n.node_id AS node_id, nns.name AS namespace, n.concept AS concept,
                   n.metamodel AS metamodel, n.attributes AS attributes`,
           { ids: noteIds },
         )
@@ -978,7 +1019,7 @@ export function registerSafetyChannels(
     const result = await deps.safetyCommands.createSafetyNote(
       payload.namespace, payload.noteText, payload.failureModeNodeId,
     );
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -998,7 +1039,8 @@ export function registerSafetyChannels(
       ? await deps.dbModule.runQuery(
           `MATCH (n:RIA_UNIV_ConceptInstance)
            WHERE n.node_id IN $ids AND n.concept = 'safety_note'
-           RETURN n.node_id AS node_id, n.namespace AS namespace, n.concept AS concept,
+           ${namespaceRowOf('n', 'nns')}
+           RETURN n.node_id AS node_id, nns.name AS namespace, n.concept AS concept,
                   n.metamodel AS metamodel, n.attributes AS attributes`,
           { ids: noteIds },
         )
@@ -1007,7 +1049,8 @@ export function registerSafetyChannels(
     const crossRows = await deps.dbModule.runQuery(
       `MATCH (elem:RIA_UNIV_ConceptInstance)-[r:RIA_UNIV_CROSSNS_INSTANCE_REL]->(n:RIA_UNIV_ConceptInstance)
        WHERE elem.node_id = $nodeId AND r.relationship = 'has_notes' AND n.concept = 'safety_note'
-       RETURN n.node_id AS node_id, n.namespace AS namespace, n.concept AS concept,
+       ${namespaceRowOf('n', 'nns')}
+       RETURN n.node_id AS node_id, nns.name AS namespace, n.concept AS concept,
               n.metamodel AS metamodel, n.attributes AS attributes`,
       { nodeId: payload.elementNodeId },
     );
@@ -1025,7 +1068,7 @@ export function registerSafetyChannels(
     const result = await deps.safetyCommands.createSafetyNote(
       payload.namespace, payload.noteText, payload.elementNodeId,
     );
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -1078,7 +1121,7 @@ export function registerSafetyChannels(
   registry.register('safety.createTag', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.createTag(payload);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 
@@ -1099,7 +1142,7 @@ export function registerSafetyChannels(
   registry.register('safety.updateTag', async (payload, deps, _ctx) => {
     if (!deps.safetyCommands) throw new Error('Safety commands not configured');
     const result = await deps.safetyCommands.updateTag(payload.nodeId, payload.updates);
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) throw safetyCommandError(result);
     return result.data;
   }, { mutates: 'namespace', requiresWorkspace: true, category: CATEGORY });
 

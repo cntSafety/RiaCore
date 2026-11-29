@@ -18,6 +18,8 @@
  *
  */
 import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { App as AntdApp } from 'antd';
+import { askWithModal, PublicationDeclinedError, settlePendingPublication } from '../lib/pendingPublication';
 import type {
   ImportConfigView,
   ImportRunSummary,
@@ -28,6 +30,7 @@ import type {
   SaveImportConfigParams,
   StoreResult,
   CreatedNamespaceInfo,
+  SetImporterVersionParams,
 } from '@riacore/app-contracts';
 import { api } from '../api/riacore';
 import { useImportRunStore } from '../store/importRunStore';
@@ -61,38 +64,6 @@ async function reportMutationError(component: string, message: string, error: un
   }
 }
 
-/**
- * Auto-persist a freshly imported namespace to disk via a namespace-scoped
- * `persistor.store`, mirroring the safety editor's `useAutoSave` behavior.
- *
- * Called from the DIRECT import mutations only (`imports.run` /
- * `imports.runFromSource`). Supervised/branch/diff flows import into temporary
- * namespaces and must NOT be auto-persisted — they never go through these
- * mutations, so this helper is never reached for them.
- *
- * Best-effort: a persistence failure is logged but never fails the import (the
- * DB already holds the imported data; a manual/full store can recover it).
- */
-async function autoPersistImportedNamespace(
-  workingDir: string,
-  summary: ImportRunSummary,
-): Promise<void> {
-  // Only persist a successfully completed import that produced a namespace.
-  if (summary.status !== 'completed') return;
-  const namespace = summary.namespace?.trim();
-  if (!namespace) return;
-  try {
-    await api.persistor.store({ workingDir, namespace });
-  } catch (error) {
-    await reportMutationError(
-      'autoPersistImportedNamespace',
-      'Auto-save after direct import failed',
-      error,
-      { workingDir, namespace },
-    );
-  }
-}
-
 function resolveWorkingDir(source: string | null | undefined | (() => string | null | undefined)): string {
   const value = typeof source === 'function' ? source() : source;
   const workingDir = typeof value === 'string' ? value.trim() : '';
@@ -108,13 +79,9 @@ function toSaveImportConfigParams(values: ImportConfigView, sourceId: string): S
     sourceType: values.sourceType,
     namespace: values.namespace,
     sourceName: values.sourceName,
-    projectDir: values.projectDir ?? '',
-    scanResultDir: values.scanResultDir,
-    needsFile: values.needsFile,
-    filesInclude: values.filesInclude ?? [],
-    filesExclude: values.filesExclude ?? [],
-    elements: values.elements ?? {},
     configPath: values.configPath,
+    // Properties by schema key; an empty path value is unset by the core.
+    properties: values.properties ?? {},
   };
 }
 
@@ -187,30 +154,42 @@ export function useSaveImportConfigMutation(workingDir?: string | null) {
   });
 }
 
+/** A binding/configuration change does not replace graph content or node IDs. */
+export function useSetImporterVersionMutation(workingDir: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: SetImporterVersionParams) => api.imports.setVersion(params),
+    onSuccess: async (result, variables) => {
+      if (!result.applied) return;
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['imports.listSources'] }),
+        queryClient.invalidateQueries({ queryKey: ['imports.getConfig', workingDir || 'no-workspace', variables.sourceId] }),
+        queryClient.invalidateQueries({ queryKey: ['importers.listSettings'] }),
+        queryClient.invalidateQueries({ queryKey: ['importers.describe'] }),
+      ]);
+    },
+  });
+}
+
 export function useRunImportSourceMutation(workingDirSource: string | null | undefined | (() => string | null | undefined)) {
   const queryClient = useQueryClient();
   const { startRun, endRun } = useImportRunStore();
+  const { modal } = AntdApp.useApp();
 
   return useMutation<ImportRunSummary, Error, { sourceId: string; sourceName: string }>({
     mutationFn: async ({ sourceId, sourceName }) => {
       const workingDir = resolveWorkingDir(workingDirSource);
       startRun(sourceId, sourceName);
-      return api.imports.runFromSource({ sourceId, workingDir });
+      // A run whose importer was disabled while it ran asks before it is
+      // published (plan WP13, decision D5).
+      const summary = await api.imports.runFromSource({ sourceId, workingDir });
+      return settlePendingPublication(summary, askWithModal(modal));
     },
     onSuccess: async (_data, variables) => {
-      endRun(variables.sourceId, 'done');
-      // Auto-persist the freshly imported namespace to disk (namespace-scoped
-      // store), mirroring the safety editor's useAutoSave. Rationale for placing
-      // this trigger in the renderer mutation onSuccess (rather than a backend
-      // choke point): imports.run AND imports.runFromSource both call
-      // deps.orchestration.runImport, but so do the branch flows
-      // (runFromSourceAtRef, updateFromImportedBranch) which import into TEMP
-      // namespaces and must NOT be auto-persisted (they persist
-      // via their own merge/diff paths). Those flows do NOT go through this
-      // mutation, so triggering here is the safe, targeted direct-import choke
-      // point and follows the api → hook → mutation architecture. Best-effort:
-      // a persist failure must not fail the import itself.
-      await autoPersistImportedNamespace(resolveWorkingDir(workingDirSource), _data);
+      // No store here: a completed import has already persisted its snapshot
+      // (ria-data/) as the last step of its publication (importer plug-in plan
+      // WP12), including the source provenance and a first import's default
+      // view. A second store only repeated that work.
       // Re-import wipes and rewrites the imported namespace and reconnects
       // cross-namespace edges, so every DB-content cache is stale and node IDs
       // are reassigned — one canonical refresh (see workspaceCacheReset.ts).
@@ -219,9 +198,13 @@ export function useRunImportSourceMutation(workingDirSource: string | null | und
       // Clear all node-ID-bearing Zustand state — re-import reassigns node IDs
       // so any persisted selectedElement or navigation entry is now stale.
       useWorkspaceStore.getState().resetWorkspaceState();
+      // Keep actions disabled until the impact result can render with fresh data.
+      endRun(variables.sourceId, 'done');
     },
     onError: (error, variables) => {
       endRun(variables.sourceId, 'error', error.message);
+      // A declined publication is the user's decision, not a failure.
+      if (error instanceof PublicationDeclinedError) return;
       void reportMutationError('useRunImportSourceMutation', 'Import source mutation failed', error, {
         sourceId: variables.sourceId,
         sourceName: variables.sourceName,
@@ -247,25 +230,28 @@ export function useRunImportSourceMutation(workingDirSource: string | null | und
 export function useRunImportSourceAtRefMutation(workingDirSource: string | null | undefined | (() => string | null | undefined)) {
   const queryClient = useQueryClient();
   const { startRun, endRun } = useImportRunStore();
+  const { modal } = AntdApp.useApp();
 
   return useMutation<ImportRunSummary, Error, { sourceId: string; sourceName: string; repoDir: string; ref: string }>({
     mutationFn: async ({ sourceId, sourceName, repoDir, ref }) => {
       const workingDir = resolveWorkingDir(workingDirSource);
       startRun(sourceId, sourceName);
-      return api.imports.runFromSourceAtRef(sourceId, repoDir, ref, workingDir);
+      const summary = await api.imports.runFromSourceAtRef(sourceId, repoDir, ref, workingDir);
+      return settlePendingPublication(summary, askWithModal(modal));
     },
     onSuccess: async (_data, variables) => {
-      endRun(variables.sourceId, 'done');
-      // Same post-import processing as the direct Run flow: auto-persist to disk,
-      // refresh every DB-content cache, and reset node-ID-bearing Zustand state
-      // (re-import reassigns node IDs). See useRunImportSourceMutation.
-      await autoPersistImportedNamespace(resolveWorkingDir(workingDirSource), _data);
+      // Same post-import processing as the direct Run flow: refresh every
+      // DB-content cache and reset node-ID-bearing Zustand state (re-import
+      // reassigns node IDs). The publication persisted the snapshot; see
+      // useRunImportSourceMutation.
       await invalidateAfterContentChange(queryClient);
       queryClient.invalidateQueries({ queryKey: ['workspace.status'] });
       useWorkspaceStore.getState().resetWorkspaceState();
+      endRun(variables.sourceId, 'done');
     },
     onError: (error, variables) => {
       endRun(variables.sourceId, 'error', error.message);
+      if (error instanceof PublicationDeclinedError) return;
       void reportMutationError('useRunImportSourceAtRefMutation', 'Import from branch mutation failed', error, {
         sourceId: variables.sourceId,
         sourceName: variables.sourceName,
@@ -315,8 +301,7 @@ export function useCreateAuthoredNamespaceMutation(workingDirSource: string | nu
         overwrite,
       });
       // Auto-persist the freshly created authored namespace to disk via a
-      // namespace-scoped store, mirroring the import auto-save
-      // (autoPersistImportedNamespace) and the safety editor's useAutoSave.
+      // namespace-scoped store, mirroring the safety editor's useAutoSave.
       // createAuthored only writes to the in-memory DB; without this store the
       // namespace's manifest entry never reaches disk, so a
       // created-but-never-opened analysis (no malfunctions yet) would vanish on
@@ -405,12 +390,8 @@ export function useRunImportMutation() {
       });
     },
     onSuccess: async (_data, variables) => {
-      // Auto-persist the freshly imported namespace to disk (namespace-scoped
-      // store). This is the config-path DIRECT import path; see the rationale on
-      // useRunImportSourceMutation for why the trigger lives in the renderer
-      // mutation and not a shared backend choke point (supervised/branch/diff
-      // flows share deps.orchestration.runImport but must not auto-persist).
-      await autoPersistImportedNamespace(resolveWorkingDir(variables.workingDir), _data);
+      // The config-path direct import; its publication persisted the snapshot
+      // (see useRunImportSourceMutation).
       // This path previously refreshed only workspace.status, db.stats and
       // imports.listSources — the tree and every safety view kept pre-import
       // node IDs until something else happened to refetch them.

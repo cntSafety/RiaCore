@@ -20,7 +20,7 @@ description: >-
   direct malfunction propagation. Does not model the full Fault → Error → FailureMode → Effect chain; 
   instead the focus is just on Malfunction → propagates_to Malfunction.
   can be extended with   additional concepts (e.g. Cause, Effect, FTA events) if needed.
-version: "4.0.6"
+version: "4.1.1"
 
 prefixes:
   linkml: https://w3id.org/linkml/
@@ -77,7 +77,8 @@ annotations:
               "title": "Question 3: Are the safety requirements linked?",
               "paragraphs": [
                 "The failure modes of an analysis should have a relation to the main SW Safety Requirements. For example, if a component does not execute the specified function, what is the Safety Requirement which is violated?",
-                "It is **NOT sufficient** to just select an ASIL — the requirement which is related to the ASIL shall be linked."
+                "It is **NOT sufficient** to just select an ASIL — the requirement which is related to the ASIL shall be linked.",
+                "Use Risk reduction requirements for requirements that define measures to prevent or detect the malfunction or mitigate its effects."
               ]
             },
             {

@@ -77,6 +77,12 @@ export interface PortPinProps {
   portTarget?: { nodeId: number; namespace: string; concept: string };
   /** The SysML part usage exposing this declaration in the diagram. */
   portUsageContext?: SelectedTreeElement;
+  /**
+   * Replaces the label's own tooltip — which otherwise appears only for a
+   * truncated name — with this text, always. Used by a folded port to list the
+   * ports it stands for.
+   */
+  tooltip?: string;
   /** Malfunctions attached to this port (for warning icon navigation). */
   malfunctions?: DiagramMalfunctionRef[];
   /** The authored safety namespace where malfunctions live. */
@@ -87,7 +93,7 @@ export interface PortPinProps {
   onNavigateToReference?: (refNodeId: number, refNamespace: string, refConcept: string, hostNodeId: number, hostNamespace: string) => void;
 }
 
-export function PortPin({ id, name, dir, bidirectional = false, warn, asilMismatch, asilColor, side, refCb, hovered, onHover, portTarget, portUsageContext, malfunctions, malfunctionNamespace, onNavigateToNode, onNavigateToReference }: PortPinProps) {
+export function PortPin({ id, name, dir, bidirectional = false, warn, asilMismatch, asilColor, side, refCb, hovered, onHover, portTarget, portUsageContext, tooltip, malfunctions, malfunctionNamespace, onNavigateToNode, onNavigateToReference }: PortPinProps) {
   const { token } = theme.useToken();
   const navigatingRef = useRef(false);
 
@@ -138,8 +144,12 @@ export function PortPin({ id, name, dir, bidirectional = false, warn, asilMismat
     </span>
   );
 
-  const label = truncated ? (
-    <Tooltip title={name} mouseEnterDelay={0.4}>
+  const label = tooltip || truncated ? (
+    <Tooltip
+      title={tooltip ?? name}
+      mouseEnterDelay={0.4}
+      overlayInnerStyle={tooltip ? { whiteSpace: 'pre-wrap' } : undefined}
+    >
       {labelEl}
     </Tooltip>
   ) : labelEl;

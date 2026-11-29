@@ -19,22 +19,63 @@
  */
 /**
  * provisioning-service.ts — Creates a new import source from an importer's
- * bundled config template. Stores the full config_data on the Source node
- * in the DB as the primary artifact. Optionally writes a YAML file for reference.
+ * bundled config template. Stores the configuration envelope as config_data on
+ * the Source node in the DB as the primary artifact, and writes its YAML mirror
+ * (a direct serialization of the envelope, plan WP3).
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { parse as parseYaml } from 'yaml';
 import { toWorkspaceRelative } from '@riacore/importer-sdk';
-import type { ProvisionConfigParams, ProvisionConfigResult, ImportConfigData } from '@riacore/app-contracts';
+import type { ProvisionConfigParams, ProvisionConfigResult, ImporterConfigEnvelope } from '@riacore/app-contracts';
+import { configDataJson as toConfigDataJson, configYaml, mergeSchemaSnapshot, readConfigYamlText, sourceConfigBinding } from './source-config.js';
 import type { Result } from '@riacore/app-contracts';
 import type { IImporterRegistry } from './importer-registry.js';
 import type { IDbModule } from '../db/db-module.js';
+import { createNamespaceRecord, type NamespaceQueryRunner } from '../namespaces/engine-namespaces.js';
 
 /** Escape single quotes for inline Cypher string literals. */
 function esc(s: string): string {
   return s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+/**
+ * Ensure a `RIA_UNIV_Namespace` stub named `name` exists. A new stub is a
+ * namespace like any other: a row that points to its own, empty engine
+ * namespace (docs/knowledge/persistence/native-namespaces.md), with role
+ * 'imported' and no content hash (it is not unsaved content). An existing row
+ * only gets the role when it has none. With transactions available, the check
+ * and the creation run in one transaction.
+ */
+export async function ensureNamespaceStub(dbModule: IDbModule, name: string): Promise<void> {
+  const ensure = async (runner: NamespaceQueryRunner): Promise<void> => {
+    const existing = await runner.runQuery(
+      `MATCH (ns:RIA_UNIV_Namespace {name: $name}) RETURN count(ns) AS cnt`,
+      { name },
+    );
+    if (Number(existing[0]?.cnt ?? 0) === 0) {
+      await createNamespaceRecord(runner, { name, metamodel: '', role: 'imported', owningApplication: '' });
+      await runner.runQuery(`MATCH (ns:RIA_UNIV_Namespace {name: $name}) SET ns.content_hash = NULL`, { name });
+    } else {
+      await runner.runQuery(
+        `MATCH (ns:RIA_UNIV_Namespace {name: $name})
+         SET ns.namespace_role = coalesce(ns.namespace_role, 'imported')`,
+        { name },
+      );
+    }
+  };
+  if (!dbModule.beginTransaction) {
+    await ensure(dbModule);
+    return;
+  }
+  const tx = await dbModule.beginTransaction();
+  try {
+    await ensure(tx);
+    await tx.commit();
+  } catch (err) {
+    await tx.rollback().catch(() => undefined);
+    throw err;
+  }
 }
 
 export interface IProvisioningService {
@@ -86,35 +127,36 @@ export function createProvisioningService(registry: IImporterRegistry, dbModule?
         );
       }
 
-      // 5. Parse substituted template into ImportConfigData
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = parseYaml(substituted) as Record<string, unknown>;
-      } catch {
-        parsed = {};
+      // 5. Convert the substituted template (a flat legacy file in package
+      //    data) into the configuration envelope.
+      const binding = sourceConfigBinding(registry, descriptor.id ?? descriptor.sourceType);
+      if (!binding) {
+        return { ok: false, error: `Importer '${importerName}' has no property schema` };
       }
-
-      const files = (parsed.files ?? {}) as { include?: unknown[]; exclude?: unknown[] };
-      const isArxmlSource = descriptor.sourceType === 'arxml_file';
-      const configData: ImportConfigData = {
-        namespace: typeof parsed.namespace === 'string' ? parsed.namespace : (params.namespace ?? ''),
-        source_name: typeof parsed.source_name === 'string' ? parsed.source_name : (params.namespace ?? importerName),
-        project_dir: typeof parsed.project_dir === 'string' ? parsed.project_dir : (isArxmlSource ? normalizedDir : undefined),
-        scan_result_dir: typeof parsed.scan_result_dir === 'string' ? parsed.scan_result_dir : undefined,
-        files_include: Array.isArray(files.include) ? files.include.map(String) : (isArxmlSource ? ['**/*.arxml'] : []),
-        files_exclude: Array.isArray(files.exclude) ? files.exclude.map(String) : [],
-        elements: (parsed.elements && typeof parsed.elements === 'object') ? parsed.elements as Record<string, boolean> : {},
-        sourceType: descriptor.sourceType,
-      };
+      let configData: ImporterConfigEnvelope;
+      try {
+        ({ envelope: configData } = readConfigYamlText(substituted, binding, {
+          namespace: params.namespace ?? '',
+          sourceName: params.namespace ?? importerName,
+        }));
+      } catch {
+        configData = {
+          importer: { ...binding.importer },
+          configVersion: binding.configVersion,
+          core: { namespace: params.namespace ?? '', source_name: params.namespace ?? importerName },
+          properties: {},
+        };
+      }
+      configData = { ...configData, importer: { ...binding.importer }, configVersion: binding.configVersion };
 
       // 6. Create Source node in DB with config_data
-      const sourceId = `${descriptor.sourceType}::${configData.namespace}`;
+      const sourceId = `${descriptor.sourceType}::${configData.core.namespace}`;
       let configPath: string | undefined;
 
       if (dbModule) {
         const now = new Date().toISOString();
-        const configDataJson = JSON.stringify(configData);
-        const sourceMetaJson = JSON.stringify({ configDirty: true });
+        const configDataJson = toConfigDataJson(configData);
+        const sourceMetaJson = mergeSchemaSnapshot(JSON.stringify({ configDirty: true }), binding.schema);
 
         const existing = await dbModule.runQuery(
           `MATCH (s:RIA_SRC_Source) WHERE s.source_id = $sourceId RETURN count(s) AS cnt`,
@@ -125,9 +167,9 @@ export function createProvisioningService(registry: IImporterRegistry, dbModule?
           await dbModule.runQuery(
             `CREATE (:RIA_SRC_Source {
               source_id: '${esc(sourceId)}',
-              name: '${esc(configData.source_name)}',
+              name: '${esc(configData.core.source_name)}',
               source_type: '${esc(descriptor.sourceType)}',
-              target_namespace: '${esc(configData.namespace)}',
+              target_namespace: '${esc(configData.core.namespace)}',
               target_metamodel: '',
               importer_version: '',
               config_data: '${esc(configDataJson)}',
@@ -146,7 +188,7 @@ export function createProvisioningService(registry: IImporterRegistry, dbModule?
             `MATCH (s:RIA_SRC_Source) WHERE s.source_id = '${esc(sourceId)}'
              SET s.config_data = '${esc(configDataJson)}',
                  s.config = '${esc(sourceMetaJson)}',
-                 s.name = '${esc(configData.source_name)}',
+                 s.name = '${esc(configData.core.source_name)}',
                  s.updated_at = '${esc(now)}'`,
           );
         }
@@ -166,7 +208,8 @@ export function createProvisioningService(registry: IImporterRegistry, dbModule?
 
       if (overwrite || !fs.existsSync(yamlPath)) {
         try {
-          fs.writeFileSync(yamlPath, substituted, 'utf-8');
+          // The YAML mirror is a direct serialization of the envelope.
+          fs.writeFileSync(yamlPath, configYaml(configData), 'utf-8');
           configPath = yamlPath;
         } catch {
           // YAML write is optional — DB record is the primary artifact
@@ -182,7 +225,7 @@ export function createProvisioningService(registry: IImporterRegistry, dbModule?
         // different checkout location, or another OS. The YAML always lands
         // under <workingDir>/ria-config/, so a relative form always exists.
         const storedConfigPath = toWorkspaceRelative(workingDir, configPath);
-        const sourceMetaWithPath = JSON.stringify({ configPath: storedConfigPath, configDirty: true });
+        const sourceMetaWithPath = mergeSchemaSnapshot(JSON.stringify({ configPath: storedConfigPath, configDirty: true }), binding.schema);
         await dbModule.runQuery(
           `MATCH (s:RIA_SRC_Source) WHERE s.source_id = '${esc(sourceId)}'
            SET s.config_path = '${esc(storedConfigPath)}',
@@ -193,15 +236,17 @@ export function createProvisioningService(registry: IImporterRegistry, dbModule?
       // 9. Ensure a stub RIA_UNIV_Namespace node exists for this import so that
       //    the user can create connections before running the first import (#52).
       //    The stub carries role='imported'; the real import will MERGE/SET its
-      //    properties when it runs, so this is fully idempotent.
+      //    properties when it runs, so this is fully idempotent. A new stub
+      //    is a namespace like any other: a row that points to its own, empty
+      //    engine namespace (docs/knowledge/persistence/native-namespaces.md),
+      //    so the first publication can rename it. Its content hash stays
+      //    unset, as the stub always had it: it is not unsaved content.
       if (dbModule) {
-        await dbModule.runQuery(
-          `MERGE (ns:RIA_UNIV_Namespace {name: '${esc(configData.namespace)}'})
-           ON CREATE SET ns.namespace_role = 'imported',
-                         ns.metamodel = '',
-                         ns.namespace_owning_application = ''
-           ON MATCH SET  ns.namespace_role = coalesce(ns.namespace_role, 'imported')`,
-        );
+        // Check and create run in one transaction, so the stub is created
+        // whole or not at all, and the write lock the transaction holds keeps
+        // a concurrent provisioning of the same name from adding a second row
+        // (invariant I2).
+        await ensureNamespaceStub(dbModule, configData.core.namespace);
       }
 
       // 10. Return success with sourceId

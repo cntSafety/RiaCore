@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
+import type { SafetyRequirementRole } from '@riacore/app-contracts';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../../../../api/riacore';
 import type { CreateMalfunctionParams, CreateRiskRatingParams } from '@riacore/app-contracts';
@@ -25,6 +26,7 @@ import { treeChildrenQueryKey } from './useTreeQueries';
 import { requestCrossWindowInvalidation } from '../../../../../lib/cache-invalidation-subscriber';
 import { beginOpTrace, type OpTrace } from '../../../../../lib/opTrace';
 import { invalidateModelViewQueries } from '../../../../../hooks/useModelView';
+import { usePolicyWarningNotice } from '../../../../../hooks/useCategoryLinkPolicy';
 
 // ---------------------------------------------------------------------------
 // Diagnostics helper: how many tree.children queries are currently cached for a
@@ -208,6 +210,7 @@ export function useCreateMalfunction(
   triggerAutoSave?: () => void,
 ) {
   const qc = useQueryClient();
+  const notifyPolicy = usePolicyWarningNotice();
   return useMutation({
     onMutate: (params: CreateMalfunctionParams): { trace: OpTrace } => ({
       trace: beginOpTrace('malfunction.create', 'Malfunction create requested', {
@@ -221,6 +224,7 @@ export function useCreateMalfunction(
       ctx?.trace.fail(error);
     },
     onSuccess: async (_data, params, ctx) => {
+      notifyPolicy(_data);
       ctx?.trace.backend('DB updated — malfunction created', {
         newNodeId: (_data as { node_id?: number } | undefined)?.node_id,
       });
@@ -407,8 +411,8 @@ export function useCreateRiskRating(triggerAutoSave?: () => void) {
 export function useUpdateRiskRating(fmNodeId: number | undefined, triggerAutoSave?: () => void) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ nodeId, updates }: { nodeId: number; updates: Record<string, unknown> }) =>
-      api.safety.updateRiskRating(nodeId, updates),
+    mutationFn: ({ nodeId, updates, resetAxes }: import('@riacore/app-contracts').SafetyPayload<'safety.updateRiskRating'>) =>
+      api.safety.updateRiskRating(nodeId, updates, resetAxes),
     onSuccess: async () => {
       if (fmNodeId !== undefined) {
         await Promise.all([
@@ -539,7 +543,7 @@ export function useDeleteSafetyTask(namespace: string, workspaceKey: string | nu
     onSuccess: async (_data, { fmNodeId }) => {
       await Promise.all([
         fmNodeId !== undefined
-          ? qc.invalidateQueries({ queryKey: ['safety.safetyTasks', fmNodeId] })
+          ? qc.invalidateQueries({ queryKey: ['safety.safetyTasks'] })
           : Promise.resolve(),
         qc.invalidateQueries({ queryKey: ['safety.allSafetyTasks', namespace] }),
         invalidateElementInTree(qc, workspaceKey, namespace),
@@ -736,13 +740,16 @@ export function useDeleteTriggeringCondition(namespace: string, workspaceKey: st
 export function useCreateRequirement(namespace: string, workspaceKey: string | null = null, triggerAutoSave?: () => void) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (params: { name: string; reqId: string; reqText: string; asil?: string; linkedToUrl?: string; fmNodeId?: number }) =>
-      api.safety.createRequirement(namespace, params.name, params.reqId, params.reqText, params.asil, params.linkedToUrl),
-    onSuccess: async (_data, { fmNodeId }) => {
+    mutationFn: (params: { name: string; reqId: string; reqText: string; asil?: string; linkedToUrl?: string; fmNodeId?: number; linkRole?: SafetyRequirementRole }) =>
+      api.safety.createRequirement(namespace, params.name, params.reqId, params.reqText, params.asil, params.linkedToUrl,
+        params.fmNodeId !== undefined && params.linkRole ? { failureModeNodeId: params.fmNodeId, role: params.linkRole } : undefined),
+    onSuccess: async (_data, { fmNodeId, linkRole }) => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['safety.requirements', namespace] }),
         fmNodeId !== undefined
-          ? qc.invalidateQueries({ queryKey: ['safety.requirementsForFm', fmNodeId] })
+          ? linkRole
+            ? invalidateRequirementLinks(qc, fmNodeId, 'safety.requirementsForFm', undefined, linkRole === 'riskReduction')
+            : qc.invalidateQueries({ queryKey: ['safety.requirementsForFm', fmNodeId] })
           : Promise.resolve(),
         invalidateElementInTree(qc, workspaceKey, namespace),
       ]);
@@ -789,10 +796,12 @@ export function useDeleteRequirement(namespace: string, workspaceKey: string | n
 
 export function useCreateSafetyNote(namespace: string, workspaceKey: string | null = null, triggerAutoSave?: () => void) {
   const qc = useQueryClient();
+  const notifyPolicy = usePolicyWarningNotice();
   return useMutation({
     mutationFn: (params: { noteText: string; targetNodeId: number }) =>
       api.safety.createSafetyNote(namespace, params.noteText, params.targetNodeId),
-    onSuccess: async () => {
+    onSuccess: async (data) => {
+      notifyPolicy(data);
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['safety.safetyNotes', namespace] }),
         invalidateElementInTree(qc, workspaceKey, namespace),
@@ -978,10 +987,12 @@ export function useOccursAtMutation(
     await Promise.all(promises);
   };
 
+  const notifyPolicy = usePolicyWarningNotice();
   const attach = useMutation({
     mutationFn: ({ fmNodeId, targetNodeId }: { fmNodeId: number; targetNodeId: number }) =>
       api.safety.attachOccursAt(fmNodeId, targetNodeId),
     onSuccess: async (_data, { fmNodeId, targetNodeId }) => {
+      notifyPolicy(_data);
       await invalidate(fmNodeId, targetNodeId);
       triggerAutoSave?.();
     },
@@ -1059,30 +1070,49 @@ export function usePropagationMutation(namespace: string, triggerAutoSave?: () =
 
 // ── Requirement → FM link mutations ─────────────────────────────────────────
 
-export function useLinkRequirementToFm(namespace: string, triggerAutoSave?: () => void) {
+async function invalidateRequirementLinks(
+  qc: ReturnType<typeof useQueryClient>,
+  failureModeNodeId: number,
+  list: 'safety.requirementsForFm' | 'safety.directRequirementsForFm',
+  namespace?: string,
+  refreshProfile = false,
+) {
+  const keys = [
+    [list, failureModeNodeId],
+    ['requirements.details'],
+    ['safety.relationships'],
+    ['safety.safetyData'],
+    ...(refreshProfile ? [['metamodel.profileMetadata']] : []),
+    ...(namespace ? [['safety.requirements', namespace]] : []),
+  ];
+  await Promise.all(keys.map(queryKey => {
+    requestCrossWindowInvalidation(queryKey);
+    return qc.invalidateQueries({ queryKey });
+  }));
+}
+
+export function useLinkRequirementToFm(namespace: string, triggerAutoSave?: () => void, role?: SafetyRequirementRole) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ failureModeNodeId, requirementNodeId }: { failureModeNodeId: number; requirementNodeId: number }) =>
-      api.safety.linkRequirementToFm(failureModeNodeId, requirementNodeId),
+      role
+        ? api.safety.linkRequirementToFm(failureModeNodeId, requirementNodeId, role)
+        : api.safety.linkRequirementToFm(failureModeNodeId, requirementNodeId),
     onSuccess: async (_data, { failureModeNodeId }) => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['safety.requirementsForFm', failureModeNodeId] }),
-        qc.invalidateQueries({ queryKey: ['safety.requirements', namespace] }),
-      ]);
+      await invalidateRequirementLinks(qc, failureModeNodeId, 'safety.requirementsForFm', namespace, role === 'riskReduction');
       triggerAutoSave?.();
     },
   });
 }
-export function useUnlinkRequirementFromFm(namespace: string, triggerAutoSave?: () => void) {
+export function useUnlinkRequirementFromFm(namespace: string, triggerAutoSave?: () => void, role?: SafetyRequirementRole) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ failureModeNodeId, requirementNodeId }: { failureModeNodeId: number; requirementNodeId: number }) =>
-      api.safety.unlinkRequirementFromFm(failureModeNodeId, requirementNodeId),
+      role
+        ? api.safety.unlinkRequirementFromFm(failureModeNodeId, requirementNodeId, role)
+        : api.safety.unlinkRequirementFromFm(failureModeNodeId, requirementNodeId),
     onSuccess: async (_data, { failureModeNodeId }) => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['safety.requirementsForFm', failureModeNodeId] }),
-        qc.invalidateQueries({ queryKey: ['safety.requirements', namespace] }),
-      ]);
+      await invalidateRequirementLinks(qc, failureModeNodeId, 'safety.requirementsForFm', namespace);
       triggerAutoSave?.();
     },
   });
@@ -1110,10 +1140,12 @@ export function useCreateNoteForFm(namespace: string, workspaceKey: string | nul
 
 export function useCreateNoteForElement(namespace: string, workspaceKey: string | null = null, triggerAutoSave?: () => void) {
   const qc = useQueryClient();
+  const notifyPolicy = usePolicyWarningNotice();
   return useMutation({
     mutationFn: ({ elementNodeId, elementNamespace, noteText }: { elementNodeId: number; elementNamespace: string; noteText: string }) =>
       api.safety.createNoteForElement(elementNodeId, namespace, noteText),
     onSuccess: async (_data, { elementNodeId, elementNamespace }) => {
+      notifyPolicy(_data);
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['safety.notesForElement', elementNodeId] }),
         qc.invalidateQueries({ queryKey: ['safety.safetyNotes', namespace] }),
@@ -1130,33 +1162,31 @@ export function useCreateNoteForElement(namespace: string, workspaceKey: string 
 
 // ── Direct (cross-namespace) requirement → FM link mutations ─────────────────
 
-export function useLinkDirectRequirementToFm(triggerAutoSave?: () => void) {
+export function useLinkDirectRequirementToFm(triggerAutoSave?: () => void, role?: SafetyRequirementRole) {
   const qc = useQueryClient();
+  const notifyPolicy = usePolicyWarningNotice();
   return useMutation({
     mutationFn: ({ failureModeNodeId, requirementNodeId }: { failureModeNodeId: number; requirementNodeId: number }) =>
-      api.safety.linkDirectRequirementToFm(failureModeNodeId, requirementNodeId),
+      role
+        ? api.safety.linkDirectRequirementToFm(failureModeNodeId, requirementNodeId, role)
+        : api.safety.linkDirectRequirementToFm(failureModeNodeId, requirementNodeId),
     onSuccess: async (_data, { failureModeNodeId }) => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['safety.directRequirementsForFm', failureModeNodeId] }),
-        qc.invalidateQueries({ queryKey: ['safety.relationships'] }),
-      ]);
-      requestCrossWindowInvalidation(['safety.relationships']);
+      notifyPolicy(_data);
+      await invalidateRequirementLinks(qc, failureModeNodeId, 'safety.directRequirementsForFm', undefined, role === 'riskReduction');
       triggerAutoSave?.();
     },
   });
 }
 
-export function useUnlinkDirectRequirementFromFm(triggerAutoSave?: () => void) {
+export function useUnlinkDirectRequirementFromFm(triggerAutoSave?: () => void, role?: SafetyRequirementRole) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ failureModeNodeId, requirementNodeId }: { failureModeNodeId: number; requirementNodeId: number }) =>
-      api.safety.unlinkDirectRequirementFromFm(failureModeNodeId, requirementNodeId),
+      role
+        ? api.safety.unlinkDirectRequirementFromFm(failureModeNodeId, requirementNodeId, role)
+        : api.safety.unlinkDirectRequirementFromFm(failureModeNodeId, requirementNodeId),
     onSuccess: async (_data, { failureModeNodeId }) => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['safety.directRequirementsForFm', failureModeNodeId] }),
-        qc.invalidateQueries({ queryKey: ['safety.relationships'] }),
-      ]);
-      requestCrossWindowInvalidation(['safety.relationships']);
+      await invalidateRequirementLinks(qc, failureModeNodeId, 'safety.directRequirementsForFm');
       triggerAutoSave?.();
     },
   });
@@ -1169,12 +1199,12 @@ export function usePasteMalfunction(
   triggerAutoSave?: () => void,
 ) {
   const qc = useQueryClient();
+  const notifyPolicy = usePolicyWarningNotice();
   return useMutation({
     mutationFn: async ({
       copied,
       safetyNamespace,
       occursAtNodeId,
-      occursAtNamespace,
     }: {
       copied: CopiedMalfunctionData;
       /** The authored safety namespace to create the new malfunction in. */
@@ -1182,45 +1212,24 @@ export function usePasteMalfunction(
       occursAtNodeId?: number;
       occursAtNamespace?: string;
     }) => {
-      const created = await api.safety.createMalfunction({
-        namespace: safetyNamespace,
-        name: `${copied.name} COPY`,
-        description: copied.description,
-        asil: copied.asil,
-        occursAtNodeId,
+      const rating = copied.riskRating;
+      return api.safety.createMalfunction({
+        namespace: safetyNamespace, name: `${copied.name} COPY`, description: copied.description,
+        asil: copied.asil, occursAtNodeId,
+        copyContents: {
+          rating: rating ? { ...rating, note: rating.note ? `COPY ${rating.note}` : 'COPY' } : undefined,
+          taskNodeIds: copied.safetyTaskNodeIds,
+          requirements: [
+            ...copied.requirementNodeIds.map(nodeId => ({ nodeId, external: false, role: 'violation' as const })),
+            ...copied.directRequirementNodeIds.map(nodeId => ({ nodeId, external: true, role: 'violation' as const })),
+            ...(copied.riskReductionRequirementNodeIds ?? []).map(nodeId => ({ nodeId, external: false, role: 'riskReduction' as const })),
+            ...(copied.externalRiskReductionRequirementNodeIds ?? []).map(nodeId => ({ nodeId, external: true, role: 'riskReduction' as const })),
+          ],
+        },
       });
-
-      const newFmNodeId = created.node_id;
-
-      if (copied.riskRating?.severity && copied.riskRating.occurrence && copied.riskRating.detection) {
-        const existingNote = copied.riskRating.note ?? '';
-        await api.safety.createRiskRating({
-          failureModeNodeId: newFmNodeId,
-          severity: copied.riskRating.severity,
-          occurrence: copied.riskRating.occurrence,
-          detection: copied.riskRating.detection,
-          note: existingNote ? `COPY ${existingNote}` : 'COPY',
-        });
-      }
-
-      // These link operations must run sequentially, not via Promise.all.
-      // Each IPC channel handler opens its own write transaction, and the
-      // backend allows only one write transaction at a time. Firing them
-      // concurrently throws "Cannot start a new write transaction in the
-      // system. Only one write transaction at a time is allowed."
-      for (const taskId of copied.safetyTaskNodeIds) {
-        await api.safety.linkSafetyTaskToFm(newFmNodeId, taskId);
-      }
-      for (const reqId of copied.requirementNodeIds) {
-        await api.safety.linkRequirementToFm(newFmNodeId, reqId);
-      }
-      for (const reqId of copied.directRequirementNodeIds) {
-        await api.safety.linkDirectRequirementToFm(newFmNodeId, reqId);
-      }
-
-      return { node_id: newFmNodeId };
     },
-    onSuccess: async (_data, { safetyNamespace, occursAtNodeId, occursAtNamespace }) => {
+    onSuccess: async (data, { safetyNamespace, occursAtNodeId, occursAtNamespace }) => {
+      notifyPolicy(data);
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['safety.malfunctions', safetyNamespace] }),
         ...(occursAtNodeId !== undefined

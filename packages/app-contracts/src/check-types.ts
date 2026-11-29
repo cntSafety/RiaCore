@@ -89,8 +89,6 @@ export interface UserCheckDefinition {
    * The query must be read-only (no CREATE, MERGE, DELETE, SET, DROP, etc.).
    */
   query: string;
-  /** Optional built-in, read-only postprocessor for the query's fact rows. */
-  evaluator?: 'sysml-port-asil-consistency' | 'sysml-port-asil-incomplete';
   /** Coverage findings are connections not assessed, rather than proven violations. */
   resultKind?: 'coverage';
   /**
@@ -117,6 +115,28 @@ export interface UserCheckDefinition {
    * When false the check is hidden from the UI entirely and never executed.
    */
   active: boolean;
+  /**
+   * An optional built-in, read-only evaluator.
+   *
+   * - `sysml-port-asil-consistency` and `sysml-port-asil-incomplete` post-process
+   *   the query's fact rows (see `evaluateSysmlPortAsil`).
+   * - `category-link-policy` computes the violations instead of `query`: the
+   *   authored elements of this namespace whose cross-namespace links fail
+   *   their category link policy (importer plug-in plan WP23). `query` is then
+   *   a read-only query that returns no rows, which versions without the
+   *   evaluator run instead.
+   */
+  evaluator?: CheckEvaluator;
+}
+
+/** The evaluators that post-process a SysML port ASIL fact query. */
+export type SysmlPortAsilEvaluator = 'sysml-port-asil-consistency' | 'sysml-port-asil-incomplete';
+
+export type CheckEvaluator = 'category-link-policy' | SysmlPortAsilEvaluator;
+
+/** Whether `evaluator` post-processes SysML port ASIL fact rows. */
+export function isSysmlPortAsilEvaluator(evaluator: CheckEvaluator | undefined): evaluator is SysmlPortAsilEvaluator {
+  return evaluator === 'sysml-port-asil-consistency' || evaluator === 'sysml-port-asil-incomplete';
 }
 
 /**

@@ -5,11 +5,10 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && ria-importer-bundle",
     "test": "vitest --run --passWithNoTests"
   },
   "dependencies": {
-    "@riacore/app-contracts": "workspace:*",
     "@riacore/importer-sdk": "workspace:*",
     "yaml": "^2.9.0"
   },

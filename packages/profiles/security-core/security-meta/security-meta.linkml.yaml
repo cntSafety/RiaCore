@@ -413,6 +413,10 @@ slots:
   targets_at:
     domain: threat_scenario
     range: string
+    # Category link policy (UCM proposal G7); agent-drafted, awaits domain review.
+    annotations:
+      ria_imported_endpoint:
+        value: '{"anyOf": [["ucm:Component"], ["ucm:Connection"], ["ucm:DataItem"], ["ucm:Function"], ["ucm:Interface"], ["ucm:Port"]]}'
     description: >-
       Cross-namespace relationship to the architecture element targeted
       by this threat. Resolved at runtime via RIA_UNIV_CROSSNS_INSTANCE_REL.

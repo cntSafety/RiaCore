@@ -17,80 +17,28 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-import { Button, Card, Progress, Tag, Space, Badge, Alert, Empty, theme } from 'antd';
-import {
-  PlusOutlined,
-  PlayCircleOutlined,
-  SettingOutlined,
-  CheckCircleOutlined,
-  CloseCircleOutlined,
-  SyncOutlined,
-  StopOutlined,
-} from '@ant-design/icons';
-import { useState } from 'react';
-import { useQuery, useMutation } from '@tanstack/react-query';
-import { ImporterConfigDrawer } from './ImporterConfigDrawer';
-import { api } from '../../api/riacore';
-import type { ImportRunStatus } from '@riacore/app-contracts';
+import { Card, Empty, Spin, Tag, Typography, theme } from 'antd';
+import { createElement } from 'react';
+import type { ImporterInfo } from '@riacore/app-contracts';
+import { useImporterCatalog } from '../../hooks/useImporterCatalog';
+import { importerDecoration } from '../../lib/namespaceTypeDecoration';
 
 const { useToken } = theme;
 
-// ── Types ─────────────────────────────────────────────────────────────────────
-
-interface ImporterDefinition {
-  id: string;
-  label: string;
-  tool: string;
-  configPath?: string;
-  lastRunId?: string;
-}
-
-// Demo data until workspace IPC exposes the importer list
-const DEMO_IMPORTERS: ImporterDefinition[] = [
-  { id: 'imp-arxml', label: 'AUTOSAR ARXML', tool: 'arxml-importer' },
-  { id: 'imp-sysml', label: 'SysML v2', tool: 'sysml-importer' },
-  { id: 'imp-sphinx', label: 'Sphinx-Needs', tool: 'sphinx-importer' },
-];
-
-// ── ImporterRow ───────────────────────────────────────────────────────────────
-
-function StatusIcon({ runStatus }: { runStatus?: ImportRunStatus | null }) {
-  if (!runStatus) return null;
-  if (runStatus.status === 'running') return <SyncOutlined spin style={{ color: '#2563eb' }} />;
-  if (runStatus.status === 'completed') return <CheckCircleOutlined style={{ color: '#16a34a' }} />;
-  if (runStatus.status === 'failed') return <CloseCircleOutlined style={{ color: '#dc2626' }} />;
-  return null;
-}
-
-function ImporterRow({
-  importer,
-  onConfig,
-  onRun,
-}: {
-  importer: ImporterDefinition;
-  onConfig: () => void;
-  onRun: () => void;
-}) {
+/**
+ * The installed importers, as the core's catalog reports them (importer
+ * plug-in plan WP4).
+ *
+ * Read-only: each row shows the manifest presentation, display name, version,
+ * manifest ID and source type. Import sources are configured and run from
+ * their tiles on the workspace canvas. This page replaced a demo list of three
+ * hard-coded importers with a configuration drawer of placeholder file
+ * values that saved and ran nothing; enabling and disabling importers is the
+ * Settings › Importers work of later plan packages.
+ */
+function ImporterRow({ importer }: { importer: ImporterInfo }) {
   const { token } = useToken();
-
-  const { data: runStatus } = useQuery({
-    queryKey: ['imports.status', importer.lastRunId],
-    queryFn: () =>
-      importer.lastRunId
-        ? api.imports.getStatus(importer.lastRunId)
-        : Promise.resolve(null),
-    enabled: !!importer.lastRunId,
-    refetchInterval: (query) => {
-      const data = query.state.data;
-      return data?.status === 'running' ? 1000 : false;
-    },
-  });
-
-  const isRunning = runStatus?.status === 'running';
-  const prog = runStatus?.progress;
-  const progress = prog?.current != null && prog?.total ? prog.current / prog.total : undefined;
-  const phase = prog?.phase;
-
+  const decoration = importerDecoration(importer);
   return (
     <Card
       size="small"
@@ -99,123 +47,37 @@ function ImporterRow({
       styles={{ body: { padding: '8px 12px' } }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-        <StatusIcon runStatus={runStatus} />
-
+        {createElement(decoration.icon, { style: { color: decoration.color, fontSize: 16 } } as Record<string, unknown>)}
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 2 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 2, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 13, fontWeight: 600 }}>{importer.label}</span>
-            <Tag style={{ fontSize: 10 }}>{importer.tool}</Tag>
+            <Tag style={{ fontSize: 10 }}>{importer.version}</Tag>
           </div>
-
-          {isRunning && progress !== undefined && (
-            <div>
-              <Progress
-                percent={Math.round(progress * 100)}
-                size="small"
-                showInfo={false}
-                style={{ margin: 0 }}
-              />
-              {phase && (
-                <div style={{ fontSize: 11, color: token.colorTextTertiary }}>{phase}</div>
-              )}
-            </div>
-          )}
-
-          {runStatus?.status === 'failed' && (
-            <Alert
-              type="error"
-              message={`Import failed (errors: ${runStatus.stats?.errors ?? 'unknown'})`}
-              banner
-              style={{ fontSize: 11, padding: '2px 6px' }}
-            />
-          )}
+          <Typography.Text style={{ fontSize: 11, color: token.colorTextTertiary, fontFamily: token.fontFamilyCode }}>
+            {importer.id ?? importer.name} · {importer.sourceType}
+          </Typography.Text>
         </div>
-
-        <Space size={4}>
-          <Button
-            size="small"
-            icon={<SettingOutlined />}
-            onClick={onConfig}
-            style={{ fontSize: 11 }}
-          >
-            Config
-          </Button>
-          <Button
-            size="small"
-            type={isRunning ? 'default' : 'primary'}
-            icon={isRunning ? <StopOutlined /> : <PlayCircleOutlined />}
-            onClick={onRun}
-            disabled={isRunning}
-            style={{ fontSize: 11 }}
-          >
-            {isRunning ? 'Running…' : 'Run'}
-          </Button>
-        </Space>
       </div>
     </Card>
   );
 }
 
-// ── ImportManager ─────────────────────────────────────────────────────────────
-
 export function ImportManager() {
-  const { token } = useToken();
-  const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
-  const [activeImporterId, setActiveImporterId] = useState<string | null>(null);
-
-  const openConfig = (id: string) => {
-    setActiveImporterId(id);
-    setConfigDrawerOpen(true);
-  };
-
-  const handleRun = async (importerId: string) => {
-    // TODO: wire to imports.run IPC with real params
-    console.log('Run import:', importerId);
-  };
+  const importers = useImporterCatalog();
 
   return (
     <div style={{ padding: 20, flex: 1, overflow: 'auto' }}>
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          marginBottom: 16,
-        }}
-      >
-        <span style={{ fontSize: 14, fontWeight: 600 }}>Import Manager</span>
-        <Button
-          type="primary"
-          size="small"
-          icon={<PlusOutlined />}
-          style={{ fontSize: 12 }}
-        >
-          Add Importer
-        </Button>
+      <div style={{ marginBottom: 16 }}>
+        <span style={{ fontSize: 14, fontWeight: 600 }}>Installed Importers</span>
       </div>
 
-      {DEMO_IMPORTERS.length === 0 ? (
-        <Empty
-          image={Empty.PRESENTED_IMAGE_SIMPLE}
-          description="No importers configured"
-        />
+      {importers === undefined ? (
+        <Spin size="small" />
+      ) : importers.length === 0 ? (
+        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="No importers installed" />
       ) : (
-        DEMO_IMPORTERS.map((imp) => (
-          <ImporterRow
-            key={imp.id}
-            importer={imp}
-            onConfig={() => openConfig(imp.id)}
-            onRun={() => handleRun(imp.id)}
-          />
-        ))
+        importers.map((importer) => <ImporterRow key={importer.id ?? importer.name} importer={importer} />)
       )}
-
-      <ImporterConfigDrawer
-        open={configDrawerOpen}
-        importerId={activeImporterId}
-        onClose={() => setConfigDrawerOpen(false)}
-        onRun={handleRun}
-      />
     </div>
   );
 }
